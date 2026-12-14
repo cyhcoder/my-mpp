@@ -1917,7 +1917,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                 return aim_and_cast_reticle(*args, **kwargs)
 
         result = self._run_world(
-            world, params={"max_catches": 1, "max_grid_steps": 1},
+            world, params={"max_catches": 1, "max_grid_steps": 1, "cast_strategy": "flick_cast"},
             fish_detector_fn=lambda _: [target], aim_side_effect=aim,
             reel_side_effect=lambda *_a, **_kw: CastCaught(name="test"),
             inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: _right_bank(755)),
@@ -2349,7 +2349,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
     def test_cast_strategy_option_forwards_direct_first_move_and_logs(self) -> None:
         cells = {(0, y): "path" for y in range(0, -5, -1)}
         for raw_strategy, expected_direct, expected_label in (
-            (None, True, "甩狙"),
+            (None, False, "落点复核微调"),
             ("flick_cast", True, "甩狙"),
             ("center_recheck", False, "落点复核微调"),
         ):
