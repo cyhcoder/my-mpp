@@ -63,14 +63,30 @@ class FishCooldown:
     expires_at: float
     is_gold: bool
     area_px: int
+    match_radius: float = SKIP_ZONE_RADIUS_PX
 
     @classmethod
-    def from_fish(cls, fish: FishShadow, expires_at: float) -> FishCooldown:
-        return cls(fish.cx, fish.cy, expires_at, fish.is_gold, fish.area_px)
+    def from_fish(cls, fish: FishShadow, expires_at: float, school: Sequence[FishShadow] = ()) -> FishCooldown:
+        # Do not let a vanished target's cooldown jump onto a neighbour already visible before aiming.
+        radius = SKIP_ZONE_RADIUS_PX
+        for other in school:
+            if other.is_gold == fish.is_gold and other.box != fish.box:
+                radius = min(radius, math.hypot(other.cx - fish.cx, other.cy - fish.cy) / 2)
+        return cls(fish.cx, fish.cy, expires_at, fish.is_gold, fish.area_px, radius)
 
 
 # Coordinate-only entries are still accepted by the public filter and shift helpers.
 SkipZone = FishCooldown | tuple[float, float, float]
+
+
+def _zone_coordinates(zone: SkipZone) -> tuple[float, float, float]:
+    if isinstance(zone, FishCooldown):
+        return zone.cx, zone.cy, zone.expires_at
+    return zone
+
+
+def similar_inland_fish(reference: FishShadow | FishCooldown, fish: FishShadow) -> bool:
+    return reference.is_gold == fish.is_gold and reference.area_px * 0.5 <= fish.area_px <= reference.area_px * 2.0
 
 
 def _build_inland_exclusion_mask(
@@ -286,20 +302,15 @@ def filter_castable_inland_fishes(
     ranked = select_fish_shadows(list(fishes), target_quality=target_quality)
     blocked: set[int] = set()
     for zone in skip_zones:
-        if isinstance(zone, FishCooldown):
-            zx, zy, expires_at = zone.cx, zone.cy, zone.expires_at
-        else:
-            zx, zy, expires_at = zone
+        zx, zy, expires_at = _zone_coordinates(zone)
         if expires_at <= now:
             continue
         nearest = None
-        best = skip_radius_px
+        best = min(zone.match_radius, skip_radius_px) if isinstance(zone, FishCooldown) else skip_radius_px
         for i, fish in enumerate(ranked):
             if i in blocked:
                 continue
-            if isinstance(zone, FishCooldown) and (
-                zone.is_gold != fish.is_gold or not zone.area_px * 0.5 <= fish.area_px <= zone.area_px * 2.0
-            ):
+            if isinstance(zone, FishCooldown) and not similar_inland_fish(zone, fish):
                 continue
             distance = math.hypot(fish.cx - zx, fish.cy - zy)
             if distance <= best:
@@ -511,10 +522,7 @@ def shift_skip_zones(
     """Translate active skip zones by on-screen ground motion and prune expired / off-screen entries."""
     kept: list[SkipZone] = []
     for zone in zones:
-        if isinstance(zone, FishCooldown):
-            zx, zy, exp = zone.cx, zone.cy, zone.expires_at
-        else:
-            zx, zy, exp = zone
+        zx, zy, exp = _zone_coordinates(zone)
         if exp <= now:
             continue
         nx = zx + float(shift_dx)

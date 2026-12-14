@@ -124,6 +124,7 @@ from maapetit.agent.inland_fishing_vision import (
     is_fish_separated_by_land_barrier,
     is_ready_to_cast_inland,
     shift_skip_zones,
+    similar_inland_fish,
 )
 from maapetit.agent.navigation.beacon_nav import SPRINT_GLOW_ROI, VK_LSHIFT, _is_sprinting
 from maapetit.agent.navigation.controller import ForegroundInput, relative_camera
@@ -166,7 +167,9 @@ PATROL_TICK_S: float = 0.12
 STEP_UNIT_S: float = 0.24
 FISH_CONFIRM_SETTLE_S: float = 0.12
 FISH_CONFIRM_MATCH_PX: float = 95.0
+SCHOOL_MATCH_PX: float = 45.0
 FISH_RECHECK_S: float = 0.050
+SHORE_RECHECK_S: float = 0.075
 PATROL_WALK_PERIOD_S: float = 0.100
 PATROL_SPRINT_PERIOD_S: float = 0.080
 PATROL_FISH_PERIOD_S: float = 0.060
@@ -507,7 +510,7 @@ def _approach_shore_airwall(
     matched = None
     for attempt in range(2):
         if attempt:
-            runtime.sleep(FISH_RECHECK_S)
+            runtime.sleep(SHORE_RECHECK_S)
             if runtime.stopped:
                 break
             fresh = runtime.capture()
@@ -632,6 +635,10 @@ class _ContinuousLinePatrol:
     @property
     def grid_steps(self) -> int:
         return int(round(self.walk_seconds / STEP_UNIT_S))
+
+    @property
+    def forward_px_per_s(self) -> float:
+        return (SPRINT_PX_PER_TICK if self.currently_sprinting else 30.0) / PATROL_TICK_S
 
     def refresh_lighting(self) -> LineLight:
         light = line_light(game_hour_now(), self._sunrise_h, self._sunset_h)
@@ -764,7 +771,7 @@ class _ContinuousLinePatrol:
         now: float,
         align_camera: bool,
         loop_at_end: bool,
-        has_fish_candidate: bool,
+        brake: bool,
         enable_sprint: bool,
         scan_started: float,
         tracking_fish: bool,
@@ -860,7 +867,7 @@ class _ContinuousLinePatrol:
         straight = (
             abs(plan.bearing_deg) <= 10.0 and abs(plan.preview_bearing_deg) <= 16.0 and plan.reach_px >= 235.0
         )
-        if straight and not has_fish_candidate and plan.dist_to_line_px <= 75.0:
+        if straight and not brake and plan.dist_to_line_px <= 75.0:
             if not self.straight_ticks:
                 self.straight_since = scan_started
             self.straight_ticks += 1
@@ -872,13 +879,13 @@ class _ContinuousLinePatrol:
         want_sprint = enable_sprint and should_white_line_sprint(
             walking=self.walking,
             plan=plan,
-            has_fish_candidate=has_fish_candidate,
+            has_fish_candidate=brake,
             turn_in_place=False,
             stall_ticks=0,
             currently_sprinting=self.currently_sprinting,
             straight_ticks=self.straight_ticks if stable else 0,
         )
-        scan_speed = SPRINT_PX_PER_TICK if self.currently_sprinting else 30.0
+        scan_speed = self.forward_px_per_s
         before_sync = wall_time.perf_counter()
         self.sync_sprint(runtime, adapter, frame, now, want=want_sprint)
         if yaw_dx != 0 and align_camera:
@@ -896,8 +903,7 @@ class _ContinuousLinePatrol:
         scan_move_s = before_sync - move_started
         post_move_s = before_wait - before_sync + wait_s
         self.walk_seconds += scan_move_s + post_move_s
-        speed = SPRINT_PX_PER_TICK if self.currently_sprinting else 30.0
-        approx_px = (scan_speed * scan_move_s + speed * post_move_s) / PATROL_TICK_S
+        approx_px = scan_speed * scan_move_s + self.forward_px_per_s * post_move_s
         return ("moved", approx_px)
 
     def close(self, adapter: ForegroundInput) -> None:
@@ -1089,6 +1095,22 @@ def _make_inland_escape_checker(
     return (_check, _reset)
 
 
+def _aim_cooldown(
+    fish: FishShadow, school: list[FishShadow], frame: Frame, aim: AimResult, expires_at: float,
+) -> FishCooldown:
+    cooldown = FishCooldown.from_fish(fish, expires_at, school)
+    if aim.target_box is None or aim.target_box == fish.box or aim.target_is_gold != fish.is_gold or aim.aim_frame is None:
+        return cooldown
+    # Aiming can pan the camera. Only project the final detection back when ground motion is reliable.
+    shift = _measure_ground_shift_px(frame, aim.aim_frame)
+    if shift is not None:
+        x, y, w, h = aim.target_box
+        cx, cy = x + w / 2 - shift[0], y + h / 2 - shift[1]
+        if math.hypot(cx - fish.cx, cy - fish.cy) <= SHORE_REACQUIRE_PX:
+            cooldown.cx, cooldown.cy = cx, cy
+    return cooldown
+
+
 def _fish_confirmed_target(
     runtime: Runtime,
     adapter: ForegroundInput,
@@ -1158,6 +1180,7 @@ def _fish_confirmed_target(
             counters.stop_reason = _timed_stop_label(stop_ctrl)
             return _FishAttemptOutcome("stop")
 
+        school = detect_fish(cur_frame)
         ocean_side, cancel_dir = infer_cancel_hint(cur_target)
         aim_res: AimResult = aim_and_cast_reticle(
             runtime,
@@ -1210,7 +1233,7 @@ def _fish_confirmed_target(
                 skip_ttl = inland_cancel_cooldown_s(reason)
             else:
                 skip_ttl = SKIP_ZONE_TTL_S
-            skip_zones.append(FishCooldown.from_fish(cur_target, task_time.monotonic() + skip_ttl))
+            skip_zones.append(_aim_cooldown(cur_target, school, cur_frame, aim_res, task_time.monotonic() + skip_ttl))
             return _FishAttemptOutcome("cancelled", cancel_reason=reason)
 
         loop_outcome: CastReelOutcome
@@ -1286,7 +1309,7 @@ def _fish_confirmed_target(
             runtime.log("体力已恢复，原地重新确认刚才的鱼影。", detail=True)
             refreshed = reacquire_nearby_fish(runtime, cur_target, _retry_candidates)
             if refreshed is None:
-                skip_zones.append(FishCooldown.from_fish(cur_target, task_time.monotonic() + 1.0))
+                skip_zones.append(FishCooldown.from_fish(cur_target, task_time.monotonic() + 1.0, school))
                 return _FishAttemptOutcome("miss")
             cur_target, cur_frame = refreshed
             continue
@@ -1375,7 +1398,7 @@ def _fish_confirmed_target(
                 runtime.log("鱼影游离落点，收竿后原地快速补抛一次。", detail=True)
                 cur_target, cur_frame = refreshed
                 continue
-        skip_zones.append(FishCooldown.from_fish(cur_target, task_time.monotonic() + SKIP_ZONE_TTL_S))
+        skip_zones.append(_aim_cooldown(cur_target, school, cur_frame, aim_res, task_time.monotonic() + SKIP_ZONE_TTL_S))
         return _FishAttemptOutcome("miss")
 
 
@@ -1503,9 +1526,10 @@ def _next_school_target(
         ]
         # Rank the live frame, not a stale first choice. Two sightings in distinct frames suffice.
         for fish in ready:
-            if match_fish_shadow(
-                candidates, (fish.cx, fish.cy), max_distance=FISH_CONFIRM_MATCH_PX, is_gold=fish.is_gold,
-            ) is not None:
+            if any(
+                similar_inland_fish(prev, fish) and math.hypot(prev.cx - fish.cx, prev.cy - fish.cy) <= SCHOOL_MATCH_PX
+                for prev in candidates
+            ):
                 return fish, frame
         candidates.extend(ready)
         if delay and not candidates:
@@ -1790,8 +1814,16 @@ def run_inland_lake_fishing(
         runtime.log("缺少鱼影识别 ONNX 模型 resource/model/fish/fish_det.onnx，无法启动鱼塘自动钓鱼。")
         return InlandLakeFishingResult(False, 0, 0, 0, 0, "missing_fish_model")
 
+    # Reuse the confirmed frame's existing detections for neighbour-aware cooldowns, never run a second inference.
+    fish_frame: Frame | None = None
+    fish_hits: list[FishShadow] = []
+
     def detect_fish(img: Frame) -> list[FishShadow]:
-        return _detect_fish_with_water(img, _water_mask(_segment_water_only(img)))
+        nonlocal fish_frame, fish_hits
+        if img is not fish_frame:
+            fish_hits = _detect_fish_with_water(img, _water_mask(_segment_water_only(img)))
+            fish_frame = img
+        return fish_hits
 
     def _detect_fish_with_water(
         img: Frame,
@@ -2099,7 +2131,7 @@ def run_inland_lake_fishing(
                 now=now_t,
                 align_camera=align_camera,
                 loop_at_end=(route_end_mode == "turnaround"),
-                has_fish_candidate=brake,
+                brake=brake,
                 enable_sprint=enable_sprint,
                 scan_started=scan_started,
                 tracking_fish=bool(castable),
