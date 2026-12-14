@@ -50,6 +50,7 @@ from maapetit.agent.navigation.line_contour import (
 )
 from maapetit.agent.tree_chopping_vision import PLAYER_TILE_CENTER_XY
 
+from ._fishing_fakes import FakeFishingVision
 from .test_tree_chopping import _VirtualTileWorld
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -714,6 +715,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         aim_side_effect,
         reel_side_effect=None,
         inland_segmenter=None,
+        fishing_vision=None,
     ):
         def _rot_cam(_ctrl, dx: int, dy: int = 0, **_kw):
             del dy
@@ -737,7 +739,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                     world,
                     world,
                     dict(params),
-                    fishing_vision=_DummyFishingVision(),
+                    fishing_vision=_DummyFishingVision() if fishing_vision is None else fishing_vision,
                     coastal_vision=_DummyCoastalVision(),
                     food_vision=_DummyFoodVision(),
                     dialogue_detector=_DummyDialogueDetector(),
@@ -746,6 +748,99 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                     inland_segmenter=inland_segmenter,
                     stats_tracker=tracker,
                 )
+
+    def test_late_cast_is_retracted_before_patrol_resumes(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-6, 1)}, route_style="line")
+        cast_at = None
+        clicks = []
+
+        def aim(*_args, **_kwargs):
+            nonlocal cast_at
+            cast_at = clock.perf_counter()
+            return AimResult("hit_cast", world.capture(), drop_xy=(875, 405))
+
+        def idle(_frame):
+            # The cast becomes visible only after the normal confirmation window closes.
+            return cast_at is None or clock.perf_counter() - cast_at < 2.6 or bool(clicks)
+
+        def retract(button, seconds):
+            self.assertFalse(world.forward_yaws)
+            clicks.append(button)
+            return True
+
+        vision = FakeFishingVision(
+            tool_tab_ready=True, rod_action_ready=True, tool_visible_fn=idle,
+            rod_equipped_fn=idle, rod_active_fn=lambda frame: not idle(frame),
+        )
+        with (
+            _patrol_clock(world) as clock,
+            patch.object(world, "sleep", side_effect=clock.sleep),
+            patch.object(world, "click_mouse", side_effect=retract),
+        ):
+            result = self._run_world(
+                world, params={"max_grid_steps": 1, "approach_shore": False}, fishing_vision=vision,
+                fish_detector_fn=lambda _: [_shadow(875, 405)] if cast_at is None else [], aim_side_effect=aim,
+            )
+        self.assertTrue(result.succeeded)
+        self.assertEqual((result.casts, result.catches, result.grid_steps), (1, 0, 1))
+        self.assertEqual(clicks, [0])
+
+    def test_patrol_rechecks_the_active_rod_and_bounds_recovery_clicks(self) -> None:
+        for state in ("idle_rod", "tab_only", "stuck", "stopped"):
+            with self.subTest(state=state):
+                world = _VirtualTileWorld({}, route_style="line")
+                first = world.capture()
+                vision = FakeFishingVision(
+                    tool_tab_ready=True, rod_action_ready=state != "tab_only",
+                    rod_equipped_fn=lambda frame: state == "idle_rod" and frame is not first,
+                    rod_active_fn=lambda _: True,
+                )
+                patrol = ilf._ContinuousLinePatrol()
+                patrol.start_walk(world)
+
+                def sleep(seconds):
+                    clock.sleep(seconds)
+                    world.stopped = state == "stopped"
+
+                with (
+                    _patrol_clock(world) as clock,
+                    patch.object(world, "sleep", side_effect=sleep),
+                    self.assertRaises(ilf.NavigationError) if state == "stuck" else contextlib.nullcontext(),
+                ):
+                    status, _ = ilf._guard_patrol_frame(
+                        world, world, patrol, first, f_vision=vision, fd_vision=_DummyFoodVision(),
+                        detector=_DummyDialogueDetector(), net_guard=_DummyNetworkGuard(),
+                        counters=ilf._SessionCounters(), skip_zones=[], auto_eat=False,
+                    )
+                    if state != "tab_only":
+                        self.assertEqual(status, "stopped" if state == "stopped" else "continue")
+                self.assertEqual(world.swings, 2 if state == "stuck" else 0)
+                if state != "tab_only":
+                    self.assertFalse(patrol.walking)
+
+    def test_escape_without_idle_hud_does_not_recast_over_an_active_line(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-6, 1)}, route_style="line")
+        attempts = []
+
+        def aim(*_args, **kw):
+            attempts.append(kw["initial_target"])
+            return AimResult("hit_cast", world.capture(), drop_xy=(875, 405))
+
+        def idle(_frame):
+            return not attempts or world.swings > 0
+
+        vision = FakeFishingVision(
+            tool_tab_ready=True, rod_action_ready=True, tool_visible_fn=idle,
+            rod_equipped_fn=idle, rod_active_fn=lambda frame: not idle(frame),
+        )
+        with _patrol_clock(world) as clock, patch.object(world, "sleep", side_effect=clock.sleep):
+            result = self._run_world(
+                world, params={"max_grid_steps": 1, "approach_shore": False}, fishing_vision=vision,
+                fish_detector_fn=lambda _: [] if world.swings else [_shadow(875, 405)], aim_side_effect=aim,
+                reel_side_effect=lambda *_a, **_kw: CastEscaped(frame=None),
+            )
+        self.assertEqual(result.casts, 1)
+        self.assertEqual(world.swings, 1)
 
     def test_straight_patrol_uses_total_scan_budget_and_a_minimum_wait_on_slow_frames(self) -> None:
         world = _VirtualTileWorld({(0, y): "path" for y in range(-10, 1)}, start_xy=(0.0, 0.0),

@@ -1396,7 +1396,8 @@ def _fish_confirmed_target(
                 first_frame=loop_outcome.frame,
                 search_radius_px=RECAST_SEARCH_RADIUS_PX,
             )
-            if refreshed is not None:
+            idle_ready = make_idle_hud_ready_fn(fishing_vision)
+            if refreshed is not None and (idle_ready is None or idle_ready(refreshed[1])):
                 recast_used = True
                 runtime.log("鱼影游离落点，收竿后原地快速补抛一次。", detail=True)
                 cur_target, cur_frame = refreshed
@@ -1450,18 +1451,36 @@ def _guard_patrol_frame(
             refreshed = runtime.capture()
         return ("continue", refreshed if refreshed is not None else frame)
 
-    if (
-        (
-            (f_vision.tool_tab_ready or f_vision.rod_action_ready)
-            and not is_idle_hud(f_vision, frame)
-            and not is_cast_line_active(f_vision, frame)
-        )
-        or has_fishing_blocking_popup_cue(frame)
-    ):
+    hud_hidden = (f_vision.tool_tab_ready or f_vision.rod_action_ready) and not is_idle_hud(f_vision, frame)
+    line_active = hud_hidden and is_cast_line_active(f_vision, frame)
+    if (hud_hidden and not line_active) or has_fishing_blocking_popup_cue(frame):
         patrol.stop_walk(adapter)
         cleared, refreshed = dismiss_fishing_blocking_popup(runtime, frame)
         if cleared and refreshed is not None:
-            frame = refreshed
+            return ("continue", refreshed)
+
+    # A late cast or a missed retract can outlive the bite loop. Hidden Tab alone
+    # is not proof: confirm the shifted rod again before each recovery click.
+    if line_active and f_vision.rod_action_ready:
+        patrol.stop_walk(adapter)
+        for _ in range(2):
+            runtime.sleep(0.20)
+            if runtime.stopped:
+                return ("stopped", frame)
+            frame = runtime.capture()
+            if (
+                not is_cast_line_active(f_vision, frame)
+                or detector.detect(frame) is not None
+                or has_fishing_blocking_popup_cue(frame)
+            ):
+                return ("continue", frame)
+            runtime.log("鱼塘巡逻前检测到鱼线仍在水中，尝试收竿。", detail=True)
+            if retract_cast_and_wait(runtime, adapter, f_vision, retries=1):
+                return ("continue", frame)
+            if runtime.stopped:
+                return ("stopped", frame)
+        counters.stop_reason = "连续两次收竿后仍未恢复空闲状态"
+        raise NavigationError(counters.stop_reason)
 
     if (
         runtime.find_text(
