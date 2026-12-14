@@ -1902,7 +1902,20 @@ class TestCoastalAIHelpers(unittest.TestCase):
             with patch.dict(os.environ, {"MAAFW_BINARY_PATH": tmp}):
                 self.assertEqual(ort_mod.find_onnxruntime_dll(), dll)
 
+    @unittest.skipIf(os.name == "nt", "Unix shared-library names")
+    @patch("sys.platform", "darwin")
+    def test_find_onnxruntime_dll_uses_bundled_macos_version(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from maapetit.agent import ort_ctypes as ort_mod
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"MAAFW_BINARY_PATH": tmp}):
+            bundled = Path(tmp) / "libonnxruntime.1.19.2.dylib"
+            bundled.touch()
+            self.assertEqual(ort_mod.find_onnxruntime_dll(), bundled)
+
     @unittest.skipIf(os.name == "nt", "Linux shared-library names")
+    @patch("sys.platform", "linux")
     def test_find_onnxruntime_dll_uses_linux_sonames(self) -> None:
         import os
         import tempfile

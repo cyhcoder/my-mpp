@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import threading
+from typing import Protocol
 
 import cv2
 import numpy as np
@@ -45,6 +46,21 @@ _RETICLE_INPUT_SIZE = 96
 RETICLE_CLASSES: tuple[str, ...] = ("none", "miss", "solid", "red")
 
 _DEFAULT_PLAYER_XY = (640.0, 420.0)
+
+
+class PointMask(Protocol):
+    def __getitem__(self, yx: tuple[int, int], /) -> int: ...
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class FishPrediction:
+    """Unfiltered proposals, valid only for the source image used for letterboxing."""
+
+    frame: Frame
+    output: Frame
+    scale: float
+    pad_x: int
+    pad_y: int
 
 
 @dataclass(frozen=True)
@@ -186,6 +202,21 @@ class FishDetectorAI:
         canvas[pad_y : pad_y + nh, pad_x : pad_x + nw] = resized
         return canvas, scale, pad_x, pad_y
 
+    def predict(self, bgr: Frame) -> FishPrediction | None:
+        if self._net is None or bgr.size == 0:
+            return None
+
+        canvas, scale, pad_x, pad_y = self._letterbox(bgr)
+        blob = cv2.dnn.blobFromImage(
+            canvas, 1.0 / 255.0, (self.input_w, self.input_h), swapRB=True, crop=False
+        )
+        with self._lock:
+            net = self._net
+            if net is None:
+                return None
+            out = _infer_net(net, blob)
+        return FishPrediction(bgr, out, scale, pad_x, pad_y)
+
     def detect(
         self,
         bgr: Frame,
@@ -197,26 +228,23 @@ class FishDetectorAI:
         iou_nms: float = 0.45,
         min_y: int = 65,
         max_y: int = 595,
-        hud_mask: Frame | None = None,
+        hud_mask: Frame | PointMask | None = None,
         exclude_xy: tuple[float, float] | None = None,
         water_mask: Frame | None = None,
         max_water_dist_px: float | None = None,
         pier_mask: Frame | None = None,
         player_xy: tuple[float, float] = _DEFAULT_PLAYER_XY,
+        prediction: FishPrediction | None = None,
     ) -> list[FishDetection]:
-        if self._net is None or bgr.size == 0:
+        if prediction is None:
+            prediction = self.predict(bgr)
+        if prediction is None:
             return []
-
+        if prediction.frame is not bgr:
+            raise ValueError("Fish prediction belongs to a different frame")
         h, w = bgr.shape[:2]
-        canvas, scale, pad_x, pad_y = self._letterbox(bgr)
-        blob = cv2.dnn.blobFromImage(
-            canvas, 1.0 / 255.0, (self.input_w, self.input_h), swapRB=True, crop=False
-        )
-        with self._lock:
-            net = self._net
-            if net is None:
-                return []
-            out = _infer_net(net, blob)
+        out = prediction.output
+        scale, pad_x, pad_y = prediction.scale, prediction.pad_x, prediction.pad_y
 
         if out.ndim == 3:
             out = out[0]
@@ -258,16 +286,7 @@ class FishDetectorAI:
         if len(idxs) == 0:
             return []
 
-        # Optional water-proximity guardrail (rejects inland traps while allowing nearshore fish).
         water_dist: Frame | None = None
-        if water_mask is not None and max_water_dist_px is not None:
-            if int(np.count_nonzero(water_mask)) > 0:
-                water_dist = cv2.distanceTransform(
-                    (water_mask == 0).astype(np.uint8) * 255, cv2.DIST_L2, 3
-                )
-            else:
-                return []
-
         px, py = float(player_xy[0]), float(player_xy[1])
         results: list[FishDetection] = []
         eligible: list[int] = []
@@ -303,12 +322,17 @@ class FishDetectorAI:
             if pier_mask is not None and pier_mask[iy, ix] > 0:
                 continue
 
-            if water_dist is not None and max_water_dist_px is not None:
+            if water_mask is not None and water_mask[iy, ix] == 0:
+                if max_water_dist_px is None:
+                    continue  # Strict water containment (Galactic Bazaar canal).
+                # On-water candidates have distance zero. Only a land hit needs the map.
+                if water_dist is None:
+                    if not np.any(water_mask):
+                        return []
+                    water_dist = cv2.distanceTransform(
+                        (water_mask == 0).astype(np.uint8) * 255, cv2.DIST_L2, 3
+                    )
                 if float(water_dist[iy, ix]) > float(max_water_dist_px):
-                    continue
-            elif water_mask is not None and max_water_dist_px is None:
-                # Strict water containment (used by Galactic Bazaar canal mask)
-                if water_mask[iy, ix] == 0:
                     continue
 
             if spatial_filters_before_nms:

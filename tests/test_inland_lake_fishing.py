@@ -615,6 +615,127 @@ class InlandControlTests(unittest.TestCase):
         self.assertEqual(counts["extra_merged"], 1)
         self.assertEqual(counts["extra_cross_grade"], 1)
 
+    def test_pond_parallel_predictions_use_only_the_current_frame_and_keep_dark_pass(self) -> None:
+        import threading
+        from maapetit.agent import inland_fishing_vision as vision
+        from maapetit.agent.inland_inference import PondInference
+
+        frame = self.frame
+        water = _right_bank(755)
+        arrived = threading.Barrier(2, timeout=3)
+        output = np.zeros((1, 10, 6), np.float32)
+        output[0, 0] = (440, 222, 32, 15, 0.65, 0.02)
+        threads = []
+
+        def infer(_net, _blob):
+            threads.append(threading.current_thread())
+            if len(threads) == 1:
+                arrived.wait()
+            return output
+
+        def segment(img):
+            self.assertIs(img, frame)
+            arrived.wait()
+            return water
+
+        with (
+            patch("maapetit.agent.coastal_ai._load_onnx_net", return_value=object()),
+            patch("maapetit.agent.coastal_ai._infer_net", side_effect=infer),
+            patch.object(vision, "get_fish_detector", return_value=FishDetectorAI()) as get,
+            patch.object(PondInference, "_can_overlap", return_value=True),
+        ):
+            runner = PondInference(get())
+            try:
+                seg, prediction = runner.scan(frame, segment)
+                hits = detect_inland_fish_shadows(frame, water_mask=seg.water_mask, prediction=prediction)
+                self.assertEqual([f.cx for f in hits], [880])
+                self.assertEqual(len(threads), 2)  # No duplicate primary and no reuse on the normalized frame.
+                with self.assertRaises(ValueError):
+                    get().detect(frame.copy(), prediction=prediction)
+            finally:
+                runner.close()
+            self.assertFalse(threads[0].is_alive())
+
+    def test_pond_scan_backs_off_for_cpu_or_memory_and_propagates_worker_stop(self) -> None:
+        from maapetit.agent import inland_inference as inference
+
+        detector = SimpleNamespace(predict=lambda _frame: self.fail("unexpected inference"))
+        samples = [(100, 80, 43), (200, 100, 43), (300, 190, 80), (400, 280, 77), (500, 370, 70)]
+        with (
+            patch.object(inference.os, "cpu_count", return_value=12),
+            patch.object(inference, "_system_load", side_effect=samples),
+            patch.object(inference.time, "monotonic", side_effect=range(0, 20, 2)),
+        ):
+            runner = inference.PondInference(detector)
+            try:
+                self.assertTrue(runner._can_overlap())
+                for _ in range(3):
+                    self.assertEqual(runner.scan(self.frame, lambda _: None), (None, None))
+                def stop(_frame):
+                    raise ilf.TaskStopped()
+                detector.predict = stop
+                with self.assertRaises(ilf.TaskStopped):
+                    runner.scan(self.frame, lambda _: None)
+            finally:
+                runner.close()
+
+    def test_pond_mask_skips_road_on_water_and_no_hits_without_changing_nms(self) -> None:
+        from maapetit.agent import inland_fishing_vision as vision
+
+        water = _right_bank(755).water_mask
+        frame = np.full_like(self.frame, (135, 140, 65))
+        output = np.zeros((1, 10, 6), np.float32)
+        with (
+            patch("maapetit.agent.coastal_ai._load_onnx_net", return_value=object()),
+            patch("maapetit.agent.coastal_ai._infer_net", return_value=output),
+            patch.object(vision, "get_fish_detector", return_value=FishDetectorAI()),
+            patch.object(vision, "detect_route_line", return_value=np.zeros_like(water)) as road,
+            patch.object(vision.cv2, "distanceTransform", wraps=vision.cv2.distanceTransform) as distance,
+        ):
+            self.assertEqual(detect_inland_fish_shadows(frame, water_mask=water), [])
+            road.assert_not_called()
+            output[0, 0] = (380, 222, 32, 15, 0.65, 0.02)
+            hits = detect_inland_fish_shadows(frame, water_mask=water)
+            self.assertEqual([f.cx for f in hits], [760])
+            road.assert_not_called()
+            distance.assert_not_called()
+            # A higher-scoring box just on land intersects the line; it must not win NMS.
+            road.return_value[420, 725] = 255
+            output[0, 1] = (374, 222, 32, 15, 0.91, 0.02)
+            hits = detect_inland_fish_shadows(frame, water_mask=water)
+            self.assertEqual([f.cx for f in hits], [760])
+            road.assert_called_once()
+
+    def test_pond_point_mask_matches_full_dilation_at_frame_and_water_edges(self) -> None:
+        import cv2
+        from maapetit.agent import inland_fishing_vision as vision
+
+        water = _right_bank(755).water_mask
+        line = np.zeros_like(water)
+        line[210, 0] = line[719, 502] = line[222, 769] = line[420, 745] = 255
+        with patch.object(vision, "detect_route_line", return_value=line) as road:
+            points = vision._InlandExclusionMask(self.frame, water_mask=water)
+            expected = vision._InlandExclusionMask(self.frame, mask_route_line=False)
+            strip = cv2.dilate(cv2.subtract(line, water), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (49, 49)))
+            for x, y in ((0, 210), (502, 719), (769, 222), (745, 420), (640, 420), (1200, 600)):
+                for dx in (-25, -24, -12, 0, 9, 17, 24, 25):
+                    for dy in (-24, -12, 0, 12, 24):
+                        pos = (min(719, max(0, y + dy)), max(0, x + dx))
+                        excluded = bool(expected[pos] or (strip[pos] and not water[pos]))
+                        self.assertEqual(bool(points[pos]), excluded, pos)
+            road.assert_called_once()
+
+    def test_pond_normalization_keeps_original_float_truncation(self) -> None:
+        from maapetit.agent.inland_fishing_vision import _normalize_water_for_fish_det
+
+        b, g = np.indices((256, 256), dtype=np.uint8)
+        img = np.stack((b, g, 255 - g), axis=-1)
+        bf, gf, rf = img.astype(np.float32).transpose(2, 0, 1)
+        sunset = np.stack((gf * 1.45 + bf * 0.25, gf * 1.25 + bf * 0.15, rf * 0.72 + bf * 0.15), axis=-1)
+        for warm, expected in ((False, img.astype(np.float32) * 1.42 + 14), (True, sunset)):
+            actual = _normalize_water_for_fish_det(img, is_warm_sunset=warm)
+            np.testing.assert_array_equal(actual, np.clip(expected, 0, 255).astype(np.uint8))
+
     def test_masked_high_score_box_cannot_suppress_nearby_pond_fish(self) -> None:
         output = np.zeros((1, 10, 6), dtype=np.float32)
         # The box at x=690 is inside the player mask; x=704 is not.
@@ -733,6 +854,39 @@ class InlandControlTests(unittest.TestCase):
         self.assertFalse(ilf._brake_for_fish([near], scan_s=0.03, approach_shore=False))
         self.assertFalse(ilf._brake_for_fish([_shadow(1140, 290)], scan_s=0.03, approach_shore=True))
         self.assertTrue(ilf._brake_for_fish([_shadow(1140, 380)], scan_s=0.03, approach_shore=True))
+
+    def test_pond_rechecks_include_inference_time_but_keep_settle_and_fresh_frames(self) -> None:
+        target = _shadow(875, 405)
+        seg = _right_bank(755)
+        for duration in (0.03, 0.16):
+            with self.subTest(duration=duration), _patrol_clock(self.world) as clock:
+                times = []
+
+                def detect(_img):
+                    times.append(clock.perf_counter())
+                    clock.sleep(duration)
+                    return [] if len(times) == 1 else [target]
+
+                with (
+                    patch.object(self.world, "capture", side_effect=self.frame.copy),
+                    patch.object(self.world, "sleep", side_effect=clock.sleep),
+                ):
+                    found = ilf._confirm_inland_fish(
+                        self.world, target, detect, target_quality="all", skip_zones=[],
+                    )
+                    self.assertIsNotNone(found)
+                    self.assertAlmostEqual(times[0], ilf.FISH_CONFIRM_SETTLE_S)
+                    retry = max(duration + ilf.PATROL_MIN_WAIT_S, ilf.FISH_RECHECK_S)
+                    self.assertAlmostEqual(times[1] - times[0], retry)
+                    times.clear()
+                    confirmed = ilf._next_school_target(
+                        self.world, target, detect_fish=detect, segment_frame=lambda _: seg,
+                        target_quality="all", skip_zones=[], require_water=True,
+                    )
+                    self.assertIsNotNone(confirmed)
+                    self.assertEqual(len(times), 3)
+                    self.assertAlmostEqual(times[1] - times[0], max(duration + ilf.PATROL_MIN_WAIT_S, 0.12))
+                    self.assertAlmostEqual(times[2] - times[1], retry)
 
     def test_next_school_target_checks_every_candidate_and_rejects_grass_or_opposite_bank(self) -> None:
         seg = _right_bank(730)
@@ -1201,6 +1355,46 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                     inland_segmenter=inland_segmenter,
                     stats_tracker=stats_tracker or tracker,
                 )
+
+    def test_pond_parallel_school_one_prediction_per_frame_and_active_catch_rate(self) -> None:
+        from maapetit.agent import inland_fishing_vision as vision
+
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-7, 1)}, route_style="line",
+                                  start_xy=(0.0, 0.0), axe_equipped=True)
+        seg = _right_bank(755)
+        seg.white_line_mask[:, 632:649] = 255
+        seg = InlandSegResult(seg.white_line_mask, seg.water_mask, int(np.count_nonzero(seg.white_line_mask)), seg.water_px)
+        frame = np.full((720, 1280, 3), (135, 140, 65), np.uint8)
+        output = np.zeros((1, 10, 6), np.float32)
+        output[0, 0] = (438, 215, 28, 15, 0.83, 0.02)
+
+        def reel(*args, **kwargs):
+            clock.sleep(60)
+            return CastCaught(name="test")
+
+        with (
+            _patrol_clock(world) as clock,
+            patch.object(ilf, "active_clock", return_value=clock.perf_counter),
+            patch.object(world, "capture", side_effect=frame.copy),
+            patch.object(ilf.PondInference, "_can_overlap", return_value=True),
+            patch("maapetit.agent.coastal_ai._load_onnx_net", return_value=object()),
+            patch("maapetit.agent.coastal_ai._infer_net", return_value=output) as infer,
+            patch.object(ilf, "get_fish_detector", return_value=FishDetectorAI()) as get,
+            patch.object(vision, "get_fish_detector", return_value=get.return_value),
+            patch.object(get.return_value, "predict", wraps=get.return_value.predict) as predict,
+        ):
+            result = self._run_world(
+                world, params={"max_catches": 3, "max_grid_steps": 1}, fish_detector_fn=None,
+                inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: seg),
+                aim_side_effect=lambda *_a, **kw: AimResult("hit_cast", frame, drop_xy=(876, 406)),
+                reel_side_effect=reel,
+            )
+            seen = [call.args[0] for call in predict.call_args_list]
+        self.assertEqual(result.catches, 3)
+        self.assertEqual(infer.call_count, 6)  # Patrol + confirmation, then two frames per new target.
+        self.assertEqual(len({id(img) for img in seen}), 6)
+        self.assertTrue(any("60.0 条/小时" in line for line in world.logs))
+        self.assertFalse(world._active_key_codes)
 
     def test_pond_profile_preserves_patrol_inputs_and_capture_counts(self) -> None:
         def replay(scene: str, enabled: bool):

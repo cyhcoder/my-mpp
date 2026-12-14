@@ -14,13 +14,14 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
 import math
 
 import cv2
 import numpy as np
 
-from maapetit.agent.coastal_ai import FishDetection, get_fish_detector
+from maapetit.agent.coastal_ai import FishDetection, FishPrediction, get_fish_detector
 from maapetit.agent.coastal_vision import (
     PLAYER_SCREEN_CENTER,
     FishShadow,
@@ -92,46 +93,64 @@ def similar_inland_fish(reference: FishShadow | FishCooldown, fish: FishShadow) 
     return reference.is_gold == fish.is_gold and reference.area_px * 0.5 <= fish.area_px <= reference.area_px * 2.0
 
 
-def _build_inland_exclusion_mask(
-    bgr: Frame,
-    *,
-    player_xy: tuple[float, float] = PLAYER_SCREEN_CENTER,
-    mask_route_line: bool = True,
-    water_mask: Frame | None = None,
-) -> Frame:
-    """Mask HUD, player sprite + nickname strip, and the narrow white-line strip on the road.
+_ROAD_RADIUS = 24
+_ROAD_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * _ROAD_RADIUS + 1,) * 2)
 
-    When `water_mask` is provided, pixels inside water are never excluded by HSV white-line
-    detection so white aiming reticles, bobber ripples, and cast fishing lines over the pond
-    never blind fish shadow detection.
-    """
-    h, w = bgr.shape[:2]
-    mask = _fish_hud_mask(bgr).copy()
-    mask[build_player_sprite_mask(h, w) > 0] = 255
 
-    px_i, py_i = int(round(player_xy[0])), int(round(player_xy[1]))
-    cv2.circle(mask, (px_i, py_i), 52, (255,), -1)
-    # Own-nickname bar directly above the character's head.
-    mask[max(0, py_i - 128) : max(0, py_i - 88), max(0, px_i - 72) : min(w, px_i + 72)] = 255
-
-    if mask_route_line:
-        line = detect_route_line(bgr)
-        wm: Frame | None = None
-        if water_mask is not None and water_mask.ndim >= 2 and water_mask.size > 0:
-            wm = (
-                water_mask
-                if water_mask.shape[:2] == (h, w)
-                else cv2.resize(water_mask, (w, h), interpolation=cv2.INTER_NEAREST)
-            )
-            line = line.copy()
-            line[wm > 0] = 0
-        if int(np.count_nonzero(line)) > 0:
-            # Dilate ~24 px around the white line (stays inside the ~90 px soil road, rejecting dirt-bank edges).
-            road_strip = cv2.dilate(line, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (49, 49)))
-            if wm is not None:
-                road_strip[wm > 0] = 0
-            mask[road_strip > 0] = 255
+@lru_cache(maxsize=2)
+def _player_exclusion(h: int, w: int, px: int, py: int) -> Frame:
+    # Only fixed geometry is reusable. The quest HUD, road and water can change every frame.
+    mask = build_player_sprite_mask(h, w)
+    cv2.circle(mask, (px, py), 52, (255,), -1)
+    mask[max(0, py - 128):max(0, py - 88), max(0, px - 72):min(w, px + 72)] = 255
+    mask.flags.writeable = False
     return mask
+
+
+@dataclass(slots=True, eq=False)
+class _InlandExclusionMask:
+    """Evaluate the original HUD + dilated road only at candidate centers, before NMS."""
+
+    bgr: Frame
+    player_xy: tuple[float, float] = PLAYER_SCREEN_CENTER
+    mask_route_line: bool = True
+    water_mask: Frame | None = None
+    _hud: Frame | None = field(default=None, init=False)
+    _road: Frame | None = field(default=None, init=False)
+
+    def __post_init__(self) -> None:
+        h, w = self.bgr.shape[:2]
+        water = self.water_mask
+        if water is not None:
+            if water.ndim < 2 or not water.size:
+                self.water_mask = None
+            elif water.shape[:2] != (h, w):
+                self.water_mask = cv2.resize(water, (w, h), interpolation=cv2.INTER_NEAREST)
+
+    def __getitem__(self, yx: tuple[int, int]) -> int:
+        h, w = self.bgr.shape[:2]
+        if _player_exclusion(h, w, round(self.player_xy[0]), round(self.player_xy[1]))[yx]:
+            return 255
+        if self._hud is None:
+            self._hud = _fish_hud_mask(self.bgr)
+        if self._hud[yx]:
+            return 255
+        water = self.water_mask
+        if not self.mask_route_line or (water is not None and water[yx] > 0):
+            return 0
+        if self._road is None:
+            line = detect_route_line(self.bgr)
+            if water is not None:
+                line = line.copy()
+                line[water > 0] = 0
+            self._road = line
+        # Crop the same 49x49 ellipse at image edges, without dilating the entire frame.
+        y, x = yx
+        top, left = y - _ROAD_RADIUS, x - _ROAD_RADIUS
+        y0, x0 = max(0, top), max(0, left)
+        y1, x1 = min(h, y + _ROAD_RADIUS + 1), min(w, x + _ROAD_RADIUS + 1)
+        kernel = _ROAD_KERNEL[y0 - top:y1 - top, x0 - left:x1 - left]
+        return 255 if np.any(cv2.bitwise_and(self._road[y0:y1, x0:x1], kernel)) else 0
 
 
 def _classify_water_lighting(bgr: Frame, water_mask: Frame | None) -> tuple[bool, bool]:
@@ -166,21 +185,31 @@ def clear_inland_water_for_empty_check(bgr: Frame, water_mask: Frame, bobber_xy:
     return np.count_nonzero(water) >= 0.80 * water.size and not any(_classify_water_lighting(bgr[roi], water))
 
 
+def _water_lut(gain: float, blue_gain: float) -> Frame:
+    values = np.arange(256, dtype=np.float32)
+    return np.clip(values * gain + values[:, None] * blue_gain, 0, 255).astype(np.uint8)
+
+
+_SUNSET_BLUE = _water_lut(1.45, 0.25)
+_SUNSET_GREEN = _water_lut(1.25, 0.15)
+_SUNSET_RED = _water_lut(0.72, 0.15)
+_NIGHT = np.clip(np.arange(256, dtype=np.float32) * 1.42 + 14, 0, 255).astype(np.uint8)
+
+
 def _normalize_water_for_fish_det(bgr: Frame, *, is_warm_sunset: bool) -> Frame:
-    """Shift warm golden-olive sunset water (or dim dusk/night water) toward daylight cyan-teal for `fish_det`."""
-    f = bgr.astype(np.float32)
-    if is_warm_sunset:
-        b, g, r = f[:, :, 0], f[:, :, 1], f[:, :, 2]
-        out = np.stack(
-            (
-                np.clip(g * 1.45 + b * 0.25, 0.0, 255.0),
-                np.clip(g * 1.25 + b * 0.15, 0.0, 255.0),
-                np.clip(r * 0.72 + b * 0.15, 0.0, 255.0),
-            ),
-            axis=-1,
-        )
-        return out.astype(np.uint8)
-    return np.clip(f * 1.42 + 14.0, 0.0, 255.0).astype(np.uint8)
+    """Keep the original float32 truncation without full-frame float buffers."""
+    if not is_warm_sunset:
+        return cv2.LUT(bgr, _NIGHT)
+    b, g, r = cv2.split(bgr)
+    # Integer remap is an exact two-channel lookup, parallelized by OpenCV.
+    gb = cv2.merge((g, b)).astype(np.int16)
+    rb = cv2.merge((r, b)).astype(np.int16)
+    empty = np.empty((0, 0), np.uint16)  # No fractional coordinates for nearest-neighbor lookup.
+    return cv2.merge((
+        cv2.remap(_SUNSET_BLUE, gb, empty, cv2.INTER_NEAREST),
+        cv2.remap(_SUNSET_GREEN, gb, empty, cv2.INTER_NEAREST),
+        cv2.remap(_SUNSET_RED, rb, empty, cv2.INTER_NEAREST),
+    ))
 
 
 def at_inland_frame_edge(cx: float, cy: float) -> bool:
@@ -199,6 +228,7 @@ def detect_inland_fish_shadows(
     mask_route_line: bool = True,
     water_mask: Frame | None = None,
     use_inland_seg: bool = True,
+    prediction: FishPrediction | None = None,
     diagnostics: Counter[str] | None = None,
 ) -> list[FishShadow]:
     """Detect fish shadows and gold-rimmed fish on an inland lake (using `inland_seg` water mask if present)."""
@@ -214,7 +244,7 @@ def detect_inland_fish_shadows(
             if seg_res is not None and seg_res.water_px >= INLAND_MIN_WATER_PX:
                 eff_water = seg_res.water_mask
 
-    hud_and_land = _build_inland_exclusion_mask(
+    hud_and_land = _InlandExclusionMask(
         bgr,
         player_xy=player_xy,
         mask_route_line=mask_route_line,
@@ -230,6 +260,7 @@ def detect_inland_fish_shadows(
             img,
             conf_fish=INLAND_AI_EDGE_CONF_FISH if edge_rescue else conf_fish,
             conf_gold=conf_gold,
+            prediction=prediction if img is bgr else None,
             class_thresholds_before_nms=True,
             spatial_filters_before_nms=True,
             min_y=65,

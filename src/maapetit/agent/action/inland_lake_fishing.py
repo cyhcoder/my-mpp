@@ -38,7 +38,7 @@ from maapetit.agent.claim_assist import (
     warn_if_invalid_scheduled_footprints_time,
 )
 from maapetit.agent.client_config import parse_custom_param
-from maapetit.agent.coastal_ai import get_fish_detector
+from maapetit.agent.coastal_ai import FishPrediction, get_fish_detector
 from maapetit.agent.coastal_samples import CoastalSampleCollector, submit_aim_samples
 from maapetit.agent.coastal_vision import (
     COAST_RED_LINE_ROI,
@@ -138,6 +138,7 @@ from maapetit.agent.inland_fishing_vision import (
     shift_skip_zones,
     similar_inland_fish,
 )
+from maapetit.agent.inland_inference import PondInference
 from maapetit.agent.navigation.beacon_nav import SPRINT_GLOW_ROI, VK_LSHIFT, _is_sprinting
 from maapetit.agent.navigation.controller import ForegroundInput, relative_camera
 from maapetit.agent.navigation.line_contour import (
@@ -525,6 +526,13 @@ def _same_school_bank(anchor: FishShadow, fish: FishShadow, water: Frame | None)
     return same_side and not is_fish_separated_by_land_barrier(fish, water, player_xy=(anchor.cx, anchor.cy))
 
 
+def _recheck_wait(period: float, last_frame_at: float | None) -> float:
+    # First let movement settle in full. Thereafter, inference already spent part of the interval.
+    if last_frame_at is None:
+        return period
+    return max(PATROL_MIN_WAIT_S, period - (task_time.monotonic() - last_frame_at))
+
+
 @timed_fn("shore")
 def _approach_shore_airwall(
     runtime: Runtime,
@@ -557,6 +565,7 @@ def _approach_shore_airwall(
     if settled is None:
         return _ShoreApproachResult(None, frame, keys, 0, 0.0, 0.0, False)
 
+    last_frame_at = task_time.monotonic()
     shift = _measure_ground_shift_px(frame, settled)
     dx, dy = shift if shift is not None else (0.0, 0.0)
     distance = math.hypot(dx, dy)
@@ -573,12 +582,13 @@ def _approach_shore_airwall(
     matched = None
     for attempt in range(3 if at_inland_frame_edge(target.cx, target.cy) else 2):
         if attempt:
-            runtime.sleep(SHORE_RECHECK_S)
+            runtime.sleep(_recheck_wait(SHORE_RECHECK_S, last_frame_at))
             if runtime.stopped:
                 break
             fresh = runtime.capture()
             if fresh is None:
                 break
+            last_frame_at = task_time.monotonic()
             prev_frame = fresh
         fishes = filter_castable_inland_fishes(
             detect_fish(prev_frame), target_quality=target_quality, skip_zones=skip_zones, now=task_time.monotonic(),
@@ -1171,13 +1181,15 @@ def _confirm_inland_fish(
     candidates: list[FishShadow] = [candidate] if isinstance(candidate, FishShadow) else candidate
     edge_retry = any(at_inland_frame_edge(f.cx, f.cy) for f in candidates)
     boundary_retry = False
+    last_frame_at = None
     for attempt, delay in enumerate((FISH_CONFIRM_SETTLE_S, FISH_RECHECK_S, FISH_RECHECK_S)):
         if attempt == 2 and not (boundary_retry or edge_retry):
             break
-        runtime.sleep(delay)
+        runtime.sleep(_recheck_wait(delay, last_frame_at))
         if runtime.stopped:
             return None
         frame = runtime.capture()
+        last_frame_at = task_time.monotonic()
         if frame is None:
             continue
         fishes = filter_castable_inland_fishes(
@@ -2210,20 +2222,24 @@ def _next_school_target(
 ) -> tuple[FishShadow, Frame] | None:
     """Confirm the whole shortlist together so a vanished first choice cannot hide its neighbours."""
     candidates: list[FishShadow] = []
+    last_frame_at = None
     for delay in (0.0, FISH_CONFIRM_SETTLE_S, FISH_RECHECK_S):
         if delay:
-            runtime.sleep(delay)
+            runtime.sleep(_recheck_wait(delay, last_frame_at))
         if runtime.stopped:
             break
         frame = runtime.capture()
+        last_frame_at = task_time.monotonic()
         if frame is None:
             continue
+        # Paired inference also populates this frame's water cache.
+        detected = detect_fish(frame)
         water = _water_mask(segment_frame(frame))
         if water is None and require_water:
             continue
         require_water = require_water or water is not None
         fishes = filter_castable_inland_fishes(
-            detect_fish(frame), target_quality=target_quality, skip_zones=skip_zones, now=task_time.monotonic(),
+            detected, target_quality=target_quality, skip_zones=skip_zones, now=task_time.monotonic(),
         )
         ready = [
             f for f in fishes
@@ -2549,7 +2565,8 @@ def run_inland_lake_fishing(
         pref = patrol_ref[0].pivot_lock_sign if patrol_ref else 0
         return _plan_pond_line(img, sr, pref)
 
-    if fish_detector_fn is None and get_fish_detector() is None:
+    fish_ai = get_fish_detector() if fish_detector_fn is None else None
+    if fish_detector_fn is None and fish_ai is None:
         runtime.log("缺少鱼影识别 ONNX 模型 resource/model/fish/fish_det.onnx，无法启动鱼塘自动钓鱼。")
         return InlandLakeFishingResult(False, 0, 0, 0, 0, "missing_fish_model")
 
@@ -2557,10 +2574,23 @@ def run_inland_lake_fishing(
     fish_frame: Frame | None = None
     fish_hits: list[FishShadow] = []
 
+    inference = PondInference(fish_ai if inland_seg is not None else None)
+
+    @timed_fn("detect")
+    def _scan_frame(img: Frame, *, refine: bool) -> tuple[InlandSegResult | None, list[FishShadow]]:
+        segment = _segment_frame if refine else _segment_water_only
+        seg, prediction = inference.scan(img, segment)
+        if prediction is not None and diagnostics is not None:
+            diagnostics["parallel_scans"] += 1
+        return seg, _detect_fish_with_water(img, _water_mask(seg), prediction=prediction)
+
     def detect_fish(img: Frame) -> list[FishShadow]:
         nonlocal fish_frame, fish_hits
         if img is not fish_frame:
-            fish_hits = _detect_fish_with_water(img, _water_mask(_segment_water_only(img)))
+            if img is last_image:
+                fish_hits = _detect_fish_with_water(img, _water_mask(last_seg))
+            else:
+                _, fish_hits = _scan_frame(img, refine=False)
             fish_frame = img
         return fish_hits
 
@@ -2570,6 +2600,7 @@ def run_inland_lake_fishing(
         water_mask: Frame | None = None,
         *,
         for_escape: bool = False,
+        prediction: FishPrediction | None = None,
     ) -> list[FishShadow]:
         if diagnostics is not None:
             diagnostics["detect_calls"] += 1
@@ -2581,6 +2612,7 @@ def run_inland_lake_fishing(
             mask_route_line=not for_escape,
             water_mask=water_mask,
             use_inland_seg=False,
+            prediction=prediction,
             diagnostics=diagnostics,
         )
 
@@ -2625,6 +2657,8 @@ def run_inland_lake_fishing(
     skip_zones: list[SkipZone] = []
     cooldown_until = 0.0
     scan_seconds = 0.0
+    session_clock = active_clock()
+    session_start = session_clock()
     tracker = (
         FishingSessionTracker(
             "inland_lake",
@@ -2636,7 +2670,7 @@ def run_inland_lake_fishing(
                 "patrol_profile": "line_contour_2d",
                 "maa_task_id": maa_task_id,
             },
-            clock=active_clock(),
+            clock=session_clock,
         )
         if stats_tracker is None
         else stats_tracker
@@ -2653,9 +2687,11 @@ def run_inland_lake_fishing(
             harvest_counts, counters.catches, fish_rarity=tracker.fish_rarity
         )
         harvest_note = f"；渔获统计：{harvest_summary}" if harvest_summary else ""
+        elapsed = session_clock() - session_start
+        rate = f"，折合 {3600 * counters.catches / elapsed:.1f} 条/小时" if elapsed >= 180 else ""
         return (
             f"鱼塘自动钓鱼{ending}{reason_tag}：沿白线走 {patrol.grid_steps} 步，"
-            f"共抛竿 {counters.casts} 次，完成收竿 {counters.catches} 条{eat_note}{fp_note}{harvest_note}。"
+            f"共抛竿 {counters.casts} 次，完成收竿 {counters.catches} 条{rate}{eat_note}{fp_note}{harvest_note}。"
         )
 
     def _footprints_account_key() -> str | None:
@@ -2830,10 +2866,9 @@ def run_inland_lake_fishing(
                     patrol.restore_pitch_quick(runtime, adapter)
                     continue
 
-            seg_res = _segment_frame(frame)
+            seg_res, detected = _scan_frame(frame, refine=True)
             water_mask = _water_mask(seg_res)
             cooling = now_t < cooldown_until
-            detected = _detect_fish_with_water(frame, water_mask=water_mask)
             castable = filter_castable_inland_fishes(
                 detected, target_quality=target_quality, skip_zones=skip_zones, now=now_t, diagnostics=diagnostics,
             )
@@ -3065,8 +3100,11 @@ def run_inland_lake_fishing(
         if budget is not None:
             stop_budget()
             scan_counts["active_ms"] = round(budget.total() * 1000)
-        patrol.close(adapter)
-        adapter.release()
+        try:
+            patrol.close(adapter)
+            adapter.release()
+        finally:
+            inference.close()
         finish_status = "completed" if completed and not runtime.stopped else "stopped"
         if not runtime.stopped and counters.telemetry_stop_reason in ("overlay_blocked", "network_disconnected"):
             finish_status = "interrupted"
@@ -3082,7 +3120,7 @@ def run_inland_lake_fishing(
             fish=harvest_counts,
         )
         if budget is not None:
-            # Local action profile only. Stages overlap: aim includes fish detection and capture.
+            # Local profile: aim includes detection; paired scans time segmentation inside detection.
             for name, value in scan_counts.items():
                 count(f"pond.{name}", value)
             count("pond.catches", counters.catches)

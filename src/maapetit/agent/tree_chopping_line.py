@@ -502,9 +502,8 @@ def detect_route_line(frame: Frame) -> Frame:
     return segment_line_route(frame)[0]
 
 
-def _line_candidates(hsv: Frame, light: LineLight) -> MaskBool:
+def _line_candidates(hue: Frame, sat: Frame, val: Frame, light: LineLight) -> MaskBool:
     """Bool mask of thin white / pale-blue pixels: the line's colors, before any check of the road around them."""
-    hue, sat, val = hsv[..., 0], hsv[..., 1], hsv[..., 2]
     whiteish = (sat <= LINE_WHITE_S_MAX) & ((val >= LINE_V_MIN) | ((val >= LINE_SHADE_V_MIN) & (hue < LINE_BLUE_H[0])))
     blue_v_min = LINE_DUSK_BLUE_V_MIN if light.dusk or light.sun == 0.0 else LINE_V_MIN
     blueish = (hue >= LINE_BLUE_H[0]) & (hue <= LINE_BLUE_H[1]) & (sat <= LINE_BLUE_S_MAX) & (val >= blue_v_min)
@@ -522,7 +521,8 @@ def _line_beside_soil(hsv: Frame, soil: Frame, light: LineLight) -> Frame:
     a hidden leg goes on, along the leg's own column.
     """
     h, w = soil.shape[:2]
-    cand = _line_candidates(hsv, light)
+    hue, sat, val = cv2.split(hsv)
+    cand = _line_candidates(hue, sat, val, light)
     s8 = (soil > 0).astype(np.uint8)
     k = LINE_FLANK_PX
     left = cv2.dilate(s8, np.ones((1, k), np.uint8), anchor=(k - 1, 0))
@@ -540,8 +540,9 @@ def _line_beside_soil(hsv: Frame, soil: Frame, light: LineLight) -> Frame:
 def _segment_line_route_uncached(frame: Frame, light: LineLight) -> tuple[Frame, Frame, Frame]:
     h, w = frame.shape[:2]
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    hue, sat, val = hsv[..., 0], hsv[..., 1], hsv[..., 2]
-    cand = _line_candidates(hsv, light)
+    # Reuse contiguous channels across the line and soil tests instead of strided full-frame reads.
+    hue, sat, val = cv2.split(hsv)
+    cand = _line_candidates(hue, sat, val, light)
 
     purple = (hue >= SOIL_PURPLE_H[0]) & (hue <= SOIL_PURPLE_H[1]) & (sat >= SOIL_PURPLE_S_MIN)
     sand = (hue >= SOIL_SAND_H[0]) & (hue <= SOIL_SAND_H[1]) & (sat >= SOIL_SAND_S_MIN)

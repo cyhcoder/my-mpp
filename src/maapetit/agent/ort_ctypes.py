@@ -86,7 +86,7 @@ def _onnxruntime_library_names() -> tuple[str, ...]:
     if os.name == "nt":
         return ("onnxruntime_maa.dll",)
     if sys.platform == "darwin":
-        return ("libonnxruntime_maa.dylib", "libonnxruntime.dylib")
+        return ("libonnxruntime_maa.dylib", "libonnxruntime.dylib", "libonnxruntime.1.19.2.dylib")
     # MaaFramework 5.14.2 Linux 包实际附带 libonnxruntime.so.1（导出 VERS_1.19.2）。
     return ("libonnxruntime_maa.so", "libonnxruntime.so.1", "libonnxruntime.so")
 
