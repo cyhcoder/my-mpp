@@ -259,6 +259,73 @@ class CatchOcrFilteringTests(unittest.TestCase):
         self.assertEqual(name, "沙丁鱼")
         self.assertEqual(rt.capture_calls, 0)
 
+    def test_clear_toast_limits_ocr_width_without_clipping_long_names(self) -> None:
+        from .test_harvest_stats import _make_toast_frame
+
+        for long_name in (False, True):
+            frame = _make_toast_frame()
+            if long_name:
+                frame[400:422:2, 160:457] = 240
+            rt = _FakeRuntime({})
+            rt.ocr = Mock(return_value=[_FakeHit("青鱼", (68, 400, 44, 22), 0.98)])
+            with self.subTest(long_name=long_name):
+                info = fv_mod.recognize_catch_info(rt, toast_frames=(frame,), live_fallback=False)
+                self.assertEqual(info.name, "青鱼")
+                x, y, w, h = rt.ocr.call_args.kwargs["roi"]
+                self.assertGreaterEqual(x + w, 457 if long_name else 160)
+                if not long_name:
+                    self.assertLessEqual(w, 240)
+
+    def test_split_toast_name_resolves_in_one_ocr_pass(self) -> None:
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        rt = _FakeRuntime({fv_mod.CATCH_TOAST_ROI: [
+            _FakeHit("金丝鱼", (113, 400, 64, 22), 0.98),
+            _FakeHit("白云", (68, 401, 44, 22), 0.98),
+        ]}, live_frame=frame)
+        info = fv_mod.recognize_catch_info(rt, toast_frames=(frame, frame.copy()), live_fallback=True)
+        self.assertEqual(info.name, "白云金丝鱼")
+        self.assertEqual(len(rt.ocr_calls), 1)
+        self.assertEqual(rt.capture_calls, 0)
+
+    def test_joined_catalog_name_beats_a_higher_scoring_species_suffix(self) -> None:
+        hits = [
+            _FakeHit("金翅雀鲷", (91, 399, 88, 22), 0.98),
+            _FakeHit("副", (68, 400, 22, 22), 0.93),
+        ]
+        texts = fv_mod.filter_catch_ocr_hits(hits, roi=fv_mod.CATCH_TOAST_ROI)
+        self.assertEqual(fv_mod.extract_catch_info(texts).name, "副金翅雀鲷")
+
+    def test_toast_fragments_require_same_row_adjacency_and_catalog_match(self) -> None:
+        roi = fv_mod.CATCH_TOAST_STACK_ROI
+        for suffix, expected in [
+            (_FakeHit("金丝鱼", (113, 343, 64, 22), 0.98), None),
+            (_FakeHit("金丝鱼", (185, 400, 64, 22), 0.98), None),
+            (_FakeHit("金丝鱼", (113, 400, 64, 22), 0.40), None),
+            (_FakeHit("怪鱼 x1", (113, 400, 64, 22), 0.98), None),
+            (_FakeHit("金丝鱼", (113, 400, 64, 22), 0.98), "白云金丝鱼"),
+        ]:
+            hits = [_FakeHit("白云", (68, 401, 44, 22), 0.98), suffix]
+            with self.subTest(suffix=suffix):
+                texts = fv_mod.filter_catch_ocr_hits(hits, roi=roi)
+                self.assertEqual(fv_mod.extract_catch_info(texts).name, expected)
+
+    def test_different_toast_pixels_still_get_a_second_chance(self) -> None:
+        first = np.zeros((720, 1280, 3), dtype=np.uint8)
+        second = first.copy()
+        second[401, 68] = 255
+        rt = _FakeRuntime({})
+        rt.ocr = Mock(side_effect=[[], [_FakeHit("罗非鱼", (68, 400, 66, 22), 0.98)]])
+        info = fv_mod.recognize_catch_info(rt, toast_frames=(first, second), live_fallback=False)
+        self.assertEqual(info.name, "罗非鱼")
+        self.assertEqual(rt.ocr.call_count, 2)
+
+    def test_identical_toast_crops_are_not_recognized_again(self) -> None:
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        rt = _FakeRuntime({}, live_frame=frame.copy())
+        info = fv_mod.recognize_catch_info(rt, toast_frames=(frame, frame.copy()), live_fallback=True)
+        self.assertIsNone(info.name)
+        self.assertEqual(rt.ocr_calls, [fv_mod.CATCH_TOAST_ROI, fv_mod.CATCH_TOAST_STACK_ROI])
+
     def test_recognize_catch_name_falls_back_to_stacked_roi(self) -> None:
         dummy_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
         rt = _FakeRuntime(

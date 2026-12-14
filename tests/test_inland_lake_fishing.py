@@ -66,6 +66,9 @@ class _DummyFishingVision:
     tool_tab_ready = False
     rod_action_ready = False
 
+    def detect_bite(self, _frame):
+        return None
+
     def is_tool_visible(self, _frame, _runtime=None, **_kw) -> bool:
         return True
 
@@ -627,6 +630,78 @@ class InlandControlTests(unittest.TestCase):
                 outcomes = [check(frame, t, 0.0) for t in (2.7, 6.1, 6.5, 6.9, 7.3)]
                 self.assertEqual(outcomes, [False] * 4 + [expected])
 
+    def test_late_bite_wins_over_pond_retraction(self) -> None:
+        from maapetit.agent import fishing_shared as shared, fishing_vision as vision
+        from ._fishing_fakes import FakeDialogueDetector, FakeFoodVision, FakeForegroundInput, FakeRuntime
+
+        for outcome in (shared.BiteEscaped(self.frame), shared.BiteTimeout(self.frame)):
+            fishing = FakeFishingVision()
+            with (
+                self.subTest(outcome=type(outcome)),
+                patch.object(shared, "confirm_cast_entered", return_value=shared.CastConfirmed(self.frame)),
+                patch.object(shared, "wait_for_bite", return_value=outcome),
+                patch.object(fishing, "detect_bite", return_value=SimpleNamespace(scale=1.0)),
+                patch.object(vision, "retract_cast_and_wait", return_value=False) as pull,
+                patch.object(vision, "run_reel_loop", return_value=vision.ReelResult("stopped", 0, False)) as reel,
+            ):
+                shared.finish_cast_and_reel(
+                    FakeRuntime(frames=[self.frame]), FakeForegroundInput(), fishing, FakeDialogueDetector(),
+                    FakeFoodVision(), policy=ilf._INLAND_CAST_REEL_POLICY, bite_timeout=20.0, reel_timeout=45.0,
+                    record_harvest=False, cast_idx=1,
+                )
+                pull.assert_not_called()
+                reel.assert_called_once()
+
+    def test_weak_edge_shadow_needs_water_and_must_not_bypass_hud_or_gold_thresholds(self) -> None:
+        # Detector output is letterboxed at half scale with 12 px of top padding.
+        output = np.zeros((1, 10, 6), dtype=np.float32)
+        for i, (x, y) in enumerate([(1100, 480), (880, 420), (840, 650), (1160, 530), (1110, 580)]):
+            output[0, i] = (x / 2, y / 2 + 12, 24, 16, 0.27, 0.03)
+        output[0, 5] = (540, 202, 24, 16, 0.03, 0.33)
+        water = _right_bank(710).water_mask
+        water[570:590, 1100:1120] = 0
+        day = np.full_like(self.frame, (110, 135, 75))
+        with (
+            patch("maapetit.agent.coastal_ai._load_onnx_net", return_value=object()),
+            patch("maapetit.agent.coastal_ai._infer_net", return_value=output) as infer,
+            patch("maapetit.agent.inland_fishing_vision.get_fish_detector", return_value=FishDetectorAI()),
+        ):
+            hits = detect_inland_fish_shadows(day, water_mask=water)
+            self.assertEqual({(f.cx, f.cy) for f in hits}, {(1100, 480), (840, 650)})
+            self.assertEqual(infer.call_count, 1)
+            self.assertFalse(detect_inland_fish_shadows(day, use_inland_seg=False))
+
+    def test_edge_shadow_can_reappear_after_stopping_or_a_single_bank_step(self) -> None:
+        edge, shifted = _shadow(1110, 480), _shadow(1050, 480)
+        scans = iter([[], [], [edge]])
+        with patch.object(self.world, "capture", return_value=self.frame):
+            result = ilf._confirm_inland_fish(
+                self.world, edge, lambda _: next(scans), target_quality="all", skip_zones=[],
+                segment_frame=lambda _: _right_bank(710),
+            )
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], edge)
+        approach, pulses = self._approach([(-60, 0)], [755, 695], [[], [], [shifted]], target=edge)
+        self.assertEqual(approach.target, shifted)
+        self.assertEqual(len(pulses), 1)
+
+    def test_shallow_water_at_end_of_ray_is_not_a_land_barrier(self) -> None:
+        fish = _shadow(766, 420)
+        self.assertTrue(is_ready_to_cast_inland(fish, water_mask=_right_bank(765).water_mask))
+        self.assertFalse(is_ready_to_cast_inland(fish, water_mask=_right_bank(769).water_mask))
+        self.assertFalse(is_ready_to_cast_inland(_shadow(880, 420), water_mask=_right_bank(879).water_mask))
+
+    def test_float_contact_protects_against_other_fish_and_long_occlusion(self) -> None:
+        seg = _right_bank(710)
+        for later in ([], [_shadow(1050, 400)]):
+            scans = iter([[_shadow(866, 400)]])
+            check, _ = ilf._make_inland_escape_checker(
+                lambda _: next(scans, later), (860, 400), segment_frame=lambda _: seg,
+            )
+            with self.subTest(later=later), patch.object(ilf, "detect_inland_bobber", return_value=(860, 400)):
+                for t in (3.0, 3.4, 3.8, 4.2, 11.6, 12.0, 12.4, 12.8, 13.2):
+                    self.assertFalse(check(self.frame, t, 0.0), t)
+
     def test_approaching_fish_and_popup_interrupt_fast_empty_streak(self) -> None:
         seg = _right_bank(710)
         frame = np.full_like(self.frame, (110, 135, 75))
@@ -801,6 +876,67 @@ class InlandControlTests(unittest.TestCase):
             self.assertEqual(sum(y for _, y in chunks), dy)
             pond.send_single(None, ret, 420, 0, move_fn=lambda *_a, **_kw: True)
             self.assertGreaterEqual(pond.approach_move(ret, 390, 400, 110)[0], -160)
+
+    def test_pond_flick_rejects_solid_ring_in_front_of_player_for_side_fish(self) -> None:
+        target = _shadow(850, 400)
+        front = CastReticle("hit", 640, 310, 0.95, 0.97, 0, 195)
+        start = CastReticle("miss", 640, 310, 0.9, 0.4, 8, 50)
+        red = CastReticle("red", 640, 440, 0.9, 0.4, 8, 50)
+        for first in (front, start):
+            rings = iter([first])
+
+            def ring(*_a, **_kw):
+                if move.called and move.call_args.args[1] == 0 and move.call_args.args[2] > 0:
+                    return red
+                return next(rings, front)
+
+            with (
+                self.subTest(first=first), _patrol_clock(self.world) as clock,
+                patch.object(self.world, "sleep", side_effect=clock.sleep),
+                patch.object(self.world, "capture", return_value=self.frame),
+                patch("maapetit.agent.fishing_vision.set_left_hold", return_value=True),
+                patch("maapetit.agent.navigation.controller.relative_camera", return_value=True) as move,
+                patch("maapetit.agent.coastal_vision.detect_runtime_reticle", side_effect=ring),
+            ):
+                result = aim_and_cast_reticle(
+                    self.world, self.world, _DummyCoastalVision(), _DummyFishingVision(),
+                    initial_target=target, fish_detector=lambda _: [target], ocean_side="right",
+                    direct_first_move=True, verify_fish_before_release=True, approach_tuning=ilf._INLAND_AIM_TUNING,
+                )
+                self.assertEqual(result.status, "cancelled")
+                self.assertEqual(result.red_xy, (640, 440))
+
+    def test_pond_flick_tracks_motion_and_rechecks_after_a_last_frame_slip(self) -> None:
+        for moving in (False, True):
+            scans = iter([850, 860, 870] if moving else [850, 850, 915])
+            final_x = 885 if moving else 915
+            moves = []
+
+            def steer(_controller, dx, dy, **_kw):
+                moves.append((dx, dy))
+                return True
+
+            def ring(*_args, **_kw):
+                return CastReticle("hit", final_x if moves else 850, 400, 0.95, 0.97, 0, 195)
+
+            with (
+                self.subTest(moving=moving), _patrol_clock(self.world) as clock,
+                patch.object(self.world, "sleep", side_effect=clock.sleep),
+                patch.object(self.world, "capture", return_value=self.frame) as capture,
+                patch("maapetit.agent.fishing_vision.set_left_hold", return_value=True),
+                patch("maapetit.agent.navigation.controller.relative_camera", side_effect=steer),
+                patch("maapetit.agent.coastal_vision.detect_runtime_reticle", side_effect=ring),
+            ):
+                result = aim_and_cast_reticle(
+                    self.world, self.world, _DummyCoastalVision(), _DummyFishingVision(),
+                    initial_target=_shadow(850, 400), fish_detector=lambda _: [_shadow(next(scans, final_x), 400)],
+                    direct_first_move=True, verify_fish_before_release=True, predictive_lead=True,
+                    approach_tuning=ilf._INLAND_AIM_TUNING, initial_evidence_frame=self.frame,
+                )
+                self.assertEqual(result.status, "hit_cast")
+                self.assertEqual(result.drop_xy, (final_x, 400))
+                self.assertGreaterEqual(capture.call_count, 6)
+                self.assertGreater(moves[0][0], 0)
 
     def test_pond_flick_waits_for_live_target_and_keeps_shared_defaults(self) -> None:
         target = _shadow(800, 400)
@@ -1392,7 +1528,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                 self.assertEqual(result.catches, 1)
                 self.assertEqual(world.stand_lateral.count(ord("D")), int(edge == 790))
 
-    def test_confirmed_frame_only_seeds_evidence_and_release_still_reads_two_live_frames(self) -> None:
+    def test_confirmed_frame_only_seeds_evidence_and_flick_release_reads_three_live_frames(self) -> None:
         world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 1)}, route_style="line")
         target = _shadow(875, 405)
         events = []
@@ -1422,7 +1558,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: _right_bank(755)),
         )
         self.assertEqual(result.catches, 1)
-        self.assertEqual(events, ["hold", "capture", "capture", "release"])
+        self.assertEqual(events, ["hold", "capture", "capture", "capture", "release"])
 
     def test_pond_statistics_separate_escape_cancellation_and_bite_timeout(self) -> None:
         from maapetit.agent.fishing_shared import BiteCancelled, BiteEscaped, BiteTimeout
@@ -1462,6 +1598,24 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                 inland_segmenter=SimpleNamespace(backend="test", segment=segment),
             )
         self.assertEqual(result.casts, 0)
+
+    def test_patrol_brakes_for_fish_one_pixel_before_cast_band(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-6, 1)}, route_style="line")
+        scans = iter([[_shadow(1060, 429)], [_shadow(1060, 430)]])
+        attempts = []
+
+        def aim(*_args, **kw):
+            attempts.append((kw["initial_target"], len(world.forward_yaws)))
+            return AimResult("hit_cast", world.capture(), drop_xy=(1060, 430))
+
+        with _patrol_clock(world):
+            self._run_world(
+                world, params={"max_grid_steps": 2, "max_catches": 1},
+                fish_detector_fn=lambda _: next(scans, []), aim_side_effect=aim,
+                reel_side_effect=lambda *_a, **_kw: CastCaught(name="test"),
+                inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: _right_bank(700)),
+            )
+        self.assertEqual(attempts, [(_shadow(1060, 430), 0)])
 
     def test_boundary_jitter_gets_one_live_recheck_without_extending_cast_range(self) -> None:
         inside, outside = _shadow(1060, 430), _shadow(1060, 429)
@@ -1890,7 +2044,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                 self.assertEqual(len(aim_calls), 1)
                 self.assertEqual(aim_calls[0]["direct_first_move"], expected_direct)
                 self.assertTrue(aim_calls[0]["verify_fish_before_release"])
-                self.assertFalse(aim_calls[0]["predictive_lead"])
+                self.assertEqual(aim_calls[0]["predictive_lead"], expected_direct)
                 self.assertTrue(any(f"抛竿策略：{expected_label}" in msg for msg in world.logs))
 
     def test_auto_radiant_screenshot_option_forwards_directory_uid_mask_and_invalid_dir(self) -> None:

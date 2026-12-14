@@ -649,25 +649,43 @@ def filter_catch_ocr_hits(
     """Filter OCR hits by confidence and text-box geometry, rejecting full-ROI fallback noise."""
     rx, _, rw, rh = roi
     if single_line:
+        # Only the first box must start at the icon. Follow tightly adjacent
+        # fragments on its baseline, never joining stacked rewards or HUD labels.
+        parts = sorted(
+            (hit for hit in hits if hit.text.strip() and hit.score >= min_score
+             and 10 <= hit.box[3] <= 46
+             and not (abs(hit.box[2] - rw) <= 4 and abs(hit.box[3] - rh) <= 4 and hit.box[3] >= 44)),
+            key=lambda hit: hit.box[0],
+        )
         accepted_single: list[tuple[float, str]] = []
-        for hit in hits:
-            text = hit.text.strip()
-            if not text:
+        consumed: set[int] = set()
+        for i, hit in enumerate(parts):
+            if i in consumed:
                 continue
-            score = float(hit.score)
-            if score < min_score:
-                continue
-            bx, _by, bw, bh = hit.box
-            # MaaFramework PaddleOCR returns box == full ROI when text detection finds nothing.
-            if abs(bw - rw) <= 4 and abs(bh - rh) <= 4 and bh >= 44:
-                continue
-            if bh < 10 or bh > 46:
-                continue
-            # Left-side gain toast text is anchored right beside the circular fish icon (x≈67..78);
-            # reject mid-screen player/world labels captured by the widened English toast ROI.
+            bx, by, bw, bh = hit.box
             if rw >= 120 and bx > rx + 44:
-                continue
-            accepted_single.append((score, text))
+                break
+            text = hit.text.strip()
+            right = bx + bw
+            combined = text
+            fragments: list[int] = []
+            for j in range(i + 1, len(parts)):
+                part = parts[j]
+                x, y, w, h = part.box
+                if x - right > 12:
+                    break
+                if x < right - 3 or abs((y + h / 2) - (by + bh / 2)) > 0.4 * min(bh, h):
+                    continue
+                separator = "" if _CJK_RE.search(combined) else " "
+                combined += separator + part.text.strip()
+                fragments.append(j)
+                right = x + w
+                candidate = _RADIANT_SUFFIX_RE.sub("", _TRAILING_QTY_RE.sub("", combined))
+                if _is_known_fish_name(candidate):
+                    # A higher-scoring suffix can itself name a different species.
+                    consumed.update(fragments)
+                    text = combined
+            accepted_single.append((hit.score, text))
         accepted_single.sort(key=lambda item: item[0], reverse=True)
         return [text for _, text in accepted_single]
 
@@ -779,19 +797,39 @@ def recognize_catch_info(
     if _is_known_fish_name(best_name) and (screenshot_dir is None or is_radiant):
         return CatchOcrResult(name=best_name, is_radiant=is_radiant)
 
+    # Cache only this catch's primary OCR crops. The badge outside the crop can
+    # still change rarity, and the stacked fallback searches a different region.
+    seen: list[tuple[Frame, list[str]]] = []
+
+    def toast_texts(frame: Frame, *, clear: bool) -> list[str]:
+        roi = CATCH_TOAST_ROI
+        if clear and screenshot_dir is None and getattr(runtime, "capture_horizontal_scale", 1.0) == 1.0:
+            # Use the full text band to find the last bright glyph, including the
+            # quantity/radiant suffix. Keep padding and the wide stacked fallback.
+            x, y, w, h = roi
+            band = frame[y:y + h, x:x + w]
+            bright = cv2.inRange(band, np.full(3, 190, np.uint8), np.full(3, 255, np.uint8))
+            columns = np.flatnonzero(bright.any(axis=0))
+            if columns.size:
+                roi = (x, y, min(w, max(192, int(columns[-1]) + 40)), h)
+        resolve = getattr(runtime, "anchor_roi", None)
+        x, y, w, h = resolve(roi) if resolve is not None else roi
+        crop = frame[y:y + h, x:x + w]
+        for previous, texts in seen:
+            if crop.size and np.array_equal(crop, previous):
+                return texts
+        texts = filter_catch_ocr_hits(runtime.ocr(roi=roi, frame=frame), roi=roi)
+        seen.append((crop.copy(), texts))
+        return texts
+
     for frame in toast_frames:
         frame_rarity: str | None = None
-        if score_catch_toast_frame(frame) > 0.0:
+        clear = score_catch_toast_frame(frame) > 0.0
+        if clear:
             rarity, _ = classify_catch_toast_rarity(frame)
             if rarity in ("gold", "purple", "normal"):
                 frame_rarity = rarity
-        t_hits = runtime.ocr(roi=CATCH_TOAST_ROI, frame=frame)
-        t_texts = filter_catch_ocr_hits(
-            t_hits,
-            roi=CATCH_TOAST_ROI,
-            min_score=CATCH_TOAST_MIN_OCR_SCORE,
-            single_line=True,
-        )
+        t_texts = toast_texts(frame, clear=clear)
         info = extract_catch_info(t_texts, observed_rarity=frame_rarity)
         note_radiant(info, frame, toast=True)
         best_name = _pick_better_catch_name(best_name, info.name)
@@ -816,14 +854,9 @@ def recognize_catch_info(
 
     if live_fallback and best_name is None:
         live = runtime.capture()
-        l_hits = runtime.ocr(roi=CATCH_TOAST_ROI, frame=live)
-        l_texts = filter_catch_ocr_hits(
-            l_hits,
-            roi=CATCH_TOAST_ROI,
-            min_score=CATCH_TOAST_MIN_OCR_SCORE,
-            single_line=True,
-        )
-        info = extract_catch_info(l_texts)
+        if not isinstance(live, np.ndarray) or not live.size:
+            return CatchOcrResult(name=best_name, is_radiant=is_radiant)
+        info = extract_catch_info(toast_texts(live, clear=score_catch_toast_frame(live) > 0.0))
         note_radiant(info, live, toast=True)
         if _is_known_fish_name(info.name):
             return CatchOcrResult(name=info.name, is_radiant=is_radiant)

@@ -20,7 +20,7 @@ import math
 import cv2
 import numpy as np
 
-from maapetit.agent.coastal_ai import get_fish_detector
+from maapetit.agent.coastal_ai import FishDetection, get_fish_detector
 from maapetit.agent.coastal_vision import (
     PLAYER_SCREEN_CENTER,
     FishShadow,
@@ -43,6 +43,7 @@ INLAND_LOWER_READY_MIN_Y: float = 430.0
 INLAND_LOWER_READY_MAX_DIST_PX: float = 520.0
 
 INLAND_AI_CONF_FISH: float = 0.30
+INLAND_AI_EDGE_CONF_FISH: float = 0.26
 INLAND_AI_CONF_GOLD: float = 0.36
 INLAND_AI_ESCAPE_CONF_FISH: float = 0.22
 INLAND_MIN_WATER_PX: int = 2000
@@ -181,6 +182,11 @@ def _normalize_water_for_fish_det(bgr: Frame, *, is_warm_sunset: bool) -> Frame:
     return np.clip(f * 1.42 + 14.0, 0.0, 255.0).astype(np.uint8)
 
 
+def at_inland_frame_edge(cx: float, cy: float) -> bool:
+    """Outer strips where the pond runs into the side and bottom HUD."""
+    return abs(cx - PLAYER_SCREEN_CENTER[0]) >= 420 or cy >= 600
+
+
 def detect_inland_fish_shadows(
     bgr: Frame,
     *,
@@ -214,10 +220,14 @@ def detect_inland_fish_shadows(
         water_mask=eff_water,
     )
     eff_max_y = int(bgr.shape[0]) if max_y is None else int(max_y)
-    ai_hits = list(
-        fish_ai.detect(
-            bgr,
-            conf_fish=conf_fish,
+    # Keep weak edge candidates from the same inference, not a second full-frame
+    # scan. Unlike normal detections they must actually be on segmented water.
+    edge_rescue = eff_water is not None and conf_fish == INLAND_AI_CONF_FISH
+
+    def detect(img: Frame) -> list[FishDetection]:
+        hits = fish_ai.detect(
+            img,
+            conf_fish=INLAND_AI_EDGE_CONF_FISH if edge_rescue else conf_fish,
             conf_gold=conf_gold,
             class_thresholds_before_nms=True,
             spatial_filters_before_nms=True,
@@ -230,29 +240,21 @@ def detect_inland_fish_shadows(
             pier_mask=None,
             player_xy=player_xy,
         )
-    )
+        if not edge_rescue or eff_water is None:
+            return hits
+        return [
+            d for d in hits if d.is_gold or d.confidence >= conf_fish
+            or (at_inland_frame_edge(d.cx, d.cy) and eff_water[int(d.cy), int(d.cx)] > 0)
+        ]
 
+    ai_hits = detect(bgr)
     if diagnostics is not None:
         # These are post-NMS hits, not raw model proposals. Include all fishing phases.
         diagnostics["primary_hits"] += len(ai_hits)
     is_warm_sunset, is_dim_night = _classify_water_lighting(bgr, eff_water)
     if eff_water is not None and (is_warm_sunset or is_dim_night):
         norm_bgr = _normalize_water_for_fish_det(bgr, is_warm_sunset=is_warm_sunset)
-        extra_hits = fish_ai.detect(
-            norm_bgr,
-            conf_fish=conf_fish,
-            conf_gold=conf_gold,
-            class_thresholds_before_nms=True,
-            spatial_filters_before_nms=True,
-            min_y=65,
-            max_y=eff_max_y,
-            hud_mask=hud_and_land,
-            exclude_xy=exclude_xy,
-            water_mask=eff_water,
-            max_water_dist_px=INLAND_WATER_MAX_DIST_PX,
-            pier_mask=None,
-            player_xy=player_xy,
-        )
+        extra_hits = detect(norm_bgr)
         if diagnostics is not None:
             diagnostics["extra_passes"] += 1
             diagnostics["extra_hits"] += len(extra_hits)
@@ -424,7 +426,10 @@ def is_fish_separated_by_land_barrier(
     # 2. Detect wide land peninsula separating player from the next pond ahead.
     first_w_idx = next((idx for idx, v in enumerate(samples) if v), None)
     if first_w_idx is None:
-        return True
+        # The last ray sample is at 96%. A close fish can sit just inside the water lip.
+        x, y = round(fx * w / 1280), round(fy * h / 720)
+        return not (total_dist <= INLAND_LAND_BARRIER_MAX_SPAN_PX
+                    and 0 <= x < w and 0 <= y < h and water_mask[y, x] > 0)
     first_t = 0.06 + (0.90 * first_w_idx / max(1, _BARRIER_RAY_SAMPLES - 1))
     land_span_px = first_t * total_dist
     if land_span_px > INLAND_LAND_BARRIER_MAX_SPAN_PX:

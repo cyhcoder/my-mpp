@@ -650,6 +650,7 @@ class CastReelPolicy:
     escaped_retract_log_fmt: str
     incomplete_reel_log_fmt: str
     red_line_bounds: tuple[int, int, int, int]
+    recheck_before_retract: bool = False
 
 
 @dataclass(frozen=True)
@@ -860,6 +861,20 @@ def finish_cast_and_reel(
         if not bite_res.cast_cancelled:
             _fv.retract_cast_and_wait(runtime, adapter, vision)
         return CastDurationReached()
+    if policy.recheck_before_retract and isinstance(bite_res, (BiteEscaped, BiteTimeout)):
+        # Segmentation can span the first bite frame. Never click on the older verdict alone.
+        if runtime.stopped:
+            return CastStopped()
+        latest = runtime.capture()
+        if runtime.stopped:
+            return CastStopped()
+        hit = vision.detect_bite(latest)
+        if hit is not None:
+            bite_res = BiteDetected(hit, latest)
+        elif detector.detect(latest) is not None:
+            bite_res = BiteEarlyDialogue(latest)
+        if runtime.stopped:
+            return CastStopped()
     if isinstance(bite_res, (BiteEscaped, BiteTimeout)):
         escaped_retract = isinstance(bite_res, BiteEscaped)
         runtime.log(

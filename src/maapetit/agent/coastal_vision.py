@@ -133,7 +133,7 @@ _CAST_DIRECT_DRIFT_PX = 8.0
 
 @dataclass(frozen=True)
 class ReticleApproachTuning:
-    """Opt-in approach settings; never change hit verification, probes or cancellation."""
+    """Opt-in approach and tracking settings for inland casts."""
 
     first_fraction: float
     far_scale: float
@@ -145,6 +145,7 @@ class ReticleApproachTuning:
     step_settle_s: float
     track_initial_target: bool = False
     red_stall_frames: int = 0
+    flick_lead_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -3531,18 +3532,59 @@ class _TrackedFish:
             return replace(self, vx=0.0, vy=0.0, vel_samples=0)
         return replace(self, vx=vx, vy=vy)
 
-    def lead_offset(self, *, enabled: bool) -> tuple[float, float]:
+    def lead_offset(self, *, enabled: bool, horizon_s: float = 0.45) -> tuple[float, float]:
         if not enabled or self.vel_samples < 2:
             return (0.0, 0.0)
         speed = math.hypot(self.vx, self.vy)
         if speed < 26.0:
             return (0.0, 0.0)
-        lead_dist = min(42.0, speed * 0.45)
+        lead_dist = min(42.0, speed * horizon_s)
         return ((self.vx / speed) * lead_dist, (self.vy / speed) * lead_dist)
 
     @property
     def speed(self) -> float:
         return math.hypot(self.vx, self.vy)
+
+
+@dataclass
+class _PondFlickLock:
+    """Require a stable ring on the tracked fish, not just any solid ring."""
+
+    anchor: tuple[int, int] | None = None
+    frames: int = 0
+    centered_once: bool = False
+
+    def reset(self) -> None:
+        self.anchor = None
+        self.frames = 0
+
+    def observe(
+        self, ret: CastReticle, target: _TrackedFish, now: float, *, lead_s: float,
+    ) -> Literal["steer", "wait", "release", "lost"]:
+        if not target.live_synced:
+            return "lost" if target.first_snap_miss_streak >= 2 else "wait"
+        if now - target.last_seen_at > 0.40:
+            return "lost"
+        if ret.state != "hit":
+            self.reset()
+            return "steer"
+        dx, dy = target.x - ret.cx, target.y - ret.cy
+        lead_x, lead_y = target.lead_offset(enabled=lead_s > 0, horizon_s=lead_s)
+        distance = max(math.hypot(dx, dy), math.hypot(dx + lead_x, dy + lead_y))
+        if distance > _CAST_DIRECT_NEAR_PX or (not self.centered_once and distance >= _COASTAL_CAST_CENTER_MIN_OFFSET):
+            self.reset()
+            if distance <= _CAST_DIRECT_NEAR_PX:
+                self.centered_once = True
+            return "steer"
+        if self.anchor is None or math.dist(self.anchor, (ret.cx, ret.cy)) > 2 * _CAST_DIRECT_DRIFT_PX:
+            self.anchor = (ret.cx, ret.cy)
+            self.frames = 0
+        # A missed shadow may be hidden by the ring. Wait through it, but only
+        # count live observations, including the actual frame used for release.
+        if target.last_seen_at != now:
+            return "wait"
+        self.frames += 1
+        return "release" if self.frames >= 3 else "wait"
 
 
 @dataclass(frozen=True)
@@ -4110,6 +4152,7 @@ def _compute_steering_step(
     evidence: _AimEvidence,
     runtime: RuntimeProtocol,
     direct_first_move: bool = False,
+    lead_horizon_s: float = 0.45,
 ) -> _SteeringMove | _LoopExit:
     """Advance `_AimPhase` by one tick and compute the reticle delta (or loop exit)."""
     if isinstance(phase, _AwaitingTarget):
@@ -4154,7 +4197,7 @@ def _compute_steering_step(
             return _ExitNeedCancelPull(reason="on_target_miss", abort_triggered=False, target=target)
         return _SteeringMove(phase=probing, move=servo.probe_move(ret, probing))
 
-    lead_x, lead_y = target.lead_offset(enabled=predictive_lead)
+    lead_x, lead_y = target.lead_offset(enabled=predictive_lead, horizon_s=lead_horizon_s)
     direct = (
         direct_first_move and target.live_synced and isinstance(phase, _ApproachTarget)
         and dist > _CAST_DIRECT_MIN_DISTANCE
@@ -4636,6 +4679,12 @@ def aim_and_cast_reticle(
     # use the new locked-camera position.
     trace_approach = direct_first_move and track_coastal_target
     direct_pending = trace_approach
+    pond_lock = None
+    lead_s = 0.45
+    if (approach_tuning is not None and approach_tuning.flick_lead_s > 0
+            and direct_pending and verify_fish_before_release):
+        pond_lock = _PondFlickLock()
+        lead_s = approach_tuning.flick_lead_s if predictive_lead else 0.0
     relock_pending = approach_tuning is not None and direct_pending
     approach_moves = 0
     red_streak = 0
@@ -4707,7 +4756,8 @@ def aim_and_cast_reticle(
             evidence.last_frame = frame
             evidence.last_aim_frame = frame
 
-            ret = _detect_reticle(frame, None if missing_ret_streak > 0 else servo.predict_hint())
+            hint = pond_lock.anchor if pond_lock is not None and pond_lock.anchor else servo.predict_hint()
+            ret = _detect_reticle(frame, None if missing_ret_streak > 0 else hint)
             evidence.last_ret = ret
             if ret is None or ret.state != "red":
                 red_streak = 0
@@ -4721,6 +4771,8 @@ def aim_and_cast_reticle(
                     )
                     break
             if ret is None:
+                if pond_lock is not None:
+                    pond_lock.reset()
                 missing_ret_streak += 1
                 max_missing = 7 if unhide_upward_on_miss else 6
                 if debug_hud.is_active():
@@ -4812,7 +4864,8 @@ def aim_and_cast_reticle(
             # Gate incidental gold-target hits before the final release check. Ordinary casts
             # must not be gated against pre-aim coordinates: holding LMB shifts the camera
             # by ~70-190 px, and the game's solid ring can lock well off the fish center.
-            hit_allowed = True
+            # Pond flicks validate after tracking the fish in this very frame.
+            hit_allowed = pond_lock is None
             if (
                 cur_target is not None
                 and (quality_policy == "gold_only" or cur_target.is_gold)
@@ -4821,7 +4874,7 @@ def aim_and_cast_reticle(
             ):
                 hit_allowed = False
 
-            if ret.state == "hit":
+            if ret.state == "hit" and pond_lock is None:
                 direct_pending = False
             rechecked = False
             if ret.state == "hit" and hit_allowed and verify_fish_before_release:
@@ -4883,7 +4936,19 @@ def aim_and_cast_reticle(
             # self-detected as a moving fish shadow.
             if not rechecked:
                 ret_exclude = (float(ret.cx), float(ret.cy)) if ret.state in ("hit", "miss") else None
+                if pond_lock is not None and ret.state == "hit":
+                    ret_exclude = None
                 all_fishes = _scan_fish(frame, ret_exclude, _phase_first_live_snap(phase))
+                if pond_lock is not None and cur_target is not None:
+                    # A side fish cannot become a different fish at the player's feet
+                    # just because the aiming camera zoomed or the target disappeared.
+                    dx = cur_target.x - PLAYER_SCREEN_CENTER[0]
+                    all_fishes = [
+                        f for f in all_fishes if f.is_gold == cur_target.is_gold and (
+                            not cur_target.first_live_snap or abs(dx) < 120
+                            or math.copysign(1, dx) * (f.cx - PLAYER_SCREEN_CENTER[0]) >= 40
+                        )
+                    ]
                 phase = _refresh_phase_from_scan(
                     phase,
                     ret,
@@ -4893,6 +4958,24 @@ def aim_and_cast_reticle(
                     quality_policy=quality_policy,
                     runtime=runtime,
                 )
+
+            if pond_lock is not None and isinstance(phase, (_ApproachTarget, _MicroProbing)):
+                target = phase.target
+                decision = pond_lock.observe(ret, target, now_t, lead_s=lead_s)
+                if decision == "lost":
+                    loop_exit = _ExitNeedCancelPull(reason="target_lost", abort_triggered=ret.state == "red", target=target)
+                    break
+                if decision == "wait":
+                    # A stationary check is not another sample of the last mouse move.
+                    servo.clear_history()
+                    runtime.sleep(0.05)
+                    continue
+                if decision == "release":
+                    if runtime.stopped or task_time.monotonic() >= aim_deadline:
+                        break
+                    evidence.record_hit(frame, ret)
+                    loop_exit = _ExitHitLocked(ret=ret, aim_frame=frame, target=target)
+                    break
 
             clamp_outcome = _update_clamp_state(phase, ret, servo, runtime=runtime)
             if isinstance(clamp_outcome, _ExitNeedCancelPull):
@@ -4918,6 +5001,7 @@ def aim_and_cast_reticle(
                 evidence=evidence,
                 runtime=runtime,
                 direct_first_move=direct_pending,
+                lead_horizon_s=lead_s,
             )
             direct_pending = False
             if not isinstance(step_outcome, _SteeringMove):
@@ -4989,6 +5073,11 @@ def aim_and_cast_reticle(
         elif isinstance(loop_exit, _ExitHitLocked):
             plan = _ReleaseCastNow(kind="hit_cast", frame=loop_exit.aim_frame, target=loop_exit.target)
         else:
+            last = evidence.last_ret
+            if (pond_lock is not None and last is not None and last.cy < PLAYER_SCREEN_CENTER[1]
+                    and abs(last.cx - PLAYER_SCREEN_CENTER[0]) <= _CAST_DIRECT_NEAR_PX):
+                # A failed turn left the ring straight ahead, not on the target bank.
+                cancel_direction = "down"
             plan = _execute_cancel_pull(
                 loop_exit,
                 runtime=runtime,

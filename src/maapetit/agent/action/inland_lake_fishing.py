@@ -115,6 +115,7 @@ from maapetit.agent.inland_fishing_vision import (
     SKIP_ZONE_TTL_S,
     FishCooldown,
     SkipZone,
+    at_inland_frame_edge,
     clear_inland_water_for_empty_check,
     detect_inland_bobber,
     detect_inland_fish_shadows,
@@ -189,6 +190,7 @@ ESCAPE_STALE_CHECK_AFTER_S: float = 7.5
 ESCAPE_CHECK_INTERVAL_S: float = 0.35
 ESCAPE_CHECK_RADIUS_PX: float = 105.0
 ESCAPE_STALE_RADIUS_PX: float = 75.0
+FLOAT_CONTACT_RADIUS_PX: float = 60.0
 ESCAPE_APPROACHING_MAX_RADIUS_PX: float = 165.0
 ESCAPE_APPROACHING_MIN_STEP_PX: float = 12.0
 ESCAPE_MISS_STREAK: int = 3
@@ -236,6 +238,7 @@ _INLAND_AIM_TUNING = ReticleApproachTuning(
     step_settle_s=0.055,
     track_initial_target=True,
     red_stall_frames=3,
+    flick_lead_s=0.18,
 )
 
 _INLAND_MODE_CONFIG = FishingModeConfig(
@@ -250,6 +253,7 @@ _INLAND_CAST_REEL_POLICY = CastReelPolicy(
     escaped_retract_log_fmt="第 {cast_idx} 竿落点附近鱼影已游走，提前收竿重寻。",
     incomplete_reel_log_fmt="第 {cast_idx} 竿收线未完成（{reel_outcome}），继续沿白线巡逻。",
     red_line_bounds=COAST_RED_LINE_ROI,
+    recheck_before_retract=True,
 )
 
 
@@ -536,7 +540,7 @@ def _approach_shore_airwall(
     prev_frame = settled
     hit_airwall = False
     matched = None
-    for attempt in range(2):
+    for attempt in range(3 if at_inland_frame_edge(target.cx, target.cy) else 2):
         if attempt:
             runtime.sleep(SHORE_RECHECK_S)
             if runtime.stopped:
@@ -1078,9 +1082,10 @@ def _confirm_inland_fish(
 ) -> tuple[FishShadow, Frame] | None:
     """Confirm the patrol shortlist together; a direct-cast retry still locks one fish."""
     candidates: list[FishShadow] = [candidate] if isinstance(candidate, FishShadow) else candidate
+    edge_retry = any(at_inland_frame_edge(f.cx, f.cy) for f in candidates)
     boundary_retry = False
     for attempt, delay in enumerate((FISH_CONFIRM_SETTLE_S, FISH_RECHECK_S, FISH_RECHECK_S)):
-        if attempt == 2 and not boundary_retry:
+        if attempt == 2 and not (boundary_retry or edge_retry):
             break
         runtime.sleep(delay)
         if runtime.stopped:
@@ -1146,6 +1151,7 @@ def _make_inland_escape_checker(
     """
     no_fish_streak = empty_streak = clear_streak = 0
     fish_was_close = False
+    contact_xy: tuple[int, int] | None = None
     last_check_at: float | None = None
     prev_nearest_dist: float | None = None
     anchored_bobber_xy: tuple[int, int] | None = None
@@ -1158,7 +1164,9 @@ def _make_inland_escape_checker(
 
     def _check(frame: Frame, now_b: float, bite_start: float) -> bool:
         nonlocal no_fish_streak, last_check_at, prev_nearest_dist, anchored_bobber_xy, pending_bobber_xy
-        nonlocal empty_streak, clear_streak, fish_was_close
+        nonlocal empty_streak, clear_streak, fish_was_close, contact_xy
+        if contact_xy is not None and (anchored_bobber_xy is not None or segment_frame is None):
+            return False
         if drop_xy is None and anchored_bobber_xy is None and segment_frame is None:
             return False
         elapsed = now_b - bite_start
@@ -1167,7 +1175,8 @@ def _make_inland_escape_checker(
         if last_check_at is not None and (now_b - last_check_at) < ESCAPE_CHECK_INTERVAL_S:
             return False
         if last_check_at is not None and now_b - last_check_at > 1.0:
-            clear_streak = 0
+            no_fish_streak = empty_streak = clear_streak = 0
+            prev_nearest_dist = None
         last_check_at = now_b
 
         water_mask: Frame | None = None
@@ -1201,6 +1210,13 @@ def _make_inland_escape_checker(
         ref_xy = anchored_bobber_xy if anchored_bobber_xy is not None else drop_xy
         if ref_xy is None:
             return False
+        # Ripples can hide a fish on the float while unrelated fish stay visible.
+        # Only a corrected float position can invalidate contact for this cast.
+        if contact_xy is not None:
+            if math.dist(contact_xy, ref_xy) <= FLOAT_CONTACT_RADIUS_PX:
+                return False
+            contact_xy = None
+            fish_was_close = False
         dx0, dy0 = ref_xy
         detected = (
             detect_fish_with_water(frame, water_mask)
@@ -1238,6 +1254,8 @@ def _make_inland_escape_checker(
 
         empty_streak = clear_streak = 0
         nearest_dist = min(math.hypot(f.cx - dx0, f.cy - dy0) for f in detected)
+        if nearest_dist <= FLOAT_CONTACT_RADIUS_PX:
+            contact_xy = ref_xy
         eff_radius = ESCAPE_STALE_RADIUS_PX if elapsed >= ESCAPE_STALE_CHECK_AFTER_S else ESCAPE_CHECK_RADIUS_PX
         approaching = (
             nearest_dist <= ESCAPE_APPROACHING_MAX_RADIUS_PX
@@ -2266,6 +2284,14 @@ def run_inland_lake_fishing(
             )
             if castable:
                 ready_fishes = _patrol_targets(castable, water_mask, approach_shore)
+                if not ready_fishes and water_mask is not None and not cooling:
+                    # Stop for a borderline shadow, but require the next live frame to
+                    # satisfy the normal cast/approach limits before acting on it.
+                    ready_fishes = [
+                        f for f in castable
+                        if f.dist_to_player <= inland_cast_limit_px(f.cy + 6) + 6
+                        and not is_fish_separated_by_land_barrier(f, water_mask)
+                    ]
                 if diagnostics is not None:
                     diagnostics["reject_unreachable"] += len(castable) - len(ready_fishes)
                     diagnostics["shortlisted"] += len(ready_fishes)
@@ -2321,7 +2347,7 @@ def run_inland_lake_fishing(
                             skip_zones=skip_zones,
                             target_quality=target_quality,
                             verify_fish_before_release=cast_strategy.verify_fish_before_release,
-                            predictive_lead=cast_strategy.predictive_lead,
+                            predictive_lead=cast_strategy.direct_first_move or cast_strategy.predictive_lead,
                             direct_first_move=cast_strategy.direct_first_move,
                             bite_timeout=bite_timeout,
                             reel_timeout=reel_timeout,
