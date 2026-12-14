@@ -2801,6 +2801,63 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         self.assertEqual(res.casts, 2)
         self.assertEqual(res.catches, 1)
 
+    def _start_on_pond_frame(self, frame, line, water):
+        world = _VirtualTileWorld({}, route_style="line", axe_equipped=True)
+        seg = InlandSegResult(line, water, int(np.count_nonzero(line)), int(np.count_nonzero(water)),
+                              soil_mask=np.zeros_like(line))
+        with (
+            _patrol_clock(world),
+            patch.object(world, "capture", return_value=frame),
+            patch.object(ilf, "game_hour_now", return_value=12.0),
+        ):
+            result = self._run_world(
+                world,
+                params={"align_camera": False, "enable_sprint": False, "max_grid_steps": 1},
+                fish_detector_fn=lambda _: [],
+                aim_side_effect=lambda *_a, **_kw: self.fail("unexpected aim"),
+                inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: seg),
+            )
+        return result.stop_reason, world.forward_yaws
+
+    def test_pond_line_recovery_when_segmentation_misses_the_forward_track(self) -> None:
+        empty = np.zeros((720, 1280), np.uint8)
+        rear = empty.copy()
+        rear[470:, 632:648] = 255
+        distant = empty.copy()
+        distant[100:250, 155:175] = 255
+        for scene, mask, grass, road, ribbon in (
+            ("shadow", empty, (24, 71, 30), (19, 44, 79), (123, 127, 130)),
+            ("dark blue", empty, (18, 52, 22), (31, 26, 28), (90, 70, 54)),
+            ("night", empty, (40, 37, 7), (24, 22, 20), (117, 87, 57)),
+            ("rear only", rear, (73, 68, 13), (44, 40, 38), (214, 159, 105)),
+            ("distant only", distant, (45, 130, 55), (35, 80, 145), (225, 232, 238)),
+        ):
+            with self.subTest(scene=scene):
+                frame = np.full((720, 1280, 3), grass, np.uint8)
+                frame[:, 602:679] = road
+                frame[:, 632:649] = ribbon
+                if scene == "shadow":
+                    frame[270:465, 575:705] = (35, 105, 92)  # A little taller than the default sprite mask.
+                self.assertEqual(self._start_on_pond_frame(frame, mask, empty), ("max_steps_reached", [0.0]))
+
+    def test_pond_line_recovery_rejects_water_parallel_track_and_real_end(self) -> None:
+        rear = np.zeros((720, 1280), np.uint8)
+        rear[470:, 632:648] = 255
+        for scene, x, start_y in (
+            ("water", 640, 0), ("parallel", 840, 0), ("end", 640, 470), ("glint", 640, 470),
+        ):
+            with self.subTest(scene=scene):
+                frame = np.full((720, 1280, 3), (45, 130, 55), np.uint8)
+                frame[start_y:, x - 38:x + 39] = (35, 80, 145)
+                frame[start_y:, x - 8:x + 9] = (225, 232, 238)
+                water = np.zeros_like(rear)
+                if scene == "water":
+                    water[:450, 590:690] = 255
+                if scene == "glint":
+                    frame[248:306, 602:679] = (35, 80, 145)
+                    frame[248:306, 632:649] = (225, 232, 238)
+                self.assertEqual(self._start_on_pond_frame(frame, rear, water), ("no_start_line", []))
+
     def test_no_start_line_stops_cleanly(self) -> None:
         world = _VirtualTileWorld({}, start_xy=(0.0, 0.0), axe_equipped=True, route_style="line")
         result = self._run_world(

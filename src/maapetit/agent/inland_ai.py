@@ -273,10 +273,11 @@ def extract_soil_sandwich_white_line(
         corridor,
         valid_land,
         soil_b,
-        sat_max=124,
+        # Only in dark scenes, allow the same blue tint as the soil-guided detector.
+        sat_max=134 if L_p88 < 78.0 else 124,
         tophat_min=15,
         lum_delta=18.0,
-        lum_floor=78.0,
+        lum_floor=min(78.0, max(60.0, L_p88 + 18.0)),
         min_area=50,
         min_span=15,
         min_halo_soil_ratio=0.26,

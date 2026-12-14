@@ -110,7 +110,12 @@ from maapetit.agent.food_vision import FoodVision, dismiss_overeat_confirm, perf
 from maapetit.agent.game_keys import Binding
 from maapetit.agent.game_view import DisplayProfile
 from maapetit.agent.img_types import Frame
-from maapetit.agent.inland_ai import InlandSegmenterAI, InlandSegResult, get_inland_segmenter
+from maapetit.agent.inland_ai import (
+    InlandSegmenterAI,
+    InlandSegResult,
+    extract_soil_sandwich_white_line,
+    get_inland_segmenter,
+)
 from maapetit.agent.inland_fishing_vision import (
     INLAND_AI_CONF_FISH,
     INLAND_AI_ESCAPE_CONF_FISH,
@@ -136,6 +141,7 @@ from maapetit.agent.inland_fishing_vision import (
 from maapetit.agent.navigation.beacon_nav import SPRINT_GLOW_ROI, VK_LSHIFT, _is_sprinting
 from maapetit.agent.navigation.controller import ForegroundInput, relative_camera
 from maapetit.agent.navigation.line_contour import (
+    DEFAULT_LOOKAHEAD_PX,
     LineContour2DPlan,
     plan_white_line_contour_2d,
     should_white_line_sprint,
@@ -165,12 +171,14 @@ from maapetit.agent.tree_chopping_line import (
     GAME_DEFAULT_SUNSET_H,
     LineLight,
     LineRouteView,
+    detect_route_line,
     game_hour_now,
     line_light,
     observe_line_route,
     parse_sun_hours,
     set_line_light,
 )
+from maapetit.agent.tree_chopping_vision import GRID_STEP_Y, PLAYER_TILE_CENTER_XY
 
 PATROL_TICK_S: float = 0.12
 STEP_UNIT_S: float = 0.24
@@ -672,6 +680,39 @@ def _return_to_white_line(
 FishDetectorFn = Callable[[Frame], list[FishShadow]]
 PlanLineFn = Callable[[Frame], LineContour2DPlan]
 RouteEndMode = Literal["turnaround", "stop"]
+
+
+def _plan_pond_line(frame: Frame, seg: InlandSegResult | None, preferred_side_sign: int) -> LineContour2DPlan:
+    ai_mask = seg.white_line_mask if seg is not None and seg.white_line_px >= 600 else None
+    plan = plan_white_line_contour_2d(frame, seg_white_line_mask=ai_mask, preferred_side_sign=preferred_side_sign)
+    if plan.found and not plan.at_dead_end:
+        return plan
+
+    def nearby_route(mask: Frame) -> LineContour2DPlan | None:
+        candidate = plan_white_line_contour_2d(frame, line_mask=mask, preferred_side_sign=preferred_side_sign)
+        # reach_px credits the hidden span under the player. Require a visible tile as well,
+        # so a short reflection beyond the end or a distant parallel track cannot restart patrol.
+        if (
+            candidate.found and not candidate.at_dead_end
+            and candidate.mask_px >= 600 and candidate.dist_to_line_px <= 90.0
+            and abs(candidate.seed_xy[1] - PLAYER_TILE_CENTER_XY[1]) <= DEFAULT_LOOKAHEAD_PX
+            and math.dist(candidate.seed_xy, candidate.preview_xy) >= GRID_STEP_Y
+        ):
+            return candidate
+        return None
+
+    # A rear-only or remote AI fragment can suppress the normal colour detector entirely.
+    water = seg.water_mask if seg is not None else None
+    if ai_mask is not None:
+        visible = detect_route_line(frame)
+        if water is not None and water.shape == visible.shape:
+            visible = cv2.subtract(visible, water)
+        recovered = nearby_route(visible)
+        if recovered is not None:
+            return recovered
+
+    # In shadow both neural classes (line and soil) can be empty. Check the soil on both sides independently.
+    return nearby_route(extract_soil_sandwich_white_line(frame, water_mask=water)) or plan
 
 
 def _normalize_route_end_mode(raw: object) -> RouteEndMode:
@@ -2505,9 +2546,8 @@ def run_inland_lake_fishing(
         if not use_default_plan:
             return plan_line_fn(img)
         sr = _segment_frame(img) if seg_res is None else seg_res
-        wl_m = sr.white_line_mask if (sr is not None and sr.white_line_px >= 600) else None
         pref = patrol_ref[0].pivot_lock_sign if patrol_ref else 0
-        return plan_white_line_contour_2d(img, seg_white_line_mask=wl_m, preferred_side_sign=pref)
+        return _plan_pond_line(img, sr, pref)
 
     if fish_detector_fn is None and get_fish_detector() is None:
         runtime.log("缺少鱼影识别 ONNX 模型 resource/model/fish/fish_det.onnx，无法启动鱼塘自动钓鱼。")
