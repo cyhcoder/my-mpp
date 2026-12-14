@@ -17,8 +17,9 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
+import os
 from pathlib import Path
 from typing import Any, Literal, assert_never
 import time as wall_time
@@ -149,8 +150,10 @@ from maapetit.agent.network_recovery import (
     NetworkRecovered,
     NetworkStopped,
 )
+from maapetit.agent.performance import count
 from maapetit.agent.registration import agent_action
-from maapetit.agent.task_control import active_clock, task_time
+from maapetit.agent.task_control import TaskStopped, active_clock, task_time
+from maapetit.agent.time_budget import start_budget, stop_budget, timed, timed_fn
 from maapetit.agent.tree_chopping_line import (
     GAME_DEFAULT_SUNRISE_H,
     GAME_DEFAULT_SUNSET_H,
@@ -193,9 +196,14 @@ ESCAPE_EMPTY_MISS_STREAK: int = 5
 ESCAPE_MIN_WATER_PX_FOR_EMPTY: int = 10000
 RECAST_SEARCH_RADIUS_PX: float = 300.0
 MAX_CONSECUTIVE_SCHOOL_FAILURES: int = 2
+MAX_AIM_INPUT_FAILURES: int = 3
 SCHOOL_GUARD_INTERVAL: int = 5
 MAX_MISSING_LINE_TICKS: int = 12
+MAX_BLIND_WALK_TICKS: int = 6
 MAX_TURNAROUND_STREAK: int = 2
+MAX_PIVOT_TICKS: int = 18
+FROZEN_PATROL_S: float = 4.0
+FROZEN_PATROL_FRAMES: int = 6
 DEAD_END_CONFIRM_TICKS: int = 2
 SHORE_APPROACH_PULSE_S: float = 0.24
 SHORE_APPROACH_SETTLE_S: float = 0.12
@@ -226,6 +234,8 @@ _INLAND_AIM_TUNING = ReticleApproachTuning(
     relock_s=0.04,
     direct_settle_s=0.105,
     step_settle_s=0.055,
+    track_initial_target=True,
+    red_stall_frames=3,
 )
 
 _INLAND_MODE_CONFIG = FishingModeConfig(
@@ -270,12 +280,17 @@ class _SessionCounters:
     gold_catches: int = 0
     new_catches: int = 0
     aim_cancels: int = 0
+    aim_input_failures: int = 0
     cancel_reasons: Counter[str] = field(default_factory=Counter)
     escaped: int = 0
     misses: int = 0
     timeouts: int = 0
     stop_reason: str = ""
     telemetry_stop_reason: str = ""
+    diagnostics: Counter[str] | None = None
+
+    def note_timeout(self) -> None:
+        self.timeouts += 1
 
 
 @dataclass(frozen=True)
@@ -395,14 +410,25 @@ def _measure_shore_distance_px(
     total = math.hypot(tx - px, ty - py)
     if total < 1.0:
         return 0.0
-    for i in range(1, 33):
-        t = i / 32.0
+    def in_water(t: float) -> bool:
         rx = px + (tx - px) * t
         ry = py + (ty - py) * t
         ix = max(0, min(w - 1, int(round(rx * w / 1280.0))))
         iy = max(0, min(h - 1, int(round(ry * h / 720.0))))
-        if water_mask[iy, ix] > 0:
-            return total * t
+        return bool(water_mask[iy, ix] > 0)
+
+    for i in range(1, 33):
+        hi = i / 32.0
+        if in_water(hi):
+            # Refine only the first land/water interval; don't round up by a whole ray step.
+            lo = (i - 1) / 32.0
+            while (hi - lo) * total > 1.0:
+                mid = (lo + hi) / 2
+                if in_water(mid):
+                    hi = mid
+                else:
+                    lo = mid
+            return total * hi
     return None
 
 
@@ -464,6 +490,7 @@ def _same_school_bank(anchor: FishShadow, fish: FishShadow, water: Frame | None)
     return same_side and not is_fish_separated_by_land_barrier(fish, water, player_xy=(anchor.cx, anchor.cy))
 
 
+@timed_fn("shore")
 def _approach_shore_airwall(
     runtime: Runtime,
     adapter: ForegroundInput,
@@ -505,7 +532,7 @@ def _approach_shore_airwall(
         plan.found and plan.dist_to_line_px > SHORE_APPROACH_MAX_LINE_DIST_PX
     ):
         return _ShoreApproachResult(None, settled, keys, moved, dx, dy, False)
-    exp_x, exp_y = target.cx + dx, target.cy + dy
+    expected = replace(target, cx=target.cx + dx, cy=target.cy + dy)
     prev_frame = settled
     hit_airwall = False
     matched = None
@@ -521,25 +548,37 @@ def _approach_shore_airwall(
         fishes = filter_castable_inland_fishes(
             detect_fish(prev_frame), target_quality=target_quality, skip_zones=skip_zones, now=task_time.monotonic(),
         )
-        candidate = match_fish_shadow(fishes, (exp_x, exp_y), max_distance=SHORE_REACQUIRE_PX, is_gold=target.is_gold)
-        if candidate is None:
+        nearby = [
+            f for f in fishes if f.is_gold == target.is_gold
+            and math.hypot(f.cx - expected.cx, f.cy - expected.cy) <= SHORE_REACQUIRE_PX
+        ]
+        if not nearby:
             continue
         post_water = _water_mask(segment_frame(prev_frame)) if segment_frame is not None else None
         if water_mask is not None and post_water is None:
             continue
-        if not is_ready_to_cast_inland(candidate, water_mask=post_water):
-            continue
-        if post_water is not None:
-            final_shore = _measure_shore_distance_px((candidate.cx, candidate.cy), post_water)
-            if final_shore is None:
+        # A closer but unreachable shadow must not hide a fish on the same bank.
+        nearby.sort(key=lambda f: math.hypot(f.cx - expected.cx, f.cy - expected.cy))
+        for index, candidate in enumerate(nearby):
+            if index and post_water is None:
+                break
+            if not _same_school_bank(expected, candidate, post_water):
                 continue
-            hit_airwall = final_shore <= SHORE_ALREADY_AT_EDGE_PX
-            # A turn in place or a slide along the bank is not proof that a distant fish is closer.
-            if final_shore > SHORE_NEAR_EDGE_PX and candidate.dist_to_player > DIRECT_CAST_MAX_DISTANCE_PX:
-                if not moved or init_shore_dist is None or init_shore_dist - final_shore < SHORE_MIN_PROGRESS_PX:
+            if not is_ready_to_cast_inland(candidate, water_mask=post_water):
+                continue
+            if post_water is not None:
+                final_shore = _measure_shore_distance_px((candidate.cx, candidate.cy), post_water)
+                if final_shore is None:
                     continue
-        matched = candidate
-        break
+                # A slide along the bank is not proof that a distant fish is closer.
+                if final_shore > SHORE_NEAR_EDGE_PX and candidate.dist_to_player > DIRECT_CAST_MAX_DISTANCE_PX:
+                    if not moved or init_shore_dist is None or init_shore_dist - final_shore < SHORE_MIN_PROGRESS_PX:
+                        continue
+                hit_airwall = final_shore <= SHORE_ALREADY_AT_EDGE_PX
+            matched = candidate
+            break
+        if matched is not None:
+            break
     runtime.log(
         f"鱼塘靠岸：短按 1 次，位移 {distance:.0f}px，"
         f"耗时 {(wall_time.perf_counter() - started) * 1000:.0f}ms，{'已确认可抛' if matched else '未重新锁定可达鱼影'}。",
@@ -548,6 +587,7 @@ def _approach_shore_airwall(
     return _ShoreApproachResult(matched, prev_frame, keys, moved, dx, dy, hit_airwall)
 
 
+@timed_fn("return")
 def _return_to_white_line(
     runtime: Runtime,
     adapter: ForegroundInput,
@@ -555,8 +595,11 @@ def _return_to_white_line(
     *,
     plan_line_fn: PlanLineFn,
     skip_zones: list[SkipZone],
+    diagnostics: Counter[str] | None = None,
 ) -> None:
     """Step cleanly back toward the white line after leaving it to fish from the shoreline air-wall."""
+    if diagnostics is not None:
+        diagnostics["return_checks"] += 1
     if runtime.stopped or not approach.keys:
         return
     frame = runtime.capture()
@@ -577,10 +620,22 @@ def _return_to_white_line(
     if plan.found:
         dur = min(dur, 0.16 + (plan.dist_to_line_px - SHORE_RETURN_DONE_LINE_DIST_PX) * 0.002)
     _hold_keys_pulse(adapter, back_keys, dur)
+    if diagnostics is not None:
+        diagnostics["return_pulses"] += 1
     runtime.sleep(SHORE_APPROACH_SETTLE_S)
     nxt = None if runtime.stopped else runtime.capture()
-    if nxt is not None:
+    if nxt is not None and skip_zones:
         shift = _measure_ground_shift_px(frame, nxt)
+        # A reverse step cannot keep moving the ground in the approach direction.
+        # Undo the projection only if the new frame confirms we are back on the line.
+        if approach.moved_pulses and (
+            shift is None or shift[0] * approach.cum_dx + shift[1] * approach.cum_dy >= 0
+        ):
+            returned = plan_line_fn(nxt)
+            if returned.found and returned.dist_to_line_px <= SHORE_RETURN_DONE_LINE_DIST_PX:
+                shift = (-approach.cum_dx, -approach.cum_dy)
+            else:
+                shift = None
         if shift is not None:
             skip_zones[:] = shift_skip_zones(
                 skip_zones, shift_dx=shift[0], shift_dy=shift[1], now=task_time.monotonic()
@@ -620,10 +675,14 @@ class _ContinuousLinePatrol:
         self._sunset_h: float = float(sunset_h)
         self.walking: bool = False
         self.walk_seconds: float = 0.0
+        self._walk_sample: Frame | None = None
+        self._unchanged_since = 0.0
+        self._unchanged_frames = 0
         self.last_bearing_deg: float = 0.0
         self.straight_ticks: int = 0
         self.straight_since: float = 0.0
         self.missing_ticks: int = 0
+        self._missing_since = 0.0
         self.dead_end_ticks: int = 0
         self.turnaround_streak: int = 0
         self.last_sprint_toggle_at: float = -999.0
@@ -632,6 +691,7 @@ class _ContinuousLinePatrol:
         self.currently_sprinting: bool = False
         self.pivot_lock_sign: int = 0
         self._pivot_lock_ticks: int = 0
+        self.wait_for_line = False
 
     @property
     def grid_steps(self) -> int:
@@ -658,6 +718,31 @@ class _ContinuousLinePatrol:
             return
         release_binding(adapter, adapter.bindings.get("forward"))
         self.walking = False
+        self._walk_sample = None
+
+    def check_walk_frame(self, frame: Frame, now: float) -> None:
+        # Exact repeats only. Low ground-motion confidence alone is common on uniform paths.
+        if not self.walking:
+            return
+        sample = frame[::12, ::12]
+        if self._walk_sample is None or not np.array_equal(sample, self._walk_sample):
+            self._walk_sample = sample.copy()
+            self._unchanged_since = now
+            self._unchanged_frames = 0
+            return
+        self._unchanged_frames += 1
+        if self._unchanged_frames >= FROZEN_PATROL_FRAMES and now - self._unchanged_since >= FROZEN_PATROL_S:
+            raise NavigationError("持续前进时画面长时间没有变化，请检查游戏画面或截图连接。")
+
+    def reset_after_pause(self, adapter: ForegroundInput) -> None:
+        # ForegroundSession released our keys. Do not resume a blind step or a pending turn.
+        self.stop_walk(adapter)
+        self.currently_sprinting = False
+        self.last_sprint_frame = None
+        self.last_bearing_deg = 0.0
+        self.straight_ticks = self.missing_ticks = self.dead_end_ticks = 0
+        self.pivot_lock_sign = self._pivot_lock_ticks = 0
+        self.wait_for_line = True
 
     def sync_sprint(
         self,
@@ -776,12 +861,22 @@ class _ContinuousLinePatrol:
         enable_sprint: bool,
         scan_started: float,
         tracking_fish: bool,
-    ) -> tuple[Literal["moved", "pivoted", "turned_around", "route_end", "corner_needs_camera", "line_lost"], float]:
+    ) -> tuple[Literal[
+        "moved", "pivoted", "turned_around", "route_end", "corner_needs_camera", "line_lost",
+        "interrupted", "rechecking",
+    ], float]:
         """Execute one continuous Pure Pursuit step; returns `(status, approx_forward_px)`."""
+        generation = adapter.generation
+        was_straight = self.walking and self.straight_ticks >= 2
         if plan.at_dead_end:
             self.pivot_lock_sign = 0
             self._pivot_lock_ticks = 0
-            self.dead_end_ticks += 1
+            # A long straight cannot normally disappear in one tick. Stop first, then
+            # require the usual two end observations from a stationary camera.
+            if was_straight:
+                self.wait_for_line = True
+            else:
+                self.dead_end_ticks += 1
             self.straight_ticks = 0
             self.sync_sprint(runtime, adapter, frame, now, want=False)
             if self.dead_end_ticks < DEAD_END_CONFIRM_TICKS:
@@ -793,33 +888,65 @@ class _ContinuousLinePatrol:
                 if not align_camera:
                     return ("corner_needs_camera", 0.0)
                 if self.turnaround_streak >= MAX_TURNAROUND_STREAK:
-                    return ("route_end", 0.0)
+                    return ("line_lost", 0.0)
                 self.turnaround_streak += 1
                 self.dead_end_ticks = 0
                 self.missing_ticks = 0
                 self.last_bearing_deg = 0.0
                 runtime.log("已到达白线终点，平滑旋转 180° 掉头沿白线往返巡逻。", detail=True)
-                smooth_white_line_turnaround(
+                locked = smooth_white_line_turnaround(
                     runtime,
                     adapter,
                     plan_fn=self._plan_fn,
                     camera_move_fn=self._cam,
                 )
+                if runtime.stopped or adapter.generation != generation:
+                    return ("interrupted", 0.0)
+                if not locked:
+                    runtime.log("鱼塘掉头后未能重新锁定前方白线，停止巡逻。", detail=True)
+                    return ("line_lost", 0.0)
                 return ("turned_around", 0.0)
             return ("route_end", 0.0)
 
         self.dead_end_ticks = 0
-        if not plan.found:
+        # A distant ribbon running straight ahead but far to the side is not a bend.
+        # Recheck without steering towards it while the original line is obscured.
+        parallel_jump = (
+            (was_straight or self.wait_for_line) and plan.found and plan.dist_to_line_px > 110.0
+            and plan.seed_xy[1] - plan.preview_xy[1] > 3 * abs(plan.preview_xy[0] - plan.seed_xy[0])
+        )
+        if not plan.found or parallel_jump:
             self.pivot_lock_sign = 0
             self._pivot_lock_ticks = 0
+            if not self.missing_ticks:
+                self._missing_since = scan_started
             self.missing_ticks += 1
             self.straight_ticks = 0
             self.sync_sprint(runtime, adapter, frame, now, want=False)
-            if self.missing_ticks <= 6:
-                self.start_walk(adapter)
-                adapter.wait(PATROL_TICK_S, restore=False)
-                self.walk_seconds += PATROL_TICK_S
-                return ("moved", 26.0)
+            if parallel_jump:
+                self.stop_walk(adapter)
+                self.wait_for_line = True
+                if self.missing_ticks > MAX_MISSING_LINE_TICKS:
+                    return ("line_lost", 0.0)
+                runtime.sleep(0.06)
+                return ("rechecking", 0.0)
+            if self.missing_ticks <= MAX_BLIND_WALK_TICKS:
+                # Forward remains held during capture and inference. Budget those too,
+                # and never start walking from rest on an unverified frame.
+                elapsed = wall_time.perf_counter() - self._missing_since
+                remaining = MAX_BLIND_WALK_TICKS * PATROL_TICK_S - elapsed
+                if self.wait_for_line or not self.walking or remaining < PATROL_MIN_WAIT_S:
+                    self.stop_walk(adapter)
+                    runtime.sleep(PATROL_TICK_S)
+                    return ("rechecking", 0.0)
+                wait_s = min(PATROL_TICK_S, remaining)
+                adapter.wait(wait_s, restore=False)
+                if adapter.generation != generation:
+                    return ("interrupted", 0.0)
+                if remaining <= PATROL_TICK_S:
+                    self.stop_walk(adapter)
+                self.walk_seconds += wait_s
+                return ("moved", 26.0 * wait_s / PATROL_TICK_S)
             self.stop_walk(adapter)
             if align_camera and self.missing_ticks <= 10:
                 peek_dx = 110 if (self.missing_ticks % 2 == 1) else -140
@@ -832,6 +959,7 @@ class _ContinuousLinePatrol:
             return ("pivoted", 0.0)
 
         self.missing_ticks = 0
+        self.wait_for_line = False
         if plan.reach_px >= 120.0:
             self.turnaround_streak = 0
 
@@ -849,19 +977,19 @@ class _ContinuousLinePatrol:
             self._pivot_lock_ticks += 1
             if yaw_dx * self.pivot_lock_sign < 0:
                 yaw_dx = self.pivot_lock_sign * max(160, abs(yaw_dx))
-            if self._pivot_lock_ticks >= 18:
-                self.pivot_lock_sign = 0
-                self._pivot_lock_ticks = 0
             self.stop_walk(adapter)
             self.straight_ticks = 0
             self.sync_sprint(runtime, adapter, frame, now, want=False)
+            if self._pivot_lock_ticks > MAX_PIVOT_TICKS:
+                runtime.log("鱼塘连续原地转向后白线仍未回到前方，停止巡逻。", detail=True)
+                return ("line_lost", 0.0)
             self._cam(runtime.controller, yaw_dx, 0)
             runtime.sleep(0.055)
             return ("pivoted", 0.0)
 
+        self._pivot_lock_ticks = 0
         if abs(plan.bearing_deg) <= 32.0:
             self.pivot_lock_sign = 0
-            self._pivot_lock_ticks = 0
 
         move_started = scan_started if self.walking else wall_time.perf_counter()
         self.start_walk(adapter)
@@ -901,6 +1029,8 @@ class _ContinuousLinePatrol:
                 period = PATROL_FISH_PERIOD_S
             wait_s = max(PATROL_MIN_WAIT_S, period - (before_wait - scan_started))
         adapter.wait(wait_s, restore=False)
+        if adapter.generation != generation:
+            return ("interrupted", 0.0)
         scan_move_s = before_sync - move_started
         post_move_s = before_wait - before_sync + wait_s
         self.walk_seconds += scan_move_s + post_move_s
@@ -920,6 +1050,18 @@ def _patrol_targets(fishes: list[FishShadow], water: Frame | None, approach_shor
             ready.append(fish)
         elif approach_shore and _can_approach_inland(fish, water):
             nearby.append(fish)
+    if approach_shore and water is not None and len(ready) > 1:
+        # A very close fish at the grass lip can require a step that a clearer
+        # same-grade neighbour does not. Keep normal school ordering otherwise.
+        first = ready[0]
+        if first.dist_to_player <= SHORE_APPROACH_CLOSE_FISH_PX:
+            shore = _measure_shore_distance_px((first.cx, first.cy), water)
+            if shore is not None and shore > SHORE_ALREADY_AT_EDGE_PX and not _has_direct_cast_margin(first, water):
+                for index, other in enumerate(ready[1:], 1):
+                    if (other.is_gold == first.is_gold and _has_direct_cast_margin(other, water)
+                            and _same_school_bank(first, other, water)):
+                        ready.insert(0, ready.pop(index))
+                        break
     return ready + nearby
 
 
@@ -936,7 +1078,10 @@ def _confirm_inland_fish(
 ) -> tuple[FishShadow, Frame] | None:
     """Confirm the patrol shortlist together; a direct-cast retry still locks one fish."""
     candidates: list[FishShadow] = [candidate] if isinstance(candidate, FishShadow) else candidate
-    for delay in (FISH_CONFIRM_SETTLE_S, FISH_RECHECK_S):
+    boundary_retry = False
+    for attempt, delay in enumerate((FISH_CONFIRM_SETTLE_S, FISH_RECHECK_S, FISH_RECHECK_S)):
+        if attempt == 2 and not boundary_retry:
+            break
         runtime.sleep(delay)
         if runtime.stopped:
             return None
@@ -947,7 +1092,19 @@ def _confirm_inland_fish(
             detect_fish(frame), target_quality=target_quality, skip_zones=skip_zones, now=task_time.monotonic(),
         )
         if fishes and segment_frame is not None:
-            fishes = _patrol_targets(fishes, _water_mask(segment_frame(frame)), approach_shore)
+            water = _water_mask(segment_frame(frame))
+            live = fishes
+            fishes = _patrol_targets(live, water, approach_shore)
+            if attempt == 1 and not fishes and water is not None:
+                # A one-pixel Y change can switch casting bands. Wait once, but never
+                # authorize a cast from the previous band's larger radius.
+                boundary_retry = any(
+                    abs(prev.cy - cur.cy) <= 2 and abs(prev.cx - cur.cx) <= SCHOOL_MATCH_PX
+                    and similar_inland_fish(prev, cur)
+                    and inland_cast_limit_px(cur.cy) < cur.dist_to_player <= inland_cast_limit_px(prev.cy)
+                    and not is_fish_separated_by_land_barrier(cur, water)
+                    for prev in candidates for cur in live
+                )
         if not fishes:
             continue
         # W was held through inference. Measure the common ground shift at most once per frame.
@@ -956,16 +1113,18 @@ def _confirm_inland_fish(
             matched = match_fish_shadow(
                 fishes, (fish.cx, fish.cy), max_distance=FISH_CONFIRM_MATCH_PX, is_gold=fish.is_gold,
             )
-            if matched is not None:
+            if matched is not None and len(fishes) == 1:
                 return matched, frame
             if index == 0 and moving_frame is not None:
                 shift = _measure_ground_shift_px(moving_frame, frame)
             if shift is not None and abs(shift[0]) <= 40.0 and 15.0 <= shift[1] <= 120.0:
-                matched = match_fish_shadow(
+                projected = match_fish_shadow(
                     fishes, (fish.cx + shift[0], fish.cy + shift[1]), max_distance=35.0, is_gold=fish.is_gold,
                 )
-                if matched is not None:
-                    return matched, frame
+                if projected is not None and (matched is None or similar_inland_fish(fish, projected)):
+                    return projected, frame
+            if matched is not None:
+                return matched, frame
     return None
 
 
@@ -1183,28 +1342,35 @@ def _fish_confirmed_target(
 
         school = detect_fish(cur_frame)
         ocean_side, cancel_dir = infer_cancel_hint(cur_target)
-        aim_res: AimResult = aim_and_cast_reticle(
-            runtime,
-            adapter,
-            coastal_vision,
-            fishing_vision,
-            mode="strict",
-            initial_target=cur_target,
-            ocean_side=ocean_side,
-            cancel_direction=cancel_dir,
-            target_quality=target_quality,
-            fish_detector=detect_fish,
-            tracker=adaptive_tracker,
-            abort_check=lambda _frame, _ret: stop_ctrl.timed_stop(),
-            verify_fish_before_release=verify_fish_before_release,
-            predictive_lead=predictive_lead,
-            direct_first_move=direct_first_move,
-            unhide_upward_on_miss=True,
-            approach_tuning=_INLAND_AIM_TUNING,
-        )
+        with timed("aim"):
+            aim_res: AimResult = aim_and_cast_reticle(
+                runtime,
+                adapter,
+                coastal_vision,
+                fishing_vision,
+                mode="strict",
+                initial_target=cur_target,
+                ocean_side=ocean_side,
+                cancel_direction=cancel_dir,
+                target_quality=target_quality,
+                fish_detector=detect_fish,
+                tracker=adaptive_tracker,
+                abort_check=lambda _frame, _ret: stop_ctrl.timed_stop(),
+                verify_fish_before_release=verify_fish_before_release,
+                predictive_lead=predictive_lead,
+                direct_first_move=direct_first_move,
+                unhide_upward_on_miss=True,
+                approach_tuning=_INLAND_AIM_TUNING,
+                initial_evidence_frame=cur_frame,
+            )
+        if counters.diagnostics is not None:
+            counters.diagnostics["aim_attempts"] += 1
+            counters.diagnostics["aim_released"] += int(aim_res.status == "hit_cast")
         if aim_res.status == "stopped" or runtime.stopped:
             counters.stop_reason = "手动停止"
             return _FishAttemptOutcome("stopped")
+        if aim_res.cancel_reason != "input_interrupted":
+            counters.aim_input_failures = 0
         if aim_res.status == "cancelled" and aim_res.cancel_reason in ("duration_reached", "no_catch_reached"):
             counters.stop_reason = _timed_stop_label(stop_ctrl)
             return _FishAttemptOutcome("stop")
@@ -1212,6 +1378,11 @@ def _fish_confirmed_target(
             counters.aim_cancels += 1
             reason = aim_res.cancel_reason or "timeout"
             counters.cancel_reasons[reason] += 1
+            if reason == "input_interrupted":
+                counters.aim_input_failures += 1
+                if counters.aim_input_failures >= MAX_AIM_INPUT_FAILURES:
+                    raise NavigationError("连续无法保持抛竿输入，请检查游戏焦点或鼠标连接。")
+                return _FishAttemptOutcome("cancelled", cancel_reason=reason)
             if sampler is not None:
                 submit_aim_samples(
                     sampler,
@@ -1232,7 +1403,7 @@ def _fish_confirmed_target(
             )
             if reason == "out_of_range":
                 skip_ttl = SKIP_ZONE_OUT_OF_RANGE_TTL_S
-            elif reason in ("target_lost", "no_reticle"):
+            elif reason in ("target_lost", "no_reticle", "red_stalled"):
                 skip_ttl = inland_cancel_cooldown_s(reason)
             else:
                 skip_ttl = SKIP_ZONE_TTL_S
@@ -1272,6 +1443,7 @@ def _fish_confirmed_target(
                 network_guard=network_guard,
                 check_escape=check_escape,
                 reset_escape=reset_escape,
+                on_timeout=counters.note_timeout,
             )
 
         if isinstance(loop_outcome, CastStopped) or (runtime.stopped and not isinstance(loop_outcome, CastCaught)):
@@ -1367,7 +1539,6 @@ def _fish_confirmed_target(
                     )
             return _FishAttemptOutcome("caught")
 
-        counters.timeouts += 1
         if isinstance(loop_outcome, CastEscaped):
             counters.escaped += 1
             bite_out_tag = "escaped"
@@ -1399,6 +1570,8 @@ def _fish_confirmed_target(
             idle_ready = make_idle_hud_ready_fn(fishing_vision)
             if refreshed is not None and (idle_ready is None or idle_ready(refreshed[1])):
                 recast_used = True
+                if counters.diagnostics is not None:
+                    counters.diagnostics["recasts"] += 1
                 runtime.log("鱼影游离落点，收竿后原地快速补抛一次。", detail=True)
                 cur_target, cur_frame = refreshed
                 continue
@@ -1406,6 +1579,7 @@ def _fish_confirmed_target(
         return _FishAttemptOutcome("miss")
 
 
+@timed_fn("guard")
 def _guard_patrol_frame(
     runtime: Runtime,
     adapter: ForegroundInput,
@@ -1475,6 +1649,8 @@ def _guard_patrol_frame(
             ):
                 return ("continue", frame)
             runtime.log("鱼塘巡逻前检测到鱼线仍在水中，尝试收竿。", detail=True)
+            if counters.diagnostics is not None:
+                counters.diagnostics["retract_recoveries"] += 1
             if retract_cast_and_wait(runtime, adapter, f_vision, retries=1):
                 return ("continue", frame)
             if runtime.stopped:
@@ -1509,8 +1685,9 @@ def _guard_patrol_frame(
         patrol.stop_walk(adapter)
         counters.stop_reason = "体力耗尽"
         return ("stop", frame)
-    if stam.eats_added > 0:
+    if stam.released or stam.eats_added > 0:
         patrol.stop_walk(adapter)
+        patrol.straight_ticks = 0
     counters.eats += stam.eats_added
     return ("ok", stam.frame)
 
@@ -1559,6 +1736,7 @@ def _next_school_target(
     return None
 
 
+@timed_fn("school")
 def _run_confirmed_school_session(
     runtime: Runtime,
     adapter: ForegroundInput,
@@ -1610,6 +1788,8 @@ def _run_confirmed_school_session(
         return ("continue", until)
     direct = approach_shore and ready and _has_direct_cast_margin(cur_target, water_mask)
     if direct:
+        if counters.diagnostics is not None:
+            counters.diagnostics["direct_ready"] += 1
         runtime.log("近岸鱼影可达，原地直抛。", detail=True)
     need_approach = approach_shore and not direct
     anchor = initial_target
@@ -1629,13 +1809,20 @@ def _run_confirmed_school_session(
             if runtime.stopped:
                 counters.stop_reason = "手动停止"
                 return ("stopped", next_skip_until)
+            if counters.diagnostics is not None:
+                counters.diagnostics["shore_checks"] += 1
+                counters.diagnostics["shore_pulses"] += int(bool(approach_res.keys))
+                counters.diagnostics["shore_lost"] += int(approach_res.target is None)
             if approach_res.target is None:
                 until = task_time.monotonic() + 1.2
                 failed = FishCooldown.from_fish(cur_target, until, before_approach)
                 failed.cx += approach_res.cum_dx
                 failed.cy += approach_res.cum_dy
                 skip_zones.append(failed)
-                _return_to_white_line(runtime, adapter, approach_res, plan_line_fn=plan_frame, skip_zones=skip_zones)
+                _return_to_white_line(
+                    runtime, adapter, approach_res, plan_line_fn=plan_frame,
+                    skip_zones=skip_zones, diagnostics=counters.diagnostics,
+                )
                 return ("continue", until)
             cur_target, cur_frame = approach_res.target, approach_res.frame
             anchor = cur_target
@@ -1676,6 +1863,9 @@ def _run_confirmed_school_session(
             allow_shore_retry=direct,
         )
         direct = False
+        if outcome.cancel_reason == "input_interrupted":
+            # Recheck the idle HUD before moving or starting a new cast.
+            return ("continue", next_skip_until)
         if outcome.status == "stopped":
             return ("stopped", next_skip_until)
         if outcome.status == "network_failed":
@@ -1747,7 +1937,10 @@ def _run_confirmed_school_session(
             break
 
     if approach_res is not None:
-        _return_to_white_line(runtime, adapter, approach_res, plan_line_fn=plan_frame, skip_zones=skip_zones)
+        _return_to_white_line(
+            runtime, adapter, approach_res, plan_line_fn=plan_frame,
+            skip_zones=skip_zones, diagnostics=counters.diagnostics,
+        )
     return ("continue", next_skip_until)
 
 
@@ -1806,6 +1999,8 @@ def run_inland_lake_fishing(
         else (get_inland_segmenter() if fish_detector_fn is None else None)
     )
     use_default_plan = plan_line_fn is plan_white_line_contour_2d
+    scan_counts: Counter[str] = Counter()
+    diagnostics = scan_counts if os.environ.get("PI_MAAPETIT_DEV_MODE", "0").strip() == "1" else None
 
     # Cache only the current frame. A water-only pass is not a refined white-line plan.
     last_image: Frame | None = None
@@ -1817,7 +2012,10 @@ def run_inland_lake_fishing(
         if inland_seg is None:
             return None
         if img is not last_image or (refine and not last_refined):
-            last_seg = inland_seg.segment(img) if refine else inland_seg.segment(img, refine_white_line_cv=False)
+            with timed("segment"):
+                last_seg = inland_seg.segment(img) if refine else inland_seg.segment(img, refine_white_line_cv=False)
+            if diagnostics is not None:
+                diagnostics["segment_calls"] += 1
             last_image, last_refined = img, refine
         return last_seg
 
@@ -1849,12 +2047,15 @@ def run_inland_lake_fishing(
             fish_frame = img
         return fish_hits
 
+    @timed_fn("detect")
     def _detect_fish_with_water(
         img: Frame,
         water_mask: Frame | None = None,
         *,
         for_escape: bool = False,
     ) -> list[FishShadow]:
+        if diagnostics is not None:
+            diagnostics["detect_calls"] += 1
         if fish_detector_fn is not None:
             return fish_detector_fn(img)
         return detect_inland_fish_shadows(
@@ -1863,6 +2064,7 @@ def run_inland_lake_fishing(
             mask_route_line=not for_escape,
             water_mask=water_mask,
             use_inland_seg=False,
+            diagnostics=diagnostics,
         )
 
     bite_timeout = max(8.0, min(40.0, float(params.get("bite_timeout", 20.0))))
@@ -1899,11 +2101,10 @@ def run_inland_lake_fishing(
         sunset_h=sunset_h,
     )
     patrol_ref.append(patrol)
-    counters = _SessionCounters()
+    counters = _SessionCounters(diagnostics=diagnostics)
     harvest_counts: Counter[str] = Counter()
     skip_zones: list[SkipZone] = []
     cooldown_until = 0.0
-    scan_counts: Counter[str] = Counter()
     scan_seconds = 0.0
     tracker = (
         FishingSessionTracker(
@@ -1937,6 +2138,8 @@ def run_inland_lake_fishing(
             f"共抛竿 {counters.casts} 次，完成收竿 {counters.catches} 条{eat_note}{fp_note}{harvest_note}。"
         )
 
+    completed = False
+    budget = start_budget() if diagnostics is not None else None
     try:
         if not ensure_fishing_rod_equipped(runtime, adapter, f_vision):
             counters.telemetry_stop_reason = "rod_equip_failed"
@@ -1985,8 +2188,11 @@ def run_inland_lake_fishing(
             f"2D 连续沿线追踪 + {seg_zh}，{light_zh(light, sunrise_h, sunset_h)}）。"
         )
 
+        patrol_generation = adapter.generation
+        fast_recheck_until = 0.0
         while not runtime.stopped:
             if max_grid_steps > 0 and patrol.grid_steps >= max_grid_steps:
+                completed = True
                 counters.stop_reason = "达到最大步数上限"
                 runtime.log(f"已达到最大步数保护上限（{max_grid_steps} 步），鱼塘自动钓鱼完成。")
                 return InlandLakeFishingResult(
@@ -2027,17 +2233,24 @@ def run_inland_lake_fishing(
             if guard_status == "stop":
                 break
             if guard_status in ("stopped", "rod_equip_failed", "network_disconnected"):
+                counters.telemetry_stop_reason = guard_status
                 return InlandLakeFishingResult(
                     False, counters.catches, counters.casts, counters.eats, patrol.grid_steps, guard_status
                 )
 
             now_t = task_time.monotonic()
+            if adapter.generation != patrol_generation:
+                patrol_generation = adapter.generation
+                counters.aim_input_failures = 0
+                patrol.reset_after_pause(adapter)
+                continue  # Discard the interrupted scan, including its wall-clock duration.
+            patrol.check_walk_frame(frame, now_t)
             seg_res = _segment_frame(frame)
             water_mask = _water_mask(seg_res)
             cooling = now_t < cooldown_until
             detected = _detect_fish_with_water(frame, water_mask=water_mask)
             castable = filter_castable_inland_fishes(
-                detected, target_quality=target_quality, skip_zones=skip_zones, now=now_t,
+                detected, target_quality=target_quality, skip_zones=skip_zones, now=now_t, diagnostics=diagnostics,
             )
             scan_counts["frames"] += 1
             scan_counts["detected"] += len(detected)
@@ -2045,13 +2258,23 @@ def run_inland_lake_fishing(
             scan_counts["cooldown"] += int(cooling)
             scan_s = wall_time.perf_counter() - scan_started
             scan_seconds += scan_s
-            brake = cooling or _brake_for_fish(castable, scan_s=scan_s, approach_shore=approach_shore and water_mask is not None)
+            # Retain only the scan cadence across one missed sighting, never an old target.
+            fast_recheck = not castable and scan_started < fast_recheck_until
+            fast_recheck_until = 0.0
+            brake = cooling or fast_recheck or _brake_for_fish(
+                castable, scan_s=scan_s, approach_shore=approach_shore and water_mask is not None,
+            )
             if castable:
                 ready_fishes = _patrol_targets(castable, water_mask, approach_shore)
+                if diagnostics is not None:
+                    diagnostics["reject_unreachable"] += len(castable) - len(ready_fishes)
+                    diagnostics["shortlisted"] += len(ready_fishes)
                 if ready_fishes:
                     patrol.straight_ticks = 0
                     moving_frame = frame if patrol.walking else None
                     patrol.stop_walk(adapter)
+                    if diagnostics is not None:
+                        diagnostics["stop_checks"] += 1
                     patrol.sync_sprint(runtime, adapter, frame, now_t, want=False)
                     confirmed = _confirm_inland_fish(
                         runtime,
@@ -2069,6 +2292,8 @@ def run_inland_lake_fishing(
                             False, counters.catches, counters.casts, counters.eats, patrol.grid_steps, "stopped"
                         )
                     if confirmed is not None:
+                        if diagnostics is not None:
+                            diagnostics["confirmed"] += 1
                         school_status, new_skip_until = _run_confirmed_school_session(
                             runtime,
                             adapter,
@@ -2132,8 +2357,20 @@ def run_inland_lake_fishing(
                     seg_res = _segment_frame(frame)
                 else:
                     scan_counts["outside"] += len(castable)
+                    if brake and not cooling:
+                        fast_recheck_until = scan_started + 2 * PATROL_FISH_PERIOD_S
 
-            plan = _plan_frame(frame, seg_res=seg_res)
+            with timed("patrol_plan"):
+                plan = _plan_frame(frame, seg_res=seg_res)
+            if diagnostics is not None:
+                if plan.found and not plan.at_dead_end:
+                    diagnostics["line_frames"] += 1
+                    diagnostics["abs_bearing_deg_sum"] += round(abs(plan.bearing_deg))
+                    diagnostics["line_offset_px_sum"] += round(plan.dist_to_line_px)
+                diagnostics["end_frames"] += int(plan.at_dead_end)
+                if not plan.found and not plan.at_dead_end:
+                    diagnostics["missing_frames"] += 1
+                    diagnostics["missing_episodes"] += int(patrol.missing_ticks == 0)
             if debug_hud.is_active():
                 debug_hud.update_fishing(
                     mode="inland_lake",
@@ -2158,8 +2395,10 @@ def run_inland_lake_fishing(
                 brake=brake,
                 enable_sprint=enable_sprint,
                 scan_started=scan_started,
-                tracking_fish=bool(castable),
+                tracking_fish=bool(castable) or fast_recheck,
             )
+            if diagnostics is not None:
+                diagnostics[f"step_{step_status}"] += 1
             if step_status == "moved":
                 skip_zones = shift_skip_zones(skip_zones, shift_dy=fwd_px, now=task_time.monotonic())
             elif step_status == "turned_around":
@@ -2201,6 +2440,7 @@ def run_inland_lake_fishing(
             )
         if not counters.telemetry_stop_reason:
             counters.telemetry_stop_reason = "user_goal" if counters.stop_reason else "completed"
+        completed = True
         return InlandLakeFishingResult(
             True,
             counters.catches,
@@ -2209,6 +2449,10 @@ def run_inland_lake_fishing(
             patrol.grid_steps,
             counters.stop_reason or "completed",
         )
+    except TaskStopped:
+        counters.stop_reason = "手动停止"
+        counters.telemetry_stop_reason = "stopped"
+        raise
     except NavigationError as exc:
         if runtime.stopped:
             counters.stop_reason = "手动停止"
@@ -2216,19 +2460,20 @@ def run_inland_lake_fishing(
             return InlandLakeFishingResult(
                 False, counters.catches, counters.casts, counters.eats, patrol.grid_steps, "stopped"
             )
+        patrol.stop_walk(adapter)
+        counters.stop_reason = counters.stop_reason or "导航异常"
         counters.telemetry_stop_reason = "navigation_error"
         runtime.log(f"鱼塘自动钓鱼因操作异常安全停止：{exc}")
         return InlandLakeFishingResult(
             False, counters.catches, counters.casts, counters.eats, patrol.grid_steps, "navigation_error"
         )
     finally:
+        if budget is not None:
+            stop_budget()
+            scan_counts["active_ms"] = round(budget.total() * 1000)
         patrol.close(adapter)
         adapter.release()
-        finish_status = (
-            "stopped"
-            if runtime.stopped or counters.stop_reason in ("手动停止", "丢失白线")
-            else "completed"
-        )
+        finish_status = "completed" if completed and not runtime.stopped else "stopped"
         tracker.finish(
             status=finish_status,
             stop_reason=counters.stop_reason,
@@ -2236,9 +2481,23 @@ def run_inland_lake_fishing(
             catches=counters.catches,
             gold_catches=counters.gold_catches,
             eats=counters.eats,
+            escaped=counters.escaped,
             timeouts=counters.timeouts,
             fish=harvest_counts,
         )
+        if budget is not None:
+            # Local action profile only. Stages overlap: aim includes fish detection and capture.
+            for name, value in scan_counts.items():
+                count(f"pond.{name}", value)
+            count("pond.catches", counters.catches)
+            count("pond.aim_cancels", counters.aim_cancels)
+            count("pond.escaped", counters.escaped)
+            count("pond.misses", counters.misses)
+            for stage in (
+                "guard", "segment", "detect", "patrol_plan", "school", "shore", "aim", "return",
+                "cast", "bite_wait", "reel", "eat", "capture", "recognition",
+            ):
+                count(f"pond.{stage}_ms", round(budget.get(stage) * 1000))
         from maapetit.agent.telemetry import record_task_metrics
 
         t_stop_reason = counters.telemetry_stop_reason or (
@@ -2270,8 +2529,10 @@ def run_inland_lake_fishing(
                 f"不可达 {scan_counts['outside']}，复查失败 {scan_counts['unconfirmed']}，冷却扫描 {scan_counts['cooldown']} 帧。",
                 detail=True,
             )
-        if runtime.stopped:
+        if runtime.stopped or t_stop_reason == "stopped":
             runtime.log(_summary("已停止"), after_stop=True)
+        elif not completed:
+            runtime.log(_summary("异常停止"))
         else:
             runtime.log(_summary("已完成"))
 

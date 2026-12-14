@@ -12,6 +12,7 @@ Registration-free module safe to import from actions and unit tests.
 """
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 import math
@@ -191,6 +192,7 @@ def detect_inland_fish_shadows(
     mask_route_line: bool = True,
     water_mask: Frame | None = None,
     use_inland_seg: bool = True,
+    diagnostics: Counter[str] | None = None,
 ) -> list[FishShadow]:
     """Detect fish shadows and gold-rimmed fish on an inland lake (using `inland_seg` water mask if present)."""
     fish_ai = get_fish_detector()
@@ -218,6 +220,7 @@ def detect_inland_fish_shadows(
             conf_fish=conf_fish,
             conf_gold=conf_gold,
             class_thresholds_before_nms=True,
+            spatial_filters_before_nms=True,
             min_y=65,
             max_y=eff_max_y,
             hud_mask=hud_and_land,
@@ -229,6 +232,9 @@ def detect_inland_fish_shadows(
         )
     )
 
+    if diagnostics is not None:
+        # These are post-NMS hits, not raw model proposals. Include all fishing phases.
+        diagnostics["primary_hits"] += len(ai_hits)
     is_warm_sunset, is_dim_night = _classify_water_lighting(bgr, eff_water)
     if eff_water is not None and (is_warm_sunset or is_dim_night):
         norm_bgr = _normalize_water_for_fish_det(bgr, is_warm_sunset=is_warm_sunset)
@@ -237,6 +243,7 @@ def detect_inland_fish_shadows(
             conf_fish=conf_fish,
             conf_gold=conf_gold,
             class_thresholds_before_nms=True,
+            spatial_filters_before_nms=True,
             min_y=65,
             max_y=eff_max_y,
             hud_mask=hud_and_land,
@@ -246,15 +253,33 @@ def detect_inland_fish_shadows(
             pier_mask=None,
             player_xy=player_xy,
         )
-        for eh in extra_hits:
-            dup_idx = next(
-                (i for i, h0 in enumerate(ai_hits) if math.hypot(eh.cx - h0.cx, eh.cy - h0.cy) <= 38.0),
-                None,
-            )
-            if dup_idx is None:
-                ai_hits.append(eh)
-            elif eh.confidence > ai_hits[dup_idx].confidence:
-                ai_hits[dup_idx] = eh
+        if diagnostics is not None:
+            diagnostics["extra_passes"] += 1
+            diagnostics["extra_hits"] += len(extra_hits)
+        # Match between passes only. Nearby disjoint boxes and two separate fish
+        # from one pass are not duplicates. Resolve the closest pairs first.
+        pairs: list[tuple[float, int, int]] = []
+        for i, primary in enumerate(ai_hits):
+            for j, extra in enumerate(extra_hits):
+                dx, dy = abs(primary.cx - extra.cx), abs(primary.cy - extra.cy)
+                if 2 * dx >= primary.box[2] + extra.box[2] or 2 * dy >= primary.box[3] + extra.box[3]:
+                    continue
+                distance = math.hypot(dx, dy)
+                if distance <= 38.0:
+                    pairs.append((distance, i, j))
+        used_primary: set[int] = set()
+        used_extra: set[int] = set()
+        for _, i, j in sorted(pairs):
+            if i in used_primary or j in used_extra:
+                continue
+            used_primary.add(i)
+            used_extra.add(j)
+            if diagnostics is not None:
+                diagnostics["extra_merged"] += 1
+                diagnostics["extra_cross_grade"] += int(extra_hits[j].is_gold != ai_hits[i].is_gold)
+            if extra_hits[j].confidence > ai_hits[i].confidence:
+                ai_hits[i] = extra_hits[j]
+        ai_hits.extend(hit for j, hit in enumerate(extra_hits) if j not in used_extra)
 
     if not ai_hits:
         return []
@@ -287,6 +312,8 @@ def detect_inland_fish_shadows(
                 source="ai_gold" if d.is_gold else "ai_fish",
             )
         )
+    if diagnostics is not None:
+        diagnostics["reject_beacon"] += len(ai_hits) - len(filtered)
     return filtered
 
 
@@ -297,6 +324,7 @@ def filter_castable_inland_fishes(
     skip_zones: Iterable[SkipZone] = (),
     now: float = 0.0,
     skip_radius_px: float = SKIP_ZONE_RADIUS_PX,
+    diagnostics: Counter[str] | None = None,
 ) -> list[FishShadow]:
     """Suppress at most one compatible shadow per failure, tracking it without extending expiry."""
     ranked = select_fish_shadows(list(fishes), target_quality=target_quality)
@@ -319,10 +347,16 @@ def filter_castable_inland_fishes(
             blocked.add(nearest)
             if isinstance(zone, FishCooldown):
                 zone.cx, zone.cy = ranked[nearest].cx, ranked[nearest].cy
-    return [
+    kept = [
         fish for i, fish in enumerate(ranked)
         if i not in blocked and fish.cy >= INLAND_FISH_MIN_Y and fish.dist_to_player <= INLAND_FISH_MAX_DIST_PX
     ]
+    if diagnostics is not None:
+        # Attribute each rejection once, in the same order as the actual filters.
+        diagnostics["reject_quality"] += len(fishes) - len(ranked)
+        diagnostics["reject_cooldown"] += len(blocked)
+        diagnostics["reject_range"] += len(ranked) - len(blocked) - len(kept)
+    return kept
 
 
 def is_fish_separated_by_land_barrier(

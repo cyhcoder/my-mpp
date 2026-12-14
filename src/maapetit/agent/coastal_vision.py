@@ -143,6 +143,8 @@ class ReticleApproachTuning:
     relock_s: float
     direct_settle_s: float
     step_settle_s: float
+    track_initial_target: bool = False
+    red_stall_frames: int = 0
 
 
 @dataclass(frozen=True)
@@ -4577,6 +4579,10 @@ def _settle_cancelled_release(
     return evidence.build_result("cancelled", chk, cancel_reason=plan.reason, target=plan.target)
 
 
+class _AimInterrupted(Exception):
+    """The foreground session released the mouse; old aiming commands are no longer valid."""
+
+
 def aim_and_cast_reticle(
     runtime: RuntimeProtocol,
     adapter: ForegroundInputProtocol,
@@ -4598,6 +4604,7 @@ def aim_and_cast_reticle(
     direct_first_move: bool = False,
     unhide_upward_on_miss: bool = False,
     approach_tuning: ReticleApproachTuning | None = None,
+    initial_evidence_frame: Frame | None = None,
 ) -> AimResult:
     """Hold Left Mouse Button and closed-loop steer the cast reticle onto a fish until solid HIT.
 
@@ -4622,6 +4629,7 @@ def aim_and_cast_reticle(
         raise ValueError(f"Unsupported fishing aim mode: {mode}")
     track_coastal_target = initial_target is not None and (
         ocean_side in ("left", "right") or direct_first_move
+        or (approach_tuning is not None and approach_tuning.track_initial_target)
     )
     # Bridge fishing also uses strict mode without opting into direct_first_move.
     # Coastal and inland-lake patrol opt in, and only the first steering tick may
@@ -4630,15 +4638,18 @@ def aim_and_cast_reticle(
     direct_pending = trace_approach
     relock_pending = approach_tuning is not None and direct_pending
     approach_moves = 0
+    red_streak = 0
     settling = False
     settle_samples: list[CastReticle] = []
     quality_policy = normalize_fish_target_quality(target_quality)
+    generation = getattr(adapter, "generation", None) if approach_tuning is not None else None
     adapter.release()
     adapter.check()
 
     init_now = task_time.monotonic()
     active_tracker = tracker if tracker is not None else CoastalAdaptiveTracker()
-    evidence = _AimEvidence(last_frame=runtime.capture())
+    # For diagnostics only. Reticle steering and release verification capture their own live frames.
+    evidence = _AimEvidence(last_frame=runtime.capture() if initial_evidence_frame is None else initial_evidence_frame)
     servo = _ReticleServo(active_tracker, runtime.capture_vertical_scale, tuning=approach_tuning)
     phase: _AimPhase = (
         _ApproachTarget(target=_TrackedFish.from_initial(initial_target, init_now))
@@ -4649,7 +4660,12 @@ def aim_and_cast_reticle(
     missing_ret_streak = 0
     center_nudges_done = 0
 
+    def _check_hold() -> None:
+        if generation is not None and getattr(adapter, "generation", None) != generation:
+            raise _AimInterrupted
+
     def _detect_reticle(img: Frame, hint: tuple[int, int] | None = None) -> CastReticle | None:
+        _check_hold()
         return detect_runtime_reticle(coastal, runtime, img, hint_xy=hint)
 
     def _scan_fish(
@@ -4674,8 +4690,11 @@ def aim_and_cast_reticle(
         )
 
     plan: _ReleasePlan
-    set_left_hold(adapter, True, allow_background=False)
     try:
+        _check_hold()
+        held = set_left_hold(adapter, True, allow_background=False)
+        if approach_tuning is not None and not held:
+            raise _AimInterrupted
         runtime.sleep(max(0.18, min(0.25, fallback_hold_s)))
         aim_started_at = task_time.monotonic()
         aim_deadline = aim_started_at + timeout_s
@@ -4690,6 +4709,8 @@ def aim_and_cast_reticle(
 
             ret = _detect_reticle(frame, None if missing_ret_streak > 0 else servo.predict_hint())
             evidence.last_ret = ret
+            if ret is None or ret.state != "red":
+                red_streak = 0
             if abort_check is not None:
                 abort_reason = abort_check(frame, ret)
                 if abort_reason:
@@ -4907,6 +4928,21 @@ def aim_and_cast_reticle(
             if move_delta is None:
                 continue
 
+            if approach_tuning is not None and approach_tuning.red_stall_frames and ret.state == "red":
+                # No command can move a centered red ring. Allow a delayed solid lock,
+                # then cancel on the confirmed red ring rather than pulling on empty input.
+                if move_delta == (0, 0):
+                    red_streak += 1
+                    servo.clear_history()
+                    if red_streak >= approach_tuning.red_stall_frames:
+                        loop_exit = _ExitNeedCancelPull(
+                            reason="red_stalled", abort_triggered=True, target=_phase_target(phase),
+                        )
+                        break
+                    runtime.sleep(_CAST_AIM_STEP_SETTLE_S)
+                    continue
+                red_streak = 0
+
             if trace_approach and isinstance(phase, (_ApproachTarget, _MicroProbing)):
                 target = phase.target
                 reason = "首段直达" if step_outcome.direct else "微扫" if isinstance(phase, _MicroProbing) else "闭环纠偏"
@@ -4943,6 +4979,7 @@ def aim_and_cast_reticle(
                     target=_phase_target(phase),
                 )
 
+        _check_hold()
         if isinstance(loop_exit, _ExitStaminaExhausted):
             plan = _ReleaseStamina(frame=loop_exit.frame)
         elif isinstance(loop_exit, _ExitUserStopped):
@@ -4965,6 +5002,8 @@ def aim_and_cast_reticle(
                 quality_policy=quality_policy,
                 track_coastal_target=track_coastal_target,
             )
+    except _AimInterrupted:
+        return AimResult("cancelled", evidence.last_frame, cancel_reason="input_interrupted")
     finally:
         set_left_hold(adapter, False, allow_background=False)
 

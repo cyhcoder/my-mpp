@@ -818,6 +818,7 @@ def finish_cast_and_reel(
     network_guard: NetworkReconnectGuard | None = None,
     check_escape: Callable[[Frame, float, float], bool] = _never_escaped,
     reset_escape: Callable[[], None] = _noop,
+    on_timeout: Callable[[], None] = _noop,
 ) -> CastReelOutcome:
     """Confirm cast, wait for bite, reel in with red-line guard, and settle catch dialogue/OCR."""
     with timed("cast"):
@@ -872,7 +873,10 @@ def finish_cast_and_reel(
             captured = runtime.capture()
             if _fv.is_idle_hud(vision, captured):
                 idle_frame = captured
-        return CastEscaped(frame=idle_frame) if escaped_retract else CastMiss(frame=idle_frame)
+        if escaped_retract:
+            return CastEscaped(frame=idle_frame)
+        on_timeout()
+        return CastMiss(frame=idle_frame)
 
     reel_outcome: str
     red_pauses = 0
@@ -930,6 +934,8 @@ def finish_cast_and_reel(
         return CastNetworkFailed(message=network_error)
     if reel_outcome == "network_recovered":
         return CastNetworkRecovered()
+    if reel_outcome == "timeout":
+        on_timeout()
 
     return settle_catch_outcome(
         runtime,

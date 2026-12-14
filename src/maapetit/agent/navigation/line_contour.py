@@ -399,15 +399,19 @@ def smooth_white_line_turnaround(
     move_fn = _nav_ctrl.relative_camera if camera_move_fn is None else camera_move_fn
     sign = 1 if turn_sign >= 0 else -1
     total_dx = 0
+    generation = adapter.generation
     adapter.check()
-    while total_dx < _TURNAROUND_MAX_DX and not runtime.stopped:
+    while total_dx < _TURNAROUND_MAX_DX and not runtime.stopped and adapter.generation == generation:
         step_dx = sign * _TURNAROUND_STEP_DX
-        move_fn(runtime.controller, step_dx, 0)
+        if move_fn(runtime.controller, step_dx, 0) is False:
+            return False
         total_dx += abs(step_dx)
         runtime.sleep(0.055)
         if total_dx < _TURNAROUND_MIN_DX:
             continue
         frame = runtime.capture()
+        if adapter.generation != generation:
+            return False
         if frame is None:
             continue
         plan = plan_fn(frame)
@@ -419,5 +423,5 @@ def smooth_white_line_turnaround(
         ):
             pitch_to_top_down(runtime, adapter, steps=2, dy_step=160, camera_move_fn=move_fn)
             return True
-    pitch_to_top_down(runtime, adapter, steps=2, dy_step=160, camera_move_fn=move_fn)
-    return not runtime.stopped
+    # Reaching the input budget is not evidence that the reverse line was found.
+    return False

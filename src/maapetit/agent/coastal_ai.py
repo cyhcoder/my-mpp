@@ -193,6 +193,7 @@ class FishDetectorAI:
         conf_fish: float = 0.28,
         conf_gold: float = 0.35,
         class_thresholds_before_nms: bool = False,
+        spatial_filters_before_nms: bool = False,
         iou_nms: float = 0.45,
         min_y: int = 65,
         max_y: int = 595,
@@ -250,7 +251,10 @@ class FishDetectorAI:
 
         nms_boxes = np.stack([x1, y1, x2 - x1, y2 - y1], axis=1).tolist()
         nms_scores = confs.tolist()
-        idxs = cv2.dnn.NMSBoxes(nms_boxes, nms_scores, min_thr, float(iou_nms))
+        # Pond masks can cut through overlapping boxes. In that mode only valid
+        # candidates compete in NMS; other callers keep the original order.
+        idxs = (np.arange(len(nms_boxes)) if spatial_filters_before_nms
+                else cv2.dnn.NMSBoxes(nms_boxes, nms_scores, min_thr, float(iou_nms)))
         if len(idxs) == 0:
             return []
 
@@ -266,6 +270,7 @@ class FishDetectorAI:
 
         px, py = float(player_xy[0]), float(player_xy[1])
         results: list[FishDetection] = []
+        eligible: list[int] = []
         for idx in np.asarray(idxs).reshape(-1):
             cls = int(class_ids[idx])
             conf = float(confs[idx])
@@ -306,6 +311,8 @@ class FishDetectorAI:
                 if water_mask[iy, ix] == 0:
                     continue
 
+            if spatial_filters_before_nms:
+                eligible.append(int(idx))
             dist = math.hypot(fcx - px, fcy - py)
             results.append(
                 FishDetection(
@@ -319,6 +326,11 @@ class FishDetectorAI:
                 )
             )
 
+        if eligible:
+            kept = cv2.dnn.NMSBoxes(
+                [nms_boxes[i] for i in eligible], [nms_scores[i] for i in eligible], min_thr, float(iou_nms),
+            )
+            results = [results[int(i)] for i in np.asarray(kept).reshape(-1)]
         results.sort(key=lambda d: (d.dist_to_player, -d.confidence))
         return results
 

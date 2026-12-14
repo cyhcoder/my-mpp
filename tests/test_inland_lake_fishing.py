@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections import Counter
 import contextlib
 import json
 import math
+import os
 from types import SimpleNamespace
 from pathlib import Path
 import tempfile
@@ -48,6 +50,8 @@ from maapetit.agent.navigation.line_contour import (
     should_white_line_sprint,
     white_line_steer_step,
 )
+from maapetit.agent.performance import action_profile
+from maapetit.agent.time_budget import stop_budget
 from maapetit.agent.tree_chopping_vision import PLAYER_TILE_CENTER_XY
 
 from ._fishing_fakes import FakeFishingVision
@@ -435,6 +439,64 @@ class InlandControlTests(unittest.TestCase):
         self.world = _VirtualTileWorld({}, start_xy=(0.0, 0.0), axe_equipped=True, route_style="line")
         self.frame = np.zeros((720, 1280, 3), np.uint8)
 
+    def test_diagnostics_count_rejections_without_reapplying_cooldowns(self) -> None:
+        blocked, kept = _shadow(875, 405, gold=True), _shadow(905, 405, gold=True)
+        fish = [_shadow(860, 405), blocked, kept, _shadow(930, 90, gold=True)]
+        zones = [FishCooldown.from_fish(_shadow(870, 405, gold=True), 10.0)]
+        counts = Counter()
+        result = filter_castable_inland_fishes(
+            fish, target_quality="gold_only", skip_zones=zones, now=1.0, diagnostics=counts,
+        )
+        self.assertEqual(result, [kept])
+        self.assertEqual((zones[0].cx, zones[0].expires_at), (875, 10.0))
+        self.assertEqual(counts, {"reject_quality": 1, "reject_cooldown": 1, "reject_range": 1})
+
+    def test_diagnostics_distinguish_dark_second_pass_from_new_hits(self) -> None:
+        plain = FishDetection(880, 420, (855, 405, 50, 30), 800, 0.78, False, 240)
+        gold = FishDetection(914, 420, (889, 405, 50, 30), 800, 0.70, True, 274)
+        counts = Counter()
+        with patch("maapetit.agent.inland_fishing_vision.get_fish_detector") as detector:
+            detector.return_value.detect.side_effect = [[plain], [gold], [plain], [gold]]
+            water = _right_bank(755).water_mask
+            original = detect_inland_fish_shadows(self.frame, water_mask=water)
+            observed = detect_inland_fish_shadows(self.frame, water_mask=water, diagnostics=counts)
+        self.assertEqual(original, observed)
+        self.assertEqual(detector.return_value.detect.call_count, 4)
+        self.assertEqual(counts["primary_hits"], 1)
+        self.assertEqual(counts["extra_passes"], 1)
+        self.assertEqual(counts["extra_hits"], 1)
+        self.assertEqual(counts["extra_merged"], 1)
+        self.assertEqual(counts["extra_cross_grade"], 1)
+
+    def test_masked_high_score_box_cannot_suppress_nearby_pond_fish(self) -> None:
+        output = np.zeros((1, 10, 6), dtype=np.float32)
+        # The box at x=690 is inside the player mask; x=704 is not.
+        output[0, 0] = (345, 222, 27, 15, 0.80, 0.05)
+        output[0, 1] = (352, 222, 27, 15, 0.66, 0.06)
+        output[0, 2] = (353, 222, 27, 15, 0.49, 0.02)
+        hud = np.zeros(self.frame.shape[:2], np.uint8)
+        hud[420, 690] = 255
+        with (
+            patch("maapetit.agent.coastal_ai._load_onnx_net", return_value=object()),
+            patch("maapetit.agent.coastal_ai._infer_net", return_value=output),
+        ):
+            detector = FishDetectorAI()
+            self.assertEqual(detector.detect(self.frame, hud_mask=hud), [])
+            with patch("maapetit.agent.inland_fishing_vision.get_fish_detector", return_value=detector):
+                found = detect_inland_fish_shadows(self.frame, use_inland_seg=False, mask_route_line=False)
+            self.assertEqual([f.cx for f in found], [704])
+
+    def test_dark_pass_keeps_disjoint_neighbours_and_matches_each_original_once(self) -> None:
+        ordinary = FishDetection(880, 420, (865, 410, 30, 20), 330, 0.85, False, 240)
+        duplicate = FishDetection(882, 420, (867, 410, 30, 20), 330, 0.70, False, 242)
+        gold = FishDetection(914, 420, (899, 410, 30, 20), 330, 0.75, True, 274)
+        for original, extra in (([ordinary], [gold]), ([], [ordinary, gold]), ([ordinary], [duplicate, gold])):
+            with self.subTest(extra=extra), patch("maapetit.agent.inland_fishing_vision.get_fish_detector") as detector:
+                detector.return_value.detect.side_effect = [original, extra]
+                hits = detect_inland_fish_shadows(self.frame, water_mask=_right_bank(755).water_mask)
+                self.assertEqual([f.cx for f in hits], [880, 914])
+                self.assertEqual([f.cx for f in filter_castable_inland_fishes(hits, target_quality="gold_only")], [914])
+
     def test_only_pond_removes_below_threshold_gold_before_nms(self) -> None:
         output = np.zeros((1, 10, 6), dtype=np.float32)
         output[0, 0] = (450, 210, 24, 15, 0.01, 0.34)
@@ -640,6 +702,87 @@ class InlandControlTests(unittest.TestCase):
         result, _ = self._approach([(-60, 0)], [755, 695], [[other], [other]])
         self.assertIsNone(result.target)
 
+    def test_pond_forward_center_recheck_keeps_original_target_when_gold_appears(self) -> None:
+        target, other = _shadow(640, 260), _shadow(910, 450, gold=True)
+        for pond in (True, False):
+            with self.subTest(pond=pond):
+                initial = CastReticle("miss", 640, 370, 0.9, 0.45, 8, 60)
+                def ring(*_args, **_kwargs):
+                    if not move.called:
+                        return initial
+                    x, y = (910, 450) if move.call_args.args[1] > 0 else (640, 260)
+                    return CastReticle("hit", x, y, 0.95, 0.97, 0, 195)
+
+                with (
+                    patch.object(self.world, "capture", return_value=self.frame),
+                    patch("maapetit.agent.fishing_vision.set_left_hold", return_value=True),
+                    patch("maapetit.agent.navigation.controller.relative_camera", return_value=True) as move,
+                    patch("maapetit.agent.coastal_vision.detect_runtime_reticle", side_effect=ring),
+                ):
+                    aim_and_cast_reticle(
+                        self.world, self.world, _DummyCoastalVision(), _DummyFishingVision(),
+                        initial_target=target, fish_detector=lambda _: [target, other],
+                        cancel_direction="down", verify_fish_before_release=True, predictive_lead=False,
+                        approach_tuning=ilf._INLAND_AIM_TUNING if pond else None,
+                    )
+                first_dx, first_dy = move.call_args_list[0].args[1:3]
+                if pond:
+                    self.assertEqual(first_dx, 0)
+                    self.assertLess(first_dy, 0)
+                else:
+                    self.assertGreater(first_dx, 0)
+
+    def test_pond_stationary_red_center_exits_early_but_allows_a_late_solid_ring(self) -> None:
+        target = _shadow(850, 415)
+        red = CastReticle("red", 850, 415, 0.9, 0.4, 8, 50)
+        solid = CastReticle("hit", 850, 415, 0.99, 0.98, 0, 190)
+        for recovers in (True, False):
+            rings = iter([red, red])
+            with (
+                self.subTest(recovers=recovers), _patrol_clock(self.world) as clock,
+                patch.object(self.world, "sleep", side_effect=clock.sleep),
+                patch.object(self.world, "capture", return_value=self.frame),
+                patch("maapetit.agent.fishing_vision.set_left_hold", return_value=True) as hold,
+                patch("maapetit.agent.navigation.controller.relative_camera", return_value=True) as move,
+                patch("maapetit.agent.coastal_vision.detect_runtime_reticle",
+                      side_effect=lambda *_a, **_kw: next(rings, solid if recovers else red)),
+            ):
+                result = aim_and_cast_reticle(
+                    self.world, self.world, _DummyCoastalVision(), _DummyFishingVision(),
+                    initial_target=target, fish_detector=lambda _: [target], direct_first_move=True,
+                    verify_fish_before_release=True, approach_tuning=ilf._INLAND_AIM_TUNING,
+                )
+                self.assertEqual(result.status, "hit_cast" if recovers else "cancelled")
+                self.assertLess(clock.perf_counter(), 1.2)
+                self.assertFalse(hold.call_args.args[1])
+                move.assert_not_called()
+
+    def test_pond_lost_left_hold_never_pans_the_camera_as_a_reticle(self) -> None:
+        for pressed in (True, False):
+            self.world.generation = 0
+
+            def interrupt(seconds):
+                clock.sleep(seconds)
+                if pressed:
+                    self.world.generation = 1
+
+            with (
+                self.subTest(pressed=pressed), _patrol_clock(self.world) as clock,
+                patch.object(self.world, "sleep", side_effect=interrupt),
+                patch.object(self.world, "capture", return_value=self.frame),
+                patch("maapetit.agent.fishing_vision.set_left_hold", return_value=pressed) as hold,
+                patch("maapetit.agent.navigation.controller.relative_camera", return_value=True) as move,
+                patch("maapetit.agent.coastal_vision.detect_runtime_reticle", return_value=None),
+            ):
+                result = aim_and_cast_reticle(
+                    self.world, self.world, _DummyCoastalVision(), _DummyFishingVision(),
+                    initial_target=_shadow(850, 415), fish_detector=lambda _: [],
+                    unhide_upward_on_miss=True, approach_tuning=ilf._INLAND_AIM_TUNING,
+                )
+                move.assert_not_called()
+                self.assertFalse(hold.call_args.args[1])
+                self.assertEqual(result.status, "cancelled")
+
     def test_pond_steering_brakes_on_reversal_and_preserves_near_and_vertical_limits(self) -> None:
         from maapetit.agent.coastal_vision import _ReticleServo, _split_reticle_move
 
@@ -716,7 +859,10 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         reel_side_effect=None,
         inland_segmenter=None,
         fishing_vision=None,
+        stats_tracker=None,
     ):
+        world.generation = 0
+
         def _rot_cam(_ctrl, dx: int, dy: int = 0, **_kw):
             del dy
             if dx != 0:
@@ -746,8 +892,95 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                     network_guard=_DummyNetworkGuard(),
                     fish_detector_fn=fish_detector_fn,
                     inland_segmenter=inland_segmenter,
-                    stats_tracker=tracker,
+                    stats_tracker=stats_tracker or tracker,
                 )
+
+    def test_pond_profile_preserves_patrol_inputs_and_capture_counts(self) -> None:
+        def replay(scene: str, enabled: bool):
+            world = _VirtualTileWorld({(0, y): "path" for y in range(-7, 1)}, route_style="line",
+                                      start_xy=(0.0, 0.0), axe_equipped=True)
+            target = _shadow(945 if scene in ("shore", "lost") else 875, 405)
+            attempts = []
+            scans = 0
+            wait = world.wait
+
+            def move(seconds, **kw):
+                clock.sleep(seconds)
+                wait(seconds, **kw)
+
+            def detect(_frame):
+                nonlocal scans
+                scans += 1
+                self.assertLessEqual(scans, 12)
+                if attempts or (scene == "unconfirmed" and scans > 1) or (scene == "lost" and scans > 2):
+                    return []
+                return [target if scans <= 2 else _shadow(905, 405)]
+
+            def aim(*_args, **kw):
+                attempts.append(kw["initial_target"].cx)
+                clock.sleep(0.25)
+                if scene == "cancel":
+                    return AimResult("cancelled", world.capture(), cancel_reason="no_reticle")
+                return AimResult("hit_cast", world.capture(), drop_xy=(875, 405))
+
+            def segment(_frame, **kw):
+                return _right_bank(710 if scans >= 2 else 755)
+
+            with (
+                tempfile.TemporaryDirectory() as root,
+                patch("maapetit.paths.app_root", return_value=Path(root)),
+                patch.dict(os.environ, PI_MAAPETIT_DEV_MODE="1" if enabled else "0"),
+                _patrol_clock(world) as clock,
+                patch("maapetit.agent.task_control.active_clock", return_value=clock.perf_counter),
+                patch.object(world, "sleep", side_effect=clock.sleep),
+                patch.object(world, "capture", wraps=world.capture) as capture,
+                patch.object(ilf, "_measure_ground_shift_px", return_value=(-40, 0)),
+                action_profile("MaaPetit_InlandLakeFishing") as profile,
+            ):
+                world.wait.side_effect = move
+                result = self._run_world(
+                    world, params={"max_catches": 1, "max_grid_steps": 1, "enable_sprint": False,
+                                   "target_quality": "gold_only" if scene == "filtered" else "all"},
+                    fish_detector_fn=detect, aim_side_effect=aim,
+                    reel_side_effect=lambda *_a, **_kw: CastCaught(name="test"),
+                    inland_segmenter=SimpleNamespace(backend="test", segment=segment),
+                )
+                metrics = profile.snapshot()["counters"]
+            self.assertIsNone(stop_budget())
+            self.assertFalse(world._active_key_codes)
+            return (capture.call_count, scans, attempts, world.key_holds, result), metrics
+
+        # Capture and detector counts from the original virtual route, not estimates of game FPS.
+        for scene, captures, scans, event in (
+            ("direct", 5, 2, "direct_ready"), ("shore", 8, 3, "shore_pulses"),
+            ("lost", 9, 6, "shore_lost"), ("cancel", 8, 6, "aim_cancels"),
+            ("unconfirmed", 7, 5, "unconfirmed"), ("filtered", 3, 2, "reject_quality"),
+        ):
+            with self.subTest(scene=scene):
+                original, off = replay(scene, False)
+                observed, on = replay(scene, True)
+                self.assertEqual(original[:2], (captures, scans))
+                self.assertEqual(observed, original)
+                self.assertFalse(any(key.startswith("pond.") for key in off))
+                self.assertEqual(on["pond.detect_calls"], scans)
+                self.assertEqual(on[f"pond.{event}"], 2 if scene == "filtered" else 1)
+                self.assertEqual(on["pond.aim_ms"], 250 * len(original[2]))
+                self.assertEqual(on.get("pond.return_pulses", 0), int(scene in ("shore", "lost")))
+
+    def test_pond_profile_releases_inputs_and_budget_on_detection_error(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-7, 1)}, route_style="line")
+
+        def detect(_frame):
+            if world.forward_yaws:
+                raise ilf.NavigationError("capture interrupted")
+            return []
+
+        with patch.dict(os.environ, PI_MAAPETIT_DEV_MODE="1"):
+            result = self._run_world(world, params={"max_grid_steps": 2}, fish_detector_fn=detect,
+                                     aim_side_effect=lambda *_a, **_kw: self.fail("unexpected aim"))
+        self.assertEqual(result.stop_reason, "navigation_error")
+        self.assertFalse(world._active_key_codes)
+        self.assertIsNone(stop_budget())
 
     def test_late_cast_is_retracted_before_patrol_resumes(self) -> None:
         world = _VirtualTileWorld({(0, y): "path" for y in range(-6, 1)}, route_style="line")
@@ -842,6 +1075,164 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         self.assertEqual(result.casts, 1)
         self.assertEqual(world.swings, 1)
 
+    def test_resume_discards_interrupted_scan_and_walks_again_on_a_fresh_line(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-10, 1)}, route_style="line")
+        capture = world.capture
+        resumed_frames = 0
+
+        def capture_with_pause():
+            nonlocal resumed_frames
+            if world.forward_yaws and not world.generation:
+                world.release()
+                world.generation += 1
+                clock.sleep(12.0)  # Wall time across focus loss, not walking time.
+            if world.generation:
+                resumed_frames += 1
+                self.assertLess(resumed_frames, 12)
+            return capture()
+
+        with _patrol_clock(world) as clock, patch.object(world, "capture", side_effect=capture_with_pause):
+            result = self._run_world(
+                world, params={"max_grid_steps": 2, "enable_sprint": False},
+                fish_detector_fn=lambda _: [], aim_side_effect=lambda *_a, **_kw: self.fail("unexpected aim"),
+            )
+        self.assertEqual(len(world.forward_yaws), 2)
+        self.assertEqual(result.grid_steps, 2)
+        self.assertGreaterEqual(resumed_frames, 2)
+        self.assertFalse(world._active_key_codes)
+
+    def test_interrupted_forward_hold_is_not_credited_as_a_completed_step(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-10, 1)}, route_style="line")
+        completed = []
+
+        def wait(seconds, **_kwargs):
+            if not world.generation:
+                world.release()
+                world.generation += 1
+                return
+            self.assertIn(ord("W"), world._active_key_codes)
+            completed.append(seconds)
+            clock.sleep(seconds)
+
+        with _patrol_clock(world) as clock:
+            world.wait.side_effect = wait
+            result = self._run_world(
+                world, params={"max_grid_steps": 1, "enable_sprint": False},
+                fish_detector_fn=lambda _: [], aim_side_effect=lambda *_a, **_kw: self.fail("unexpected aim"),
+            )
+        self.assertEqual(completed, [0.1, 0.1])
+        self.assertEqual(result.grid_steps, 1)
+
+    def test_slow_missing_scans_cannot_reuse_the_six_fast_step_allowance(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 4)}, route_style="line")
+        clear = world.capture()
+        blank = np.zeros_like(clear)
+        held = []
+
+        def scan(frame):
+            if frame is blank:
+                held.append(ord("W") in world._active_key_codes)
+                clock.sleep(0.45)
+            return []
+
+        with (
+            _patrol_clock(world) as clock,
+            patch.object(world, "capture", side_effect=[clear, clear] + [blank] * 4 + [clear] * 30),
+        ):
+            self._run_world(
+                world, params={"max_grid_steps": 5, "enable_sprint": False},
+                fish_detector_fn=scan, aim_side_effect=lambda *_a, **_kw: self.fail("unexpected aim"),
+            )
+        self.assertEqual(held, [True, True, False, False])
+
+    def test_persistent_side_arm_cannot_rotate_the_camera_forever(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 4)}, route_style="line")
+        side = _VirtualTileWorld({(x, 0): "path" for x in range(6)}, route_style="line").capture()
+        self.assertGreater(plan_white_line_contour_2d(side).bearing_deg, 58)
+        frames = iter([world.capture()] + [side] * 45)
+
+        def capture():
+            self.assertLess(abs(world.camera_yaw_deg), 360.0, "unbounded turn")
+            return next(frames)
+
+        with patch.object(world, "capture", side_effect=capture):
+            result = self._run_world(
+                world, params={"no_catch_stop_minutes": 0, "max_grid_steps": 1},
+                fish_detector_fn=lambda _: [], aim_side_effect=lambda *_a, **_kw: self.fail("unexpected aim"),
+            )
+        self.assertFalse(result.succeeded)
+        self.assertFalse(world._active_key_codes)
+
+    def test_frozen_straight_stops_even_with_no_catch_limit_disabled(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 4)}, route_style="line")
+        frozen = world.capture()
+        with _patrol_clock(world) as clock, patch.object(world, "capture", side_effect=frozen.copy):
+            result = self._run_world(
+                world, params={"no_catch_stop_minutes": 0, "max_grid_steps": 40, "enable_sprint": False},
+                fish_detector_fn=lambda _: clock.sleep(0.35) or [],
+                aim_side_effect=lambda *_a, **_kw: self.fail("unexpected aim"),
+            )
+        self.assertFalse(result.succeeded)
+        self.assertLess(result.grid_steps, 40)
+        self.assertFalse(world._active_key_codes)
+        self.assertNotIn("已完成", world.logs[-1])
+
+    def test_patrol_resumes_when_food_precheck_released_keys_without_eating(self) -> None:
+        from maapetit.agent.fishing_shared import StaminaReady
+
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 1)}, route_style="line")
+        released = False
+
+        def check(_runtime, adapter, _food, frame, **_kw):
+            nonlocal released
+            if world.forward_yaws and not released:
+                released = True
+                adapter.release()
+                return StaminaReady(frame, eats_added=0, released=True)
+            return StaminaReady(frame)
+
+        with _patrol_clock(world), patch.object(ilf, "ensure_stamina", side_effect=check):
+            result = self._run_world(
+                world, params={"max_grid_steps": 2, "enable_sprint": False},
+                fish_detector_fn=lambda _: [], aim_side_effect=lambda *_a, **_kw: self.fail("unexpected aim"),
+            )
+        self.assertEqual(result.eats, 0)
+        self.assertEqual(len(world.forward_yaws), 2)
+
+    def test_one_missing_frame_keeps_a_fast_scan_but_never_casts_at_a_memory(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-10, 1)}, route_style="line")
+        scans = []
+
+        def detect(_frame):
+            scans.append(round(clock.perf_counter() * 1000))
+            return [_shadow(840, 210)] if len(scans) == 1 else []
+
+        with _patrol_clock(world) as clock:
+            result = self._run_world(
+                world, params={"max_grid_steps": 2, "approach_shore": False},
+                fish_detector_fn=detect, aim_side_effect=lambda *_a, **_kw: self.fail("stale fish used"),
+            )
+        self.assertEqual(scans[:4], [0, 60, 120, 220])
+        self.assertEqual(result.casts, 0)
+
+    def test_active_patrol_releases_inputs_and_propagates_task_stop(self) -> None:
+        from maapetit.agent.task_control import TaskStopped
+
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 1)}, route_style="line")
+
+        def detect(_frame):
+            if world.forward_yaws:
+                raise TaskStopped("user stop")
+            return []
+
+        with _patrol_clock(world), self.assertRaises(TaskStopped):
+            self._run_world(
+                world, params={"max_grid_steps": 2}, fish_detector_fn=detect,
+                aim_side_effect=lambda *_a, **_kw: self.fail("unexpected aim"),
+            )
+        self.assertFalse(world._active_key_codes)
+        self.assertFalse(any("操作异常" in msg or "已完成" in msg for msg in world.logs))
+
     def test_straight_patrol_uses_total_scan_budget_and_a_minimum_wait_on_slow_frames(self) -> None:
         world = _VirtualTileWorld({(0, y): "path" for y in range(-10, 1)}, start_xy=(0.0, 0.0),
                                   axe_equipped=True, route_style="line")
@@ -918,6 +1309,221 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                 )
                 self.assertEqual(attempted, [edge] if expected else [])
                 self.assertEqual(result.catches, expected)
+
+    def test_unreachable_nearest_after_step_does_not_hide_same_bank_fish(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-6, 1)}, route_style="line")
+        target = _shadow(1065, 410)
+        near, good = _shadow(1045, 410), _shadow(960, 410)
+        attempts = []
+        scans = iter([[target], [target], [near, good], [near, good]])
+
+        def aim(*_args, **kw):
+            attempts.append(kw["initial_target"])
+            return AimResult("hit_cast", world.capture(), drop_xy=(960, 410))
+
+        def segment(*_args, **_kw):
+            return _right_bank(735 if world.stand_lateral else 780)
+
+        with patch.object(ilf, "_measure_ground_shift_px", return_value=(-45, 0)):
+            result = self._run_world(
+                world, params={"max_grid_steps": 1, "max_catches": 1},
+                fish_detector_fn=lambda _: next(scans, []), aim_side_effect=aim,
+                reel_side_effect=lambda *_a, **_kw: CastCaught(name="test"),
+                inland_segmenter=SimpleNamespace(backend="test", segment=segment),
+            )
+        self.assertEqual(attempts, [good])
+        self.assertEqual(result.catches, 1)
+        self.assertEqual(world.stand_lateral.count(ord("D")), 1)
+
+    def test_inconsistent_return_shift_does_not_repeat_a_failed_bank_step(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 1)}, route_style="line")
+        wait = world.wait
+        target = _shadow(945, 405)
+
+        def detect(_frame):
+            self.assertLessEqual(len(world.stand_lateral), 2, "repeated shore/return without patrol progress")
+            return [target]
+
+        def move(seconds, **kwargs):
+            wait(seconds, **kwargs)
+            clock.sleep(seconds)
+
+        # Phase correlation mistakenly reports the same shift on the return as on approach.
+        with _patrol_clock(world) as clock, patch.object(ilf, "_measure_ground_shift_px", return_value=(-40, 0)):
+            world.wait.side_effect = move
+            result = self._run_world(
+                world, params={"max_grid_steps": 1, "enable_sprint": False},
+                fish_detector_fn=detect, aim_side_effect=lambda *_a, **_kw: self.fail("no shore progress"),
+                inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: _right_bank(755)),
+            )
+        self.assertEqual(result.grid_steps, 1)
+        self.assertEqual(world.stand_lateral, [ord("D"), ord("A")])
+
+    def test_stopping_between_two_fish_uses_the_ground_shift_before_switching_targets(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 1)}, route_style="line")
+        target, shifted, neighbour = _shadow(875, 335), _shadow(875, 415), _shadow(875, 340)
+        scans = iter([[], [target], [neighbour, shifted]])
+        attempts = []
+
+        def aim(*_args, **kw):
+            attempts.append(kw["initial_target"])
+            return AimResult("hit_cast", world.capture(), drop_xy=(875, 415))
+
+        with _patrol_clock(world), patch.object(ilf, "_measure_ground_shift_px", return_value=(0, 80)):
+            self._run_world(
+                world, params={"max_catches": 1, "max_grid_steps": 2, "approach_shore": False},
+                fish_detector_fn=lambda _: next(scans, []), aim_side_effect=aim,
+                reel_side_effect=lambda *_a, **_kw: CastCaught(name="test"),
+            )
+        self.assertEqual(attempts, [shifted])
+
+    def test_one_pixel_bank_jitter_inside_direct_margin_does_not_cause_a_step(self) -> None:
+        for edge in (781, 782, 790):
+            with self.subTest(edge=edge):
+                world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 1)}, route_style="line")
+                target = _shadow(865, 410)
+                result = self._run_world(
+                    world, params={"max_catches": 1, "max_grid_steps": 1},
+                    fish_detector_fn=lambda _: [target],
+                    aim_side_effect=lambda *_a, **_kw: AimResult("hit_cast", world.capture(), drop_xy=(865, 410)),
+                    reel_side_effect=lambda *_a, **_kw: CastCaught(name="test"),
+                    inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: _right_bank(edge)),
+                )
+                self.assertEqual(result.catches, 1)
+                self.assertEqual(world.stand_lateral.count(ord("D")), int(edge == 790))
+
+    def test_confirmed_frame_only_seeds_evidence_and_release_still_reads_two_live_frames(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 1)}, route_style="line")
+        target = _shadow(875, 405)
+        events = []
+        capture = world.capture
+
+        def aim(*args, **kwargs):
+            def live():
+                events.append("capture")
+                return capture()
+
+            def hold(_adapter, pressed, **_kwargs):
+                events.append("hold" if pressed else "release")
+                return True
+
+            with (
+                patch.object(world, "capture", side_effect=live),
+                patch("maapetit.agent.fishing_vision.set_left_hold", side_effect=hold),
+                patch("maapetit.agent.coastal_vision.detect_runtime_reticle",
+                      return_value=CastReticle("hit", 875, 405, 0.95, 0.97, 0, 195)),
+            ):
+                return aim_and_cast_reticle(*args, **kwargs)
+
+        result = self._run_world(
+            world, params={"max_catches": 1, "max_grid_steps": 1},
+            fish_detector_fn=lambda _: [target], aim_side_effect=aim,
+            reel_side_effect=lambda *_a, **_kw: CastCaught(name="test"),
+            inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: _right_bank(755)),
+        )
+        self.assertEqual(result.catches, 1)
+        self.assertEqual(events, ["hold", "capture", "capture", "release"])
+
+    def test_pond_statistics_separate_escape_cancellation_and_bite_timeout(self) -> None:
+        from maapetit.agent.fishing_shared import BiteCancelled, BiteEscaped, BiteTimeout
+
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 1)}, route_style="line")
+        frame = world.capture()
+        for outcome, expected in ((BiteEscaped(frame), (1, 0)), (BiteCancelled(frame), (0, 0)),
+                                  (BiteTimeout(frame), (0, 1))):
+            with (
+                self.subTest(outcome=type(outcome).__name__), tempfile.TemporaryDirectory() as tmp,
+                patch("maapetit.agent.fishing_shared.wait_for_bite", return_value=outcome),
+            ):
+                tracker = FishingSessionTracker("inland_lake", record_harvest=False, root=Path(tmp))
+                scans = iter([[_shadow(875, 405)]] * 2)
+                self._run_world(
+                    world, params={"max_grid_steps": 1, "approach_shore": False},
+                    fish_detector_fn=lambda _: next(scans, []), stats_tracker=tracker,
+                    aim_side_effect=lambda *_a, **_kw: AimResult("hit_cast", frame, drop_xy=(875, 405)),
+                )
+                self.assertEqual((tracker.escaped, tracker.timeouts), expected)
+
+    def test_near_opposite_bank_is_not_a_replacement_after_a_short_shore_step(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 1)}, route_style="line")
+        original, opposite = _shadow(770, 445), _shadow(565, 445)
+        scans = iter([[original], [original], [opposite], [opposite]])
+
+        def segment(*_a, **_kw):
+            seg = _right_bank(695 if world.stand_lateral else 755)
+            seg.water_mask[:, :580] = 255
+            return seg
+
+        with patch.object(ilf, "_measure_ground_shift_px", return_value=(-60, 0)):
+            result = self._run_world(
+                world, params={"max_grid_steps": 1, "max_catches": 1},
+                fish_detector_fn=lambda _: next(scans, []),
+                aim_side_effect=lambda *_a, **_kw: self.fail("switched to the other bank"),
+                inland_segmenter=SimpleNamespace(backend="test", segment=segment),
+            )
+        self.assertEqual(result.casts, 0)
+
+    def test_boundary_jitter_gets_one_live_recheck_without_extending_cast_range(self) -> None:
+        inside, outside = _shadow(1060, 430), _shadow(1060, 429)
+        for final in (inside, outside):
+            with self.subTest(final_y=final.cy):
+                world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 1)}, route_style="line")
+                scans = iter([[inside], [outside], [outside], [final]])
+                attempts = []
+
+                def aim(*_args, **kw):
+                    attempts.append((kw["initial_target"], len(world.forward_yaws)))
+                    return AimResult("hit_cast", world.capture(), drop_xy=(1060, 430))
+
+                with _patrol_clock(world):
+                    self._run_world(
+                        world, params={"max_grid_steps": 1, "max_catches": 1},
+                        fish_detector_fn=lambda _: next(scans, []), aim_side_effect=aim,
+                        reel_side_effect=lambda *_a, **_kw: CastCaught(name="test"),
+                        inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: _right_bank(700)),
+                    )
+                self.assertEqual(attempts, [(inside, 0)] if final == inside else [])
+
+    def test_repeated_failed_aim_holds_stop_without_reentering_forever(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 1)}, route_style="line")
+        attempts = 0
+
+        def interrupted(*_args, **_kwargs):
+            nonlocal attempts
+            attempts += 1
+            self.assertLessEqual(attempts, 3, "unbounded failed inputs")
+            return AimResult("cancelled", world.capture(), cancel_reason="input_interrupted")
+
+        result = self._run_world(
+            world, params={"no_catch_stop_minutes": 0, "max_grid_steps": 2, "approach_shore": False},
+            fish_detector_fn=lambda _: [_shadow(875, 405)], aim_side_effect=interrupted,
+        )
+        self.assertFalse(result.succeeded)
+        self.assertFalse(world._active_key_codes)
+        self.assertEqual(result.casts, 0)
+
+    def test_two_reachable_fish_prefer_no_step_without_overriding_gold_priority(self) -> None:
+        direct = _shadow(875, 405)
+        for gold in (False, True):
+            with self.subTest(gold=gold):
+                world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 1)}, route_style="line")
+                edge = _shadow(770, 445, gold=gold)
+                attempts = []
+
+                def aim(*_args, **kwargs):
+                    attempts.append(kwargs["initial_target"])
+                    return AimResult("hit_cast", world.capture(), drop_xy=(875, 405))
+
+                with patch.object(ilf, "_measure_ground_shift_px", return_value=(0, 0)):
+                    self._run_world(
+                        world, params={"max_grid_steps": 1, "max_catches": 1, "target_quality": "gold_priority"},
+                        fish_detector_fn=lambda _: [edge, direct], aim_side_effect=aim,
+                        reel_side_effect=lambda *_a, **_kw: CastCaught(name="test"),
+                        inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: _right_bank(755)),
+                    )
+                self.assertEqual(attempts, [edge if gold else direct])
+                if not gold:
+                    self.assertFalse(world.stand_lateral)
 
     def test_direct_cast_skips_movement_and_only_range_failure_retries_at_bank_once(self) -> None:
         target = _shadow(875, 405)
@@ -1375,6 +1981,93 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         calls, logs = _run_case({"auto_radiant_screenshot": True, "radiant_screenshot_dir": "bad"}, bad_dir_error=True)
         self.assertIsNone(calls[0]["screenshot_dir"])
         self.assertTrue(any("焕彩截图目录无效，本次不保存截图" in msg for msg in logs))
+
+    def test_brief_occlusion_on_a_long_straight_does_not_end_patrol(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 4)}, route_style="line")
+        clear = world.capture()
+        hidden = clear.copy()
+        hidden[:310] = (32, 146, 120)
+        self.assertTrue(plan_white_line_contour_2d(hidden).at_dead_end)
+        # Startup, two reliable scans, two obstructed scans, then the original line.
+        frames = [clear] * 3 + [hidden] * 2 + [clear] * 10
+        with _patrol_clock(world), patch.object(world, "capture", side_effect=frames):
+            result = self._run_world(
+                world, params={"max_grid_steps": 2, "route_end_mode": "stop", "enable_sprint": False},
+                fish_detector_fn=lambda _: [], aim_side_effect=lambda *_a, **_kw: self.fail("unexpected aim"),
+            )
+        self.assertEqual(result.stop_reason, "max_steps_reached")
+        self.assertEqual(world.forward_yaws, [0.0, 0.0])
+
+    def test_patrol_does_not_steer_onto_a_parallel_line_during_occlusion(self) -> None:
+        for side, hidden_frames in ((-2, 2), (2, 2), (2, 20)):
+            with self.subTest(side=side, hidden_frames=hidden_frames):
+                cells = {(x, y): "path" for x in (0, side) for y in range(-8, 4)}
+                world = _VirtualTileWorld(cells, route_style="line")
+                clear = world.capture()
+                hidden = clear.copy()
+                hidden[:310, 570:710] = (32, 146, 120)
+                other = plan_white_line_contour_2d(hidden)
+                self.assertTrue(other.found)
+                self.assertGreater(abs(other.bearing_deg), 30)
+                frames = [clear] * 3 + [hidden] * hidden_frames + [clear] * 10
+                with _patrol_clock(world), patch.object(world, "capture", side_effect=frames):
+                    result = self._run_world(
+                        world, params={"max_grid_steps": 2, "enable_sprint": False},
+                        fish_detector_fn=lambda _: [], aim_side_effect=lambda *_a, **_kw: self.fail("unexpected aim"),
+                    )
+                self.assertEqual(world.camera_yaw_deg, 0.0)
+                self.assertFalse(world._active_key_codes)
+                if hidden_frames == 2:
+                    self.assertEqual(result.stop_reason, "max_steps_reached")
+                    self.assertEqual(world.forward_yaws, [0.0, 0.0])
+                else:
+                    self.assertEqual(result.stop_reason, "line_lost")
+                    self.assertEqual(world.forward_yaws, [0.0])
+
+    def test_focus_change_aborts_turn_before_further_yaw_inputs(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 4)}, route_style="line")
+        start = world.capture()
+        end = start.copy()
+        end[:310] = (32, 146, 120)
+        first_yaw = []
+
+        def pause_during_turn(_seconds):
+            if world.camera_yaw_deg and not first_yaw:
+                first_yaw.append(world.camera_yaw_deg)
+                world.release()
+                world.generation += 1
+
+        with (
+            _patrol_clock(world),
+            patch.object(world, "capture", side_effect=[start, end, end] + [start] * 12),
+            patch.object(world, "sleep", side_effect=pause_during_turn),
+        ):
+            result = self._run_world(
+                world, params={"max_grid_steps": 1, "enable_sprint": False},
+                fish_detector_fn=lambda _: [], aim_side_effect=lambda *_a, **_kw: self.fail("unexpected aim"),
+            )
+        self.assertEqual(result.stop_reason, "max_steps_reached")
+        self.assertEqual(world.forward_yaws, first_yaw)
+
+    def test_turnaround_without_reverse_line_does_not_report_route_completed(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 4)}, route_style="line")
+        start = world.capture()
+        end = start.copy()
+        end[:310] = (32, 146, 120)  # The forward line stays hidden even as the camera turns.
+        self.assertTrue(plan_white_line_contour_2d(end).at_dead_end)
+        frames = iter([start] + [end] * 50)
+        with patch.object(world, "capture", side_effect=frames):
+            result = self._run_world(
+                world, params={"route_end_mode": "turnaround", "max_grid_steps": 2},
+                fish_detector_fn=lambda _: [], aim_side_effect=lambda *_a, **_kw: self.fail("unexpected aim"),
+            )
+        self.assertFalse(result.succeeded)
+        self.assertEqual(result.stop_reason, "line_lost")
+        self.assertIn("丢失白线", world.logs[-1])
+        self.assertNotIn("已完成", world.logs[-1])
+        self.assertLess(abs(world.camera_yaw_deg), 360)
+        self.assertFalse(world.forward_yaws)
+        self.assertFalse(world._active_key_codes)
 
     def test_dead_end_turnaround_mode_rotates_180_and_catches_on_return_pass(self) -> None:
         cells = {(0, y): "path" for y in range(0, -5, -1)}
