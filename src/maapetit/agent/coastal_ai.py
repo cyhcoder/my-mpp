@@ -192,6 +192,7 @@ class FishDetectorAI:
         *,
         conf_fish: float = 0.28,
         conf_gold: float = 0.35,
+        class_thresholds_before_nms: bool = False,
         iou_nms: float = 0.45,
         min_y: int = 65,
         max_y: int = 595,
@@ -229,7 +230,8 @@ class FishDetectorAI:
         confs = scores[np.arange(scores.shape[0]), class_ids]
 
         min_thr = float(min(conf_fish, conf_gold))
-        keep = confs >= min_thr
+        # A sub-threshold gold box must not suppress a valid overlapping ordinary fish.
+        keep = confs >= (np.where(class_ids == 1, conf_gold, conf_fish) if class_thresholds_before_nms else min_thr)
         if not np.any(keep):
             return []
 

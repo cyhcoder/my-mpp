@@ -132,6 +132,20 @@ _CAST_DIRECT_DRIFT_PX = 8.0
 
 
 @dataclass(frozen=True)
+class ReticleApproachTuning:
+    """Opt-in approach settings; never change hit verification, probes or cancellation."""
+
+    first_fraction: float
+    far_scale: float
+    far_caps: tuple[int, int]
+    mid_scale: float
+    mid_caps: tuple[int, int]
+    relock_s: float
+    direct_settle_s: float
+    step_settle_s: float
+
+
+@dataclass(frozen=True)
 class CoastalCastStrategySpec:
     """Behavior parameters for a selectable coastal patrol casting strategy."""
 
@@ -3589,7 +3603,10 @@ def _accept_any_reticle(_ret: CastReticle) -> bool:
 class _ReticleServo:
     """Encapsulates mouse-delta -> screen-pixel gain calibration, clamping, and reticle moves."""
 
-    def __init__(self, tracker: CoastalAdaptiveTracker, vertical_scale: float) -> None:
+    def __init__(
+        self, tracker: CoastalAdaptiveTracker, vertical_scale: float, *, tuning: ReticleApproachTuning | None = None,
+    ) -> None:
+        self._tuning = tuning
         self._tracker = tracker
         self._vertical_scale = float(vertical_scale)
         self._history = _ReticleHistory()
@@ -3685,14 +3702,16 @@ class _ReticleServo:
         dist: float,
         *,
         direct: bool = False,
+        live_synced: bool = True,
     ) -> tuple[int, int]:
+        tuning = self._tuning if live_synced else None
         ex = aim_x - ret.cx
         ey = aim_y - ret.cy
         if direct and dist > _CAST_DIRECT_MIN_DISTANCE:
             # Use one feedback interval, even if the vertical input needs splitting.
             # Limit travel to four coarse steps and preserve the direction when capped.
             dx, dy = ex * self.gain_x, ey * self.gain_y
-            fraction = 1.0 if self.calibrated else 0.78
+            fraction = 1.0 if self.calibrated else (tuning.first_fraction if tuning else 0.78)
             limit = max(abs(dx) / (4 * 460), abs(dy) / (4 * 260))
             if limit > 1.0:
                 fraction = min(fraction, 1.0 / limit)
@@ -3713,9 +3732,21 @@ class _ReticleServo:
             scale_boost = 0.55
             max_dx = 160
             max_dy = 125
+        if tuning is not None and dist > _CAST_DIRECT_MIN_DISTANCE:
+            prev = self._history.prev_move
+            if prev is not None and ex * prev[0] + ey * prev[1] < 0:
+                # Already crossed the target: brake rather than amplify the reversal.
+                scale_boost = 0.55
+                max_dx, max_dy = 160, 125
+            elif dist <= 150.0:
+                scale_boost = tuning.mid_scale
+                max_dx, max_dy = tuning.mid_caps
+            elif ret.state != "red":
+                scale_boost = tuning.far_scale
+                max_dx, max_dy = tuning.far_caps
         if not self.calibrated:
-            scale_boost = min(scale_boost, 0.78)
-            max_dx = min(max_dx, 360)
+            scale_boost = min(scale_boost, tuning.first_fraction if tuning else 0.78)
+            max_dx = min(max_dx, tuning.far_caps[0] if tuning else 360)
         dx = int(max(-max_dx, min(max_dx, round(ex * self.gain_x * scale_boost))))
         # Note: relative_camera caps |dy| <= 300; stay safely within +-260.
         dy = int(max(-max_dy, min(max_dy, round(ey * self.gain_y * scale_boost))))
@@ -4124,7 +4155,9 @@ def _compute_steering_step(
         direct_first_move and target.live_synced and isinstance(phase, _ApproachTarget)
         and dist > _CAST_DIRECT_MIN_DISTANCE
     )
-    move = servo.approach_move(ret, target.x + lead_x, target.y + lead_y, dist, direct=direct)
+    move = servo.approach_move(
+        ret, target.x + lead_x, target.y + lead_y, dist, direct=direct, live_synced=target.live_synced,
+    )
     return _SteeringMove(phase=active, move=move, direct=direct)
 
 
@@ -4562,6 +4595,7 @@ def aim_and_cast_reticle(
     predictive_lead: bool = True,
     direct_first_move: bool = False,
     unhide_upward_on_miss: bool = False,
+    approach_tuning: ReticleApproachTuning | None = None,
 ) -> AimResult:
     """Hold Left Mouse Button and closed-loop steer the cast reticle onto a fish until solid HIT.
 
@@ -4592,6 +4626,8 @@ def aim_and_cast_reticle(
     # use the new locked-camera position.
     trace_approach = direct_first_move and track_coastal_target
     direct_pending = trace_approach
+    relock_pending = approach_tuning is not None and direct_pending
+    approach_moves = 0
     settling = False
     settle_samples: list[CastReticle] = []
     quality_policy = normalize_fish_target_quality(target_quality)
@@ -4601,7 +4637,7 @@ def aim_and_cast_reticle(
     init_now = task_time.monotonic()
     active_tracker = tracker if tracker is not None else CoastalAdaptiveTracker()
     evidence = _AimEvidence(last_frame=runtime.capture())
-    servo = _ReticleServo(active_tracker, runtime.capture_vertical_scale)
+    servo = _ReticleServo(active_tracker, runtime.capture_vertical_scale, tuning=approach_tuning)
     phase: _AimPhase = (
         _ApproachTarget(target=_TrackedFish.from_initial(initial_target, init_now))
         if initial_target is not None
@@ -4841,6 +4877,16 @@ def aim_and_cast_reticle(
                 break
             phase = clamp_outcome
 
+            # Give the locked camera exactly one fresh scan before spending the flick.
+            # Never send a long move based only on pre-aim screen coordinates.
+            if relock_pending and direct_pending and approach_tuning is not None and isinstance(phase, _ApproachTarget):
+                relock_pending = False
+                if not phase.target.live_synced and (
+                    math.hypot(phase.target.x - ret.cx, phase.target.y - ret.cy) > _CAST_DIRECT_MIN_DISTANCE
+                ):
+                    runtime.sleep(approach_tuning.relock_s)
+                    continue
+
             step_outcome = _compute_steering_step(
                 phase,
                 ret,
@@ -4869,7 +4915,16 @@ def aim_and_cast_reticle(
                 )
             servo.send_split(runtime.controller, ret, move_delta[0], move_delta[1], move_fn=relative_camera)
             settling = step_outcome.direct
-            runtime.sleep(_CAST_DIRECT_SETTLE_S if settling else _CAST_AIM_STEP_SETTLE_S)
+            delay = _CAST_DIRECT_SETTLE_S if settling else _CAST_AIM_STEP_SETTLE_S
+            if approach_tuning is not None:
+                approach_moves += 1
+                if settling:
+                    delay = approach_tuning.direct_settle_s
+                elif isinstance(phase, _ApproachTarget) and phase.target.live_synced and (
+                    math.hypot(phase.target.x - ret.cx, phase.target.y - ret.cy) > _CAST_DIRECT_MIN_DISTANCE
+                ):
+                    delay = approach_tuning.step_settle_s
+            runtime.sleep(delay)
 
         if loop_exit is None:
             if runtime.stopped:
@@ -4911,6 +4966,11 @@ def aim_and_cast_reticle(
     finally:
         set_left_hold(adapter, False, allow_background=False)
 
+    if approach_tuning is not None and not runtime.stopped:
+        runtime.log(
+            f"落点接近：移动 {approach_moves} 次，瞄准总耗时 {(task_time.monotonic() - init_now) * 1000:.0f}ms。",
+            detail=True,
+        )
     if isinstance(plan, _ReleaseStamina):
         return AimResult("stamina", plan.frame, None)
     if isinstance(plan, _ReleaseStopped) or runtime.stopped:

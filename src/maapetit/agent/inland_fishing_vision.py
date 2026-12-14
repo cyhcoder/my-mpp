@@ -43,11 +43,13 @@ INLAND_LOWER_READY_MAX_DIST_PX: float = 520.0
 INLAND_AI_CONF_FISH: float = 0.30
 INLAND_AI_CONF_GOLD: float = 0.36
 INLAND_AI_ESCAPE_CONF_FISH: float = 0.22
+INLAND_MIN_WATER_PX: int = 2000
 INLAND_WATER_MAX_DIST_PX: float = 28.0
 INLAND_LAND_BARRIER_MAX_SPAN_PX: float = 180.0
 _BARRIER_RAY_SAMPLES: int = 32
 
-SKIP_ZONE_RADIUS_PX: float = 110.0
+SKIP_ZONE_RADIUS_PX: float = 90.0
+SKIP_ZONE_COOLDOWN_RADIUS_PX: float = 110.0
 SKIP_ZONE_TTL_S: float = 14.0
 SKIP_ZONE_OUT_OF_RANGE_TTL_S: float = 8.0
 AHEAD_CANCEL_HALF_W_PX: float = 90.0
@@ -156,7 +158,7 @@ def detect_inland_fish_shadows(
         seg = get_inland_segmenter()
         if seg is not None:
             seg_res = seg.segment(bgr)
-            if seg_res is not None and seg_res.water_px >= 2500:
+            if seg_res is not None and seg_res.water_px >= INLAND_MIN_WATER_PX:
                 eff_water = seg_res.water_mask
 
     hud_and_land = _build_inland_exclusion_mask(
@@ -171,6 +173,7 @@ def detect_inland_fish_shadows(
             bgr,
             conf_fish=conf_fish,
             conf_gold=conf_gold,
+            class_thresholds_before_nms=True,
             min_y=65,
             max_y=eff_max_y,
             hud_mask=hud_and_land,
@@ -189,6 +192,7 @@ def detect_inland_fish_shadows(
             norm_bgr,
             conf_fish=conf_fish,
             conf_gold=conf_gold,
+            class_thresholds_before_nms=True,
             min_y=65,
             max_y=eff_max_y,
             hud_mask=hud_and_land,
@@ -248,6 +252,7 @@ def filter_castable_inland_fishes(
     target_quality: str = "all",
     skip_zones: Iterable[SkipZone] = (),
     now: float = 0.0,
+    skip_radius_px: float = SKIP_ZONE_RADIUS_PX,
 ) -> list[FishShadow]:
     """Apply quality policy, cast-reach limits, and active spatial skip zones."""
     active_zones = [(zx, zy) for zx, zy, exp in skip_zones if exp > now]
@@ -256,7 +261,7 @@ def filter_castable_inland_fishes(
     for fish in ranked:
         if not (fish.cy >= INLAND_FISH_MIN_Y and fish.dist_to_player <= INLAND_FISH_MAX_DIST_PX):
             continue
-        if any(math.hypot(fish.cx - zx, fish.cy - zy) <= SKIP_ZONE_RADIUS_PX for zx, zy in active_zones):
+        if any(math.hypot(fish.cx - zx, fish.cy - zy) <= skip_radius_px for zx, zy in active_zones):
             continue
         out.append(fish)
     return out
@@ -335,19 +340,21 @@ def is_fish_separated_by_land_barrier(
     return False
 
 
+def inland_cast_limit_px(y: float) -> float:
+    """Safe casting radius in the current camera band; negative above the sunken-pond limit."""
+    if y >= INLAND_LOWER_READY_MIN_Y:
+        return INLAND_LOWER_READY_MAX_DIST_PX
+    if y >= INLAND_SIDE_READY_MIN_Y:
+        return INLAND_SIDE_READY_MAX_DIST_PX
+    return INLAND_READY_MAX_DIST_PX if y >= INLAND_READY_MIN_Y else -1.0
+
+
 def is_ready_to_cast_inland(fish: FishShadow, *, water_mask: Frame | None = None) -> bool:
-    """Return True when the fish is inside the asymmetric cast band (tight upper for sunken ponds, unclipped lower)."""
-    if is_fish_separated_by_land_barrier(fish, water_mask):
-        return False
-    if fish.cy >= INLAND_READY_MIN_Y and fish.dist_to_player <= INLAND_READY_MAX_DIST_PX:
-        return True
-    if fish.cy >= INLAND_SIDE_READY_MIN_Y and fish.dist_to_player <= INLAND_SIDE_READY_MAX_DIST_PX:
-        return True
-    return fish.cy >= INLAND_LOWER_READY_MIN_Y and fish.dist_to_player <= INLAND_LOWER_READY_MAX_DIST_PX
+    return fish.dist_to_player <= inland_cast_limit_px(fish.cy) and not is_fish_separated_by_land_barrier(fish, water_mask)
 
 
 def inland_cancel_cooldown_s(cancel_reason: str | None) -> float:
-    """Mandatory forward-patrol cooldown after a cancelled aim so the bot moves closer/past instead of retrying in place."""
+    """Keep walking slowly and widen the failed target exclusion briefly without disabling detection."""
     if cancel_reason in ("out_of_range", "on_target_miss"):
         return 2.2
     if cancel_reason in ("no_reticle", "target_lost"):
