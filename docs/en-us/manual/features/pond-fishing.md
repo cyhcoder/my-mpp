@@ -1,6 +1,6 @@
 # Pond Auto-Fishing
 
-Patrols automatically along a white-line soil road around home ponds or inland lakes while running a lightweight local AI model to segment pond water and detect fish shadows. Whenever a reachable shadow appears, the character steps to the shoreline air-wall, aims with closed-loop reticle lock, casts and reels in, then returns to the white line to keep patrolling. It runs reliably across day, dusk, and night as long as the white-line track is laid along the bank and kept clear of obstructions.
+Patrols automatically along a white-line soil road around home ponds or inland lakes while running a lightweight local AI model to segment pond water and detect fish shadows. On straight stretches, the character slows down based on how close the fish is to casting range and how long detection takes. Nearby fish can be caught directly from the white line, with a step toward the shore only when needed. It runs reliably across day, dusk, and night as long as the white-line track is laid along the bank and kept clear of obstructions.
 
 > [!IMPORTANT]
 > Lay a **one-tile-wide, unbroken white-line road** (Tilled Soil Road + "Green Field" print) right against the pond bank. Because the game's terrain (pond) grid and road grid are naturally offset by **0.5 tiles**, paving right next to the bank leaves a **0.5-tile** grass strip (there is no integer 1-tile or 2-tile spacing). Keep **nothing obstructing the track beside the pond**. You can connect the ends into a **closed loop** for endless AFK patrol, or lay an **open shore line** that automatically turns 180° back and forth at each end.
@@ -16,7 +16,7 @@ Patrols automatically along a white-line soil road around home ponds or inland l
 ![Not recommended: stepping back 1 road tile creates a 1.5-tile gap](../../../images/pond-fishing/shore-gap1-en.png)
 
 - In game, the **terrain (dug pond)** grid and the **road-paving** grid are offset by **0.5 tiles**, so there is no integer 0-, 1-, or 2-tile spacing—simply pave the white-line road right against the pond edge to leave the natural **0.5-tile** grass lip.
-- Whenever a fish shadow appears during patrol, the character automatically steps across that 0.5-tile grass strip up to the shoreline air-wall before casting, then returns to the line; ponds on the left, right, or both sides are all supported.
+- Ponds on the left, right, or both sides are supported. For a nearby fish to the side with a clear path and ample casting range, the character casts from the white line. When a shore approach is needed, the character takes at most one short step toward the water per stop and checks the shadow again. Fish still out of reach are skipped instead of being chased. After fishing from that spot, the character takes at most one step back if off the white line, then resumes patrol.
 
 ## What You Need
 
@@ -134,7 +134,10 @@ When fishing from only one bank, fish more than ~5 tiles out may exceed cast ran
 3. In game, stand on the white line (at the start of an open line, or any straight stretch of a closed loop), turn the camera so the line runs roughly up the screen, and keep the stretch ahead clear of tree crowns.
 4. Click **Start Tasks** (or press `F10`). Do not touch the mouse or keyboard afterwards.
 
-While running, the task equips the rod, tilts into top-down view, patrols along the white line, approaches the shore whenever a fish appears, casts and reels in, and records catches under the dedicated **Pond Fishing** statistics category.
+The task equips the rod, tilts into top-down view, patrols along the white line, and records catches under **Pond Fishing**.
+
+- **Fishing from one spot**: The character keeps fishing while more shadows are within reach on the same bank. If aiming fails, the task can try another fish. Patrol resumes after two consecutive failed targets or when no more targets can be confirmed.
+- **Retracting early**: The task can retract early when the bobber stays in place and repeated checks show clear, empty water. An empty frame alone does not shorten the usual wait in dim light, at dusk, when the bobber is unstable, or after a fish has approached and briefly disappeared.
 
 The task stops when reaching the target catch count or custom stop limit, when the no-catch timer expires, when an open line reaches its end in "Stop at dead end" mode, when the backpack is full, stamina food runs out, multiplayer vitality is exhausted, or when you click **Stop Tasks** (or press `F11`).
 

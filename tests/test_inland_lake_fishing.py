@@ -487,6 +487,80 @@ class InlandControlTests(unittest.TestCase):
         self.assertFalse(ilf._can_approach_inland(target, water))
         self.assertFalse(ilf._can_approach_inland(_shadow(1190, 350), _right_bank(790).water_mask))
 
+    def test_direct_cast_needs_close_side_fish_and_water_behind_grass(self) -> None:
+        water = _right_bank(755).water_mask
+        self.assertTrue(ilf._has_direct_cast_margin(_shadow(865, 410), water))
+        self.assertFalse(ilf._has_direct_cast_margin(_shadow(865, 410), None))
+        self.assertFalse(ilf._has_direct_cast_margin(_shadow(865, 410), _right_bank(800).water_mask))
+        self.assertFalse(ilf._has_direct_cast_margin(_shadow(770, 445), water))
+        self.assertFalse(ilf._has_direct_cast_margin(_shadow(950, 440), water))
+        self.assertFalse(ilf._has_direct_cast_margin(_shadow(805, 300), water))
+        water[400:420, 860:870] = 0
+        self.assertFalse(ilf._has_direct_cast_margin(_shadow(865, 410), water))
+
+    def test_brake_uses_nearest_cast_window_and_scan_latency(self) -> None:
+        far, near = _shadow(840, 130), _shadow(840, 185)
+        self.assertFalse(ilf._brake_for_fish([far], scan_s=0.03, approach_shore=True))
+        self.assertTrue(ilf._brake_for_fish([far], scan_s=0.15, approach_shore=True))
+        self.assertTrue(ilf._brake_for_fish([far, near], scan_s=0.03, approach_shore=True))
+        self.assertFalse(ilf._brake_for_fish([near], scan_s=0.03, approach_shore=False))
+        self.assertFalse(ilf._brake_for_fish([_shadow(1140, 290)], scan_s=0.03, approach_shore=True))
+        self.assertTrue(ilf._brake_for_fish([_shadow(1140, 380)], scan_s=0.03, approach_shore=True))
+
+    def test_next_school_target_checks_every_candidate_and_rejects_grass_or_opposite_bank(self) -> None:
+        seg = _right_bank(730)
+        seg.water_mask[:, :550] = 255
+        seg.water_mask[345:380, 785:] = 0
+        anchor = _shadow(860, 440)
+        opposite, across_grass = _shadow(440, 440), _shadow(870, 305)
+        vanished, remaining = _shadow(960, 435, gold=True), _shadow(830, 530)
+        scans = iter([[opposite, across_grass, vanished, remaining], [opposite, across_grass, remaining]])
+        with patch.object(self.world, "capture", return_value=self.frame):
+            found = ilf._next_school_target(
+                self.world, anchor, detect_fish=lambda _: next(scans), segment_frame=lambda _: seg,
+                target_quality="gold_priority", skip_zones=[], require_water=True,
+            )
+        self.assertIsNotNone(found)
+        self.assertEqual(found[0], remaining)
+        self.assertFalse(ilf._same_school_bank(anchor, opposite, None))
+        self.assertFalse(ilf._same_school_bank(anchor, across_grass, seg.water_mask))
+
+    def test_short_empty_wait_requires_a_stable_bobber_and_clear_water_without_a_recent_fish(self) -> None:
+        seg = _right_bank(710)
+        bobber = (860, 400)
+        daylight = np.full_like(self.frame, (110, 135, 75))
+        sunset = np.full_like(self.frame, (35, 75, 70))
+        close = [_shadow(890, 410)]
+        for name, frame, first, fixes, expected in [
+            ("empty", daylight, [], [bobber] * 5, True),
+            ("night", self.frame, [], [bobber] * 5, False),
+            ("sunset", sunset, [], [bobber] * 5, False),
+            ("lost", daylight, [], [bobber, bobber, None, bobber, bobber], False),
+            ("drift", daylight, [], [bobber, bobber, (900, 400), bobber, bobber], False),
+            ("ripples", daylight, close, [bobber] * 5, False),
+        ]:
+            with self.subTest(name=name), patch.object(ilf, "detect_inland_bobber", side_effect=fixes):
+                scans = iter([first, [], [], [], []])
+                check, _ = ilf._make_inland_escape_checker(
+                    lambda _: next(scans), bobber, segment_frame=lambda _: seg,
+                )
+                outcomes = [check(frame, t, 0.0) for t in (2.7, 6.1, 6.5, 6.9, 7.3)]
+                self.assertEqual(outcomes, [False] * 4 + [expected])
+
+    def test_approaching_fish_and_popup_interrupt_fast_empty_streak(self) -> None:
+        seg = _right_bank(710)
+        frame = np.full_like(self.frame, (110, 135, 75))
+        with patch.object(ilf, "detect_inland_bobber", return_value=(860, 400)):
+            check, reset = ilf._make_inland_escape_checker(lambda _: [], (860, 400), segment_frame=lambda _: seg)
+            for t in (6.1, 6.5, 6.9):
+                self.assertFalse(check(frame, t, 0.0))
+            reset()
+            self.assertFalse(check(frame, 7.3, 0.0))
+            scans = iter([[_shadow(x, 400)] for x in (1010, 989, 964, 945)])
+            check, _ = ilf._make_inland_escape_checker(lambda _: next(scans), (860, 400), segment_frame=lambda _: seg)
+            for t in (7.6, 8.0, 8.4, 8.8):
+                self.assertFalse(check(frame, t, 0.0))
+
     def test_no_pulse_at_edge_and_no_cast_if_target_moves_beyond_reach(self) -> None:
         result, durations = self._approach([], [700], [])
         self.assertIsNotNone(result.target)
@@ -499,7 +573,7 @@ class InlandControlTests(unittest.TestCase):
         self.assertIsNone(ilf._measure_ground_shift_px(self.frame, self.frame))
         far = _shadow(1120, 450)
         result, durations = self._approach([None, None], [785, 785], [[far], [far]], target=far)
-        self.assertLessEqual(len(durations), 3)
+        self.assertEqual(durations, [ilf.SHORE_APPROACH_PULSE_S])
         self.assertFalse(result.hit_airwall)
         self.assertIsNone(result.target)
 
@@ -510,16 +584,36 @@ class InlandControlTests(unittest.TestCase):
         self.assertEqual(len(durations), 1)
         self.assertEqual(result.moved_pulses, 1)
 
-    def test_partial_progress_shortens_last_pulse_but_keeps_far_fish_approach(self) -> None:
-        result, durations = self._approach([(-50, 0), (-45, 0)], [800, 750, 705],
-                                           [[_shadow(1020, 450)]], target=_shadow(1115, 450))
-        self.assertEqual(len(durations), 2)
-        self.assertLess(durations[1], ilf.SHORE_APPROACH_PULSE_S)
-        self.assertIsNotNone(result.target)
+    def test_one_step_rechecks_reach_without_walking_all_the_way_to_the_edge(self) -> None:
+        for fish, reachable in [(_shadow(1065, 450), True), (_shadow(1170, 450), False)]:
+            with self.subTest(fish=fish.cx):
+                result, durations = self._approach([(-50, 0)], [800, 750], [[fish], [fish]], target=_shadow(1115, 450))
+                self.assertEqual(durations, [0.24])
+                self.assertEqual(result.target, fish if reachable else None)
+                self.assertFalse(result.hit_airwall)
 
-    def test_sliding_along_bank_stops_without_six_pulses(self) -> None:
-        _, durations = self._approach([(0, 15)] * 6, [780, 780], [[_shadow(910, 490)]])
-        self.assertLessEqual(len(durations), 3)
+    def test_sliding_along_bank_does_not_trigger_another_step(self) -> None:
+        _, durations = self._approach([(0, 15)], [780, 780], [[_shadow(910, 490)]])
+        self.assertEqual(durations, [ilf.SHORE_APPROACH_PULSE_S])
+
+    def test_return_only_takes_one_reverse_step_even_if_line_is_still_offset(self) -> None:
+        approach = ilf._ShoreApproachResult(None, self.frame, ("right",), 1, -50, 0, False)
+        for offset, expected in [(45, 0), (140, 1)]:
+            with (
+                self.subTest(offset=offset),
+                patch.object(self.world, "capture", return_value=self.frame),
+                patch.object(ilf, "_hold_keys_pulse") as press,
+                patch.object(ilf, "_measure_ground_shift_px", return_value=(40, 0)),
+            ):
+                zones = [(900, 400, float("inf"))]
+                ilf._return_to_white_line(
+                    self.world, self.world, approach, skip_zones=zones,
+                    plan_line_fn=lambda _: SimpleNamespace(found=True, dist_to_line_px=offset),
+                )
+                self.assertEqual(press.call_count, expected)
+                if expected:
+                    press.assert_called_once_with(self.world, ("left",), ilf.SHORE_RETURN_PULSE_S)
+                self.assertEqual(zones[0][0], 900 + 40 * expected)
 
     def test_stale_shore_target_retries_once_and_never_swaps_to_opposite_bank(self) -> None:
         other, original = _shadow(330, 410), _shadow(850, 450)
@@ -618,6 +712,86 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                     inland_segmenter=inland_segmenter,
                     stats_tracker=tracker,
                 )
+
+    def test_direct_cast_skips_movement_and_only_range_failure_retries_at_bank_once(self) -> None:
+        target = _shadow(875, 405)
+        for reason, approaches, catches in [(None, 0, 1), ("out_of_range", 1, 1), ("target_lost", 0, 0)]:
+            with self.subTest(reason=reason):
+                world = _VirtualTileWorld({(0, y): "path" for y in range(-6, 1)}, start_xy=(0.0, 0.0),
+                                          axe_equipped=True, route_style="line")
+                attempted = []
+                def aim(*_a, **kw):
+                    attempted.append(kw["initial_target"])
+                    if reason and len(attempted) == 1:
+                        return AimResult("cancelled", world.capture(), cancel_reason=reason)
+                    return AimResult("hit_cast", world.capture(), drop_xy=(875, 405))
+                bank = ilf._ShoreApproachResult(target, world.capture(), ("right",), 1, -55, 0, True)
+                with (
+                    patch.object(ilf, "_approach_shore_airwall", return_value=bank) as approach,
+                    patch.object(ilf, "_return_to_white_line") as back,
+                ):
+                    result = self._run_world(
+                        world, params={"max_grid_steps": 1, "max_catches": 1, "no_catch_stop_minutes": 0},
+                        fish_detector_fn=lambda _: [target], aim_side_effect=aim,
+                        reel_side_effect=lambda *_a, **_kw: CastCaught(name="鲤鱼"),
+                        inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: _right_bank(755)),
+                    )
+                self.assertEqual(result.catches, catches)
+                self.assertEqual(len(attempted), 1 + approaches)
+                self.assertEqual(approach.call_count, approaches)
+                self.assertEqual(back.call_count, approaches)
+
+    def test_school_stays_at_bank_after_cancel_and_beyond_five_successes(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-6, 1)}, start_xy=(0.0, 0.0),
+                                  axe_equipped=True, route_style="line")
+        first, failed, other = _shadow(945, 430), _shadow(855, 320), _shadow(915, 500)
+        attempted = []
+        def detect(_frame):
+            return [first] if not attempted else [failed, other]
+        def aim(*_a, **kw):
+            fish = kw["initial_target"]
+            attempted.append(fish)
+            if fish == failed:
+                return AimResult("cancelled", world.capture(), cancel_reason="on_target_miss")
+            return AimResult("hit_cast", world.capture(), drop_xy=(int(fish.cx), int(fish.cy)))
+        bank = ilf._ShoreApproachResult(first, world.capture(), ("right",), 1, -55, 0, True)
+        with (
+            patch.object(ilf, "_approach_shore_airwall", return_value=bank) as approach,
+            patch.object(ilf, "_return_to_white_line") as back,
+            patch.object(ilf, "_guard_patrol_frame", wraps=ilf._guard_patrol_frame) as guard,
+        ):
+            result = self._run_world(
+                world, params={"max_grid_steps": 1, "max_catches": 6, "no_catch_stop_minutes": 0},
+                fish_detector_fn=detect, aim_side_effect=aim, reel_side_effect=lambda *_a, **_kw: CastCaught(name="鲤鱼"),
+                inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: _right_bank(755)),
+            )
+        self.assertEqual(result.catches, 6)
+        self.assertEqual(attempted, [first, failed] + [other] * 5)
+        approach.assert_called_once()
+        back.assert_called_once()
+        self.assertEqual(guard.call_count, 2)  # Initial patrol and five catches, without walking back.
+
+    def test_two_consecutive_failures_end_the_bank_session_before_a_third_target(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-6, 1)}, start_xy=(0.0, 0.0),
+                                  axe_equipped=True, route_style="line")
+        school = [_shadow(960, 410), _shadow(830, 330), _shadow(850, 545)]
+        attempted = []
+        def aim(*_a, **kw):
+            attempted.append(kw["initial_target"])
+            return AimResult("cancelled", world.capture(), cancel_reason="on_target_miss")
+        bank = ilf._ShoreApproachResult(school[0], world.capture(), ("right",), 1, -55, 0, True)
+        with (
+            patch.object(ilf, "_approach_shore_airwall", return_value=bank),
+            patch.object(ilf, "_return_to_white_line", side_effect=lambda *_a, **_kw: school.clear()) as back,
+        ):
+            expected = school[:2]
+            self._run_world(
+                world, params={"max_grid_steps": 1, "no_catch_stop_minutes": 0},
+                fish_detector_fn=lambda _: school, aim_side_effect=aim,
+                inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: _right_bank(755)),
+            )
+        self.assertEqual(attempted, expected)
+        back.assert_called_once()
 
     def test_confirmed_frame_uses_its_own_water_and_never_blind_walks_past_other_bank(self) -> None:
         world = _VirtualTileWorld({(0, y): "path" for y in range(-6, 1)}, start_xy=(0.0, 0.0),
@@ -1059,7 +1233,9 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                 target_quality="all",
                 skip_zones=[],
             )
-        self.assertTrue(res.hit_airwall)
+        # No motion on a single press can also mean a turn, not a confirmed air-wall.
+        self.assertFalse(res.hit_airwall)
+        self.assertEqual(len(world.key_holds), 1)
         self.assertEqual(res.moved_pulses, 0)
         self.assertEqual(res.keys, ("left",))
         self.assertIsNotNone(res.target)
@@ -1094,7 +1270,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         )
         self.assertGreater(world2.wx, -0.5)
 
-        # 3. Verify a single turn-in-place zero-shift pulse (pulse 0) does NOT falsely abort shore approach.
+        # 3. A turn in place consumes the one step; verify the fish instead of pressing again.
         world3 = _VirtualTileWorld(
             cells,
             start_xy=(0.0, -2.0),
@@ -1103,8 +1279,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             camera_yaw_deg=0.0,
             route_style="line",
         )
-        pulse_shifts = iter([(0.0, 0.0), (55.0, 0.0), (0.0, 0.0), (0.0, 0.0)])
-        with patch.object(ilf, "_measure_ground_shift_px", side_effect=lambda _a, _b: next(pulse_shifts, (0.0, 0.0))):
+        with patch.object(ilf, "_measure_ground_shift_px", return_value=(0.0, 0.0)):
             res3 = ilf._approach_shore_airwall(
                 world3,
                 world3,
@@ -1115,9 +1290,10 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                 target_quality="all",
                 skip_zones=[],
             )
-        self.assertTrue(res3.hit_airwall)
-        self.assertEqual(res3.moved_pulses, 1)
-        self.assertGreaterEqual(abs(res3.cum_dx), 50.0)
+        self.assertEqual(world3.key_holds, [(ord("A"), ilf.SHORE_APPROACH_PULSE_S)])
+        self.assertFalse(res3.hit_airwall)
+        self.assertEqual(res3.moved_pulses, 0)
+        self.assertEqual(res3.target, fish)
 
     def test_grazed_cast_escape_checker_triggers_fast_and_recasts_once(self) -> None:
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)

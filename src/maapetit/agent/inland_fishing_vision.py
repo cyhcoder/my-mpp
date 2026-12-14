@@ -119,6 +119,19 @@ def _classify_water_lighting(bgr: Frame, water_mask: Frame | None) -> tuple[bool
     return (is_warm_sunset, is_dim_night)
 
 
+def clear_inland_water_for_empty_check(bgr: Frame, water_mask: Frame, bobber_xy: tuple[int, int]) -> bool:
+    """Only trust an empty detection in well-lit, mostly open water around the bobber."""
+    if bgr.ndim != 3 or water_mask.shape[:2] != bgr.shape[:2]:
+        return False
+    x, y = bobber_xy
+    radius = 90
+    if x < radius or y < radius or x + radius > bgr.shape[1] or y + radius > bgr.shape[0]:
+        return False
+    roi = np.s_[y - radius:y + radius, x - radius:x + radius]
+    water = water_mask[roi]
+    return np.count_nonzero(water) >= 0.80 * water.size and not any(_classify_water_lighting(bgr[roi], water))
+
+
 def _normalize_water_for_fish_det(bgr: Frame, *, is_warm_sunset: bool) -> Frame:
     """Shift warm golden-olive sunset water (or dim dusk/night water) toward daylight cyan-teal for `fish_det`."""
     f = bgr.astype(np.float32)
