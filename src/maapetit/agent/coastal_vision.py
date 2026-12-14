@@ -295,6 +295,7 @@ class AimResult:
     target_box: tuple[int, int, int, int] | None = None
     target_conf: float | None = None
     target_is_gold: bool = False
+    target_live_synced: bool = False
 
 
 @dataclass(frozen=True)
@@ -3865,6 +3866,7 @@ class _AimEvidence:
             target_box=target.box if target is not None else None,
             target_conf=target.conf if target is not None else None,
             target_is_gold=target.is_gold if target is not None else False,
+            target_live_synced=target is not None and target.live_synced,
         )
 
 

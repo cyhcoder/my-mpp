@@ -282,6 +282,7 @@ class _SessionCounters:
 class _FishAttemptOutcome:
     status: Literal["caught", "approach", "cancelled", "miss", "stop", "stopped", "network_recovered", "network_failed"]
     cancel_reason: str | None = None
+    deferred_cooldown: FishCooldown | None = None
 
 
 @dataclass(frozen=True)
@@ -1099,7 +1100,7 @@ def _aim_cooldown(
     fish: FishShadow, school: list[FishShadow], frame: Frame, aim: AimResult, expires_at: float,
 ) -> FishCooldown:
     cooldown = FishCooldown.from_fish(fish, expires_at, school)
-    if aim.target_box is None or aim.target_box == fish.box or aim.target_is_gold != fish.is_gold or aim.aim_frame is None:
+    if not aim.target_live_synced or aim.target_box is None or aim.target_is_gold != fish.is_gold or aim.aim_frame is None:
         return cooldown
     # Aiming can pan the camera. Only project the final detection back when ground motion is reliable.
     shift = _measure_ground_shift_px(frame, aim.aim_frame)
@@ -1222,7 +1223,9 @@ def _fish_confirmed_target(
                 )
             if allow_shore_retry and not recast_used and not exhausted_recoveries and reason == "out_of_range":
                 runtime.log("原地直抛距离不足，重新确认鱼影后尝试靠岸一次。", detail=True)
-                return _FishAttemptOutcome("approach")
+                until = task_time.monotonic() + SKIP_ZONE_OUT_OF_RANGE_TTL_S
+                pending = _aim_cooldown(cur_target, school, cur_frame, aim_res, until)
+                return _FishAttemptOutcome("approach", deferred_cooldown=pending)
             runtime.log(
                 f"鱼塘鱼影瞄准未锁定实线（{reason}），暂时跳过该位置。",
                 detail=True,
@@ -1584,7 +1587,7 @@ def _run_confirmed_school_session(
     ready = is_ready_to_cast_inland(cur_target, water_mask=water_mask)
     if not ready and not (approach_shore and _can_approach_inland(cur_target, water_mask)):
         until = task_time.monotonic() + 1.2
-        skip_zones.append(FishCooldown.from_fish(cur_target, until))
+        skip_zones.append(FishCooldown.from_fish(cur_target, until, detect_fish(cur_frame)))
         return ("continue", until)
     direct = approach_shore and ready and _has_direct_cast_margin(cur_target, water_mask)
     if direct:
@@ -1598,6 +1601,7 @@ def _run_confirmed_school_session(
             break
         if need_approach:
             need_approach = False
+            before_approach = detect_fish(cur_frame)
             approach_res = _approach_shore_airwall(
                 runtime, adapter, cur_target, cur_frame,
                 detect_fish=detect_fish, plan_line_fn=plan_frame, target_quality=target_quality,
@@ -1608,7 +1612,7 @@ def _run_confirmed_school_session(
                 return ("stopped", next_skip_until)
             if approach_res.target is None:
                 until = task_time.monotonic() + 1.2
-                failed = FishCooldown.from_fish(cur_target, until)
+                failed = FishCooldown.from_fish(cur_target, until, before_approach)
                 failed.cx += approach_res.cum_dx
                 failed.cy += approach_res.cum_dy
                 skip_zones.append(failed)
@@ -1668,7 +1672,8 @@ def _run_confirmed_school_session(
         patrol.restore_pitch_quick(runtime, adapter)
         if runtime.stopped or stop_ctrl.check(counters.catches) is not None or stop_ctrl.timed_stop() is not None:
             break
-        if outcome.status == "approach":
+        if outcome.deferred_cooldown is not None:
+            pending = outcome.deferred_cooldown
             refreshed = _confirm_inland_fish(
                 runtime, cur_target, detect_fish, target_quality=target_quality, skip_zones=skip_zones,
             )
@@ -1685,7 +1690,7 @@ def _run_confirmed_school_session(
                     cur_target, cur_frame, water_mask = fish, frame, water
                     need_approach = True
                     continue
-            skip_zones.append(FishCooldown.from_fish(cur_target, task_time.monotonic() + SKIP_ZONE_OUT_OF_RANGE_TTL_S))
+            skip_zones.append(pending)
 
         if outcome.status == "caught":
             chained += 1

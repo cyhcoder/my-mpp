@@ -961,32 +961,57 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                     )
                 self.assertEqual(attempted, [first, nearby])
 
-    def test_cancel_tracks_the_final_aim_box_after_camera_motion(self) -> None:
+    def test_failed_range_recheck_keeps_the_neighbour_on_the_line(self) -> None:
         world = _VirtualTileWorld({(0, y): "path" for y in range(-6, 1)}, start_xy=(0.0, 0.0),
                                   axe_equipped=True, route_style="line")
-        first, moved = _shadow(875, 405), _shadow(875, 470)
+        first, nearby = _shadow(875, 405), _shadow(875, 440)
         attempted = []
-
-        def detect(_):
-            if not attempted:
-                return [first]
-            return [moved, first] if len(attempted) == 1 else []
+        scans = iter([[], [], [nearby], [nearby]])
 
         def aim(*_a, **kw):
             attempted.append(kw["initial_target"])
             if len(attempted) == 1:
-                frame = world.capture()
-                shifted = np.roll(frame, 50, axis=1)
-                return AimResult("cancelled", frame, cancel_reason="on_target_miss", aim_frame=shifted,
-                                 target_box=_shadow(925, 470).box)
-            return AimResult("hit_cast", world.capture(), drop_xy=(875, 405))
+                return AimResult("cancelled", world.capture(), cancel_reason="out_of_range")
+            return AimResult("hit_cast", world.capture(), drop_xy=(875, 440))
 
         self._run_world(
             world, params={"max_grid_steps": 1, "max_catches": 1, "no_catch_stop_minutes": 0},
-            fish_detector_fn=detect, aim_side_effect=aim, reel_side_effect=lambda *_a, **_kw: CastCaught(name="鲤鱼"),
+            fish_detector_fn=lambda _: next(scans, []) if attempted else [first, nearby], aim_side_effect=aim,
+            reel_side_effect=lambda *_a, **_kw: CastCaught(name="鲤鱼"),
             inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: _right_bank(755)),
         )
-        self.assertEqual(attempted, [first, first])  # A different fish now occupies the old location.
+        self.assertEqual(attempted, [first, nearby])
+
+    def test_cancel_tracks_the_final_aim_box_after_camera_motion(self) -> None:
+        first = _shadow(875, 405)
+        # The same screen box can be a cached target, or a live fish swimming against the pan.
+        for moved, live in [(_shadow(875, 470), True), (_shadow(825, 405), True), (_shadow(825, 405), False)]:
+            with self.subTest(moved=moved, live=live):
+                world = _VirtualTileWorld({(0, y): "path" for y in range(-6, 1)}, start_xy=(0.0, 0.0),
+                                          axe_equipped=True, route_style="line")
+                attempted = []
+
+                def detect(_):
+                    if not attempted:
+                        return [first]
+                    return [moved, first] if len(attempted) == 1 else []
+
+                def aim(*_a, **kw):
+                    fish = kw["initial_target"]
+                    attempted.append(fish)
+                    if len(attempted) == 1:
+                        frame = world.capture()
+                        shifted = np.roll(frame, 50, axis=1)
+                        return AimResult("cancelled", frame, cancel_reason="on_target_miss", aim_frame=shifted,
+                                         target_box=_shadow(moved.cx + 50, moved.cy).box, target_live_synced=live)
+                    return AimResult("hit_cast", world.capture(), drop_xy=(int(fish.cx), int(fish.cy)))
+
+                self._run_world(
+                    world, params={"max_grid_steps": 1, "max_catches": 1, "no_catch_stop_minutes": 0},
+                    fish_detector_fn=detect, aim_side_effect=aim, reel_side_effect=lambda *_a, **_kw: CastCaught(name="鲤鱼"),
+                    inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: _right_bank(755)),
+                )
+                self.assertEqual(attempted, [first, first if live else moved])
 
     def test_two_consecutive_failures_end_the_bank_session_before_a_third_target(self) -> None:
         world = _VirtualTileWorld({(0, y): "path" for y in range(-6, 1)}, start_xy=(0.0, 0.0),
