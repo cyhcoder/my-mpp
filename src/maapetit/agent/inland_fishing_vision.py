@@ -13,6 +13,7 @@ Registration-free module safe to import from actions and unit tests.
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, replace
 import math
 
 import cv2
@@ -48,14 +49,28 @@ INLAND_WATER_MAX_DIST_PX: float = 28.0
 INLAND_LAND_BARRIER_MAX_SPAN_PX: float = 180.0
 _BARRIER_RAY_SAMPLES: int = 32
 
-SKIP_ZONE_RADIUS_PX: float = 90.0
-SKIP_ZONE_COOLDOWN_RADIUS_PX: float = 110.0
+SKIP_ZONE_RADIUS_PX: float = 40.0
 SKIP_ZONE_TTL_S: float = 14.0
 SKIP_ZONE_OUT_OF_RANGE_TTL_S: float = 8.0
 AHEAD_CANCEL_HALF_W_PX: float = 90.0
 AHEAD_CANCEL_MAX_Y_PX: float = 380.0
 
-SkipZone = tuple[float, float, float]  # (cx, cy, expire_at_monotonic)
+
+@dataclass(slots=True)
+class FishCooldown:
+    cx: float
+    cy: float
+    expires_at: float
+    is_gold: bool
+    area_px: int
+
+    @classmethod
+    def from_fish(cls, fish: FishShadow, expires_at: float) -> FishCooldown:
+        return cls(fish.cx, fish.cy, expires_at, fish.is_gold, fish.area_px)
+
+
+# Coordinate-only entries are still accepted by the public filter and shift helpers.
+SkipZone = FishCooldown | tuple[float, float, float]
 
 
 def _build_inland_exclusion_mask(
@@ -267,17 +282,36 @@ def filter_castable_inland_fishes(
     now: float = 0.0,
     skip_radius_px: float = SKIP_ZONE_RADIUS_PX,
 ) -> list[FishShadow]:
-    """Apply quality policy, cast-reach limits, and active spatial skip zones."""
-    active_zones = [(zx, zy) for zx, zy, exp in skip_zones if exp > now]
+    """Suppress at most one compatible shadow per failure, tracking it without extending expiry."""
     ranked = select_fish_shadows(list(fishes), target_quality=target_quality)
-    out: list[FishShadow] = []
-    for fish in ranked:
-        if not (fish.cy >= INLAND_FISH_MIN_Y and fish.dist_to_player <= INLAND_FISH_MAX_DIST_PX):
+    blocked: set[int] = set()
+    for zone in skip_zones:
+        if isinstance(zone, FishCooldown):
+            zx, zy, expires_at = zone.cx, zone.cy, zone.expires_at
+        else:
+            zx, zy, expires_at = zone
+        if expires_at <= now:
             continue
-        if any(math.hypot(fish.cx - zx, fish.cy - zy) <= skip_radius_px for zx, zy in active_zones):
-            continue
-        out.append(fish)
-    return out
+        nearest = None
+        best = skip_radius_px
+        for i, fish in enumerate(ranked):
+            if i in blocked:
+                continue
+            if isinstance(zone, FishCooldown) and (
+                zone.is_gold != fish.is_gold or not zone.area_px * 0.5 <= fish.area_px <= zone.area_px * 2.0
+            ):
+                continue
+            distance = math.hypot(fish.cx - zx, fish.cy - zy)
+            if distance <= best:
+                nearest, best = i, distance
+        if nearest is not None:
+            blocked.add(nearest)
+            if isinstance(zone, FishCooldown):
+                zone.cx, zone.cy = ranked[nearest].cx, ranked[nearest].cy
+    return [
+        fish for i, fish in enumerate(ranked)
+        if i not in blocked and fish.cy >= INLAND_FISH_MIN_Y and fish.dist_to_player <= INLAND_FISH_MAX_DIST_PX
+    ]
 
 
 def is_fish_separated_by_land_barrier(
@@ -367,7 +401,7 @@ def is_ready_to_cast_inland(fish: FishShadow, *, water_mask: Frame | None = None
 
 
 def inland_cancel_cooldown_s(cancel_reason: str | None) -> float:
-    """Keep walking slowly and widen the failed target exclusion briefly without disabling detection."""
+    """Briefly avoid sprinting after a cancellation without blocking other targets."""
     if cancel_reason in ("out_of_range", "on_target_miss"):
         return 2.2
     if cancel_reason in ("no_reticle", "target_lost"):
@@ -476,11 +510,15 @@ def shift_skip_zones(
 ) -> list[SkipZone]:
     """Translate active skip zones by on-screen ground motion and prune expired / off-screen entries."""
     kept: list[SkipZone] = []
-    for zx, zy, exp in zones:
+    for zone in zones:
+        if isinstance(zone, FishCooldown):
+            zx, zy, exp = zone.cx, zone.cy, zone.expires_at
+        else:
+            zx, zy, exp = zone
         if exp <= now:
             continue
         nx = zx + float(shift_dx)
         ny = zy + float(shift_dy)
         if -80.0 <= nx <= 1360.0 and -40.0 <= ny <= 740.0:
-            kept.append((nx, ny, exp))
+            kept.append(replace(zone, cx=nx, cy=ny) if isinstance(zone, FishCooldown) else (nx, ny, exp))
     return kept
