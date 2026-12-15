@@ -93,10 +93,15 @@ class MacForegroundInput(ForegroundInput):
     force_mouse_up = release_mouse
     force_release_mouse = release_mouse
 
+    def _check_press(self) -> None:
+        self.check()
+        if self.verify_press is not None:
+            self.verify_press()
+
     def mouse_down(self, button=0, *, verify_position: Callable[[], None] | None = None):
         if button not in range(5):
             raise NavigationError("鼠标动作输入失败。")
-        self.check()
+        self._check_press()
         if verify_position is not None:
             verify_position()
         if not self._mac.scene_down(button).succeeded:
@@ -108,11 +113,12 @@ class MacForegroundInput(ForegroundInput):
             raise NavigationError("鼠标动作释放失败。")
 
     def _down(self, binding):
-        self.check()
         if binding.kind == "mouse":
             if binding.code not in self.buttons:
                 self.mouse_down(binding.code)
-        elif binding.code not in self.held and not self.controller.post_key_down(binding.code).succeeded:
+            return
+        self._check_press()
+        if binding.code not in self.held and not self.controller.post_key_down(binding.code).succeeded:
             raise NavigationError("宏按键输入失败。")
 
     def _up(self, binding):
@@ -125,7 +131,7 @@ class MacForegroundInput(ForegroundInput):
         self._up(self.bindings.get(key))
 
     def click_window_key(self, key, pause=None, seconds=.05):
-        self.check()
+        self._check_press()
         if not self.controller.post_key_down(key).succeeded:
             return False
         try:
@@ -146,7 +152,7 @@ class MacForegroundInput(ForegroundInput):
 
     def click_window_pos(self, x, y, pause=None, seconds=.06, *, with_cursor_pos=True,
                          hold_alt=False, ref_size=(1280, 720)):
-        self.check()
+        self._check_press()
         x, y = self._point(x, y, ref_size)
         if hold_alt and not self.controller.post_key_down(18).succeeded:
             return False
@@ -163,7 +169,7 @@ class MacForegroundInput(ForegroundInput):
                 self.release_key(18)
 
     def swipe_window_pos(self, begin, end, duration_ms=160, *, end_hold_ms=0, ref_size=(1280, 720)):
-        self.check()
+        self._check_press()
         # Shared swipe helper retains its ease-out timing and held end point.
         begin = self._point(*begin, ref_size)
         end = self._point(*end, ref_size)
@@ -172,7 +178,7 @@ class MacForegroundInput(ForegroundInput):
                                 ready=self.foreground, release_fallback=self.release_mouse)
 
     def scroll_window_pos(self, x, y, dx, dy, *, steps=1, step_interval=.025, ref_size=(1280, 720)):
-        self.check()
+        self._check_press()
         x, y = self._point(x, y, ref_size)
         return scroll_controller(self.controller, x, y, dx, dy, steps=steps,
                                  step_interval=step_interval, stopped=self.stopped, ready=self.foreground)

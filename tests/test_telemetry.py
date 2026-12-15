@@ -1103,7 +1103,7 @@ class TestStructuredTelemetry(unittest.TestCase):
         self.assertEqual(len(posted), 1)
         data = posted[0]["data"]
         self.assertIn(data["os"], ("windows", "linux", "macos"))
-        self.assertIn(data["ort_provider"], ("dml", "dml_fallback_cpu", "cpu", "dml_requested", "cpu_default", "unknown"))
+        self.assertIn(data["ort_provider"], ("dml", "dml_fallback_cpu", "coreml", "cpu", "dml_requested", "cpu_default", "unknown"))
         self.assertGreaterEqual(tm.DAILY_EVENT_LIMIT, 40)
         if os.cpu_count():
             self.assertGreater(int(data.get("cpu_cores", 0)), 0)

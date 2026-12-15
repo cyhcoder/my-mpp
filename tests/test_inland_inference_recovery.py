@@ -23,6 +23,20 @@ def headroom(monkeypatch):
     monkeypatch.setattr(inference, "_mac_load", lambda: (100, 80, 40))
 
 
+def test_parallel_scans_charge_the_current_action_not_the_worker(monkeypatch):
+    from maapetit.agent import model_metrics
+
+    monkeypatch.setenv("MAAPETIT_MODEL_METRICS", "1")
+    frame = np.zeros((48, 64, 3), np.uint8)
+    detector = Mock(spec=FishDetectorAI)
+    detector.predict.side_effect = lambda _: model_metrics.run_with_metrics("fish", "cv2", lambda: None)
+    with closing(inference.PondInference(detector)) as runner:
+        for action in ("first", "second"):
+            with model_metrics.model_metrics_scope(action, flush=lambda _: None) as scope:
+                runner.scan(frame, lambda _: None)
+            assert scope.snapshot()[("fish", "cv2")]["success"] == 1
+
+
 def test_load_sampling_does_not_treat_stop_as_unavailable_metrics(monkeypatch):
     monkeypatch.setattr(inference, "_mac_load", Mock(side_effect=TaskStopped()))
     frame = np.zeros((48, 64, 3), np.uint8)
@@ -89,8 +103,8 @@ def test_unexpected_submit_error_drains_already_enqueued_work(monkeypatch):
         workers.append(threading.current_thread())
         started.set()
 
-    def interrupted(pool, fn, img):
-        submit(pool, fn, img)
+    def interrupted(pool, fn, *args):
+        submit(pool, fn, *args)
         assert started.wait(timeout=3)
         raise TaskStopped()
 

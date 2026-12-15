@@ -256,6 +256,7 @@ def _find_cjk_font(bold: bool = False) -> str | None:
     candidates = (
         [
             "C:/Windows/Fonts/msyhbd.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
             "C:/Windows/Fonts/simhei.ttf",
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
             "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
@@ -266,6 +267,7 @@ def _find_cjk_font(bold: bool = False) -> str | None:
         if bold
         else [
             "C:/Windows/Fonts/msyh.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
             "C:/Windows/Fonts/simhei.ttf",
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",

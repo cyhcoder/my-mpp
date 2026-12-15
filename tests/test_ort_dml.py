@@ -12,6 +12,10 @@ from maapetit.agent import coastal_ai, inland_ai, ort_ctypes, task_control
 
 
 class TestDmlGating(unittest.TestCase):
+    def test_coreml_summary_is_not_reported_as_cpu(self):
+        with patch.object(ort_ctypes, "_BACKEND_LOGGED", {(False, "coreml"), (False, "cpu")}):
+            self.assertEqual(ort_ctypes.current_ort_provider(), "coreml")
+
     def test_dml_disabled_by_default(self):
         with patch.dict(os.environ, {"MAAPETIT_ORT_DML": ""}):
             os.environ.pop("MAAPETIT_ORT_DML", None)
@@ -187,6 +191,7 @@ class TestPondModelDevices(unittest.TestCase):
         self.runtime.ReleaseSession.assert_called_once()
         self.assertEqual(self.runtime.CreateSessionFromArray.call_count, 3)
         self.assertEqual((fish.device, water.device), ("cpu", "cpu"))
+        self.assertEqual(water._net.execution_provider, "CPUExecutionProvider")
         self.assertEqual(ort_ctypes.current_ort_provider(), "dml_fallback_cpu")
         self.assertIs(inland_ai.get_inland_segmenter(), water)
 

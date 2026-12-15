@@ -84,8 +84,9 @@ def test_extended_sprite_gap_needs_the_same_dry_track(scene, model_has_rear):
     if model_has_rear:
         rear[470:, 630:651] = 255
     seg = lake.InlandSegResult(rear, water, int(np.count_nonzero(rear)), int(np.count_nonzero(water)))
-    plan = lake.ilf._plan_pond_line(frame, seg, 0, tracking_straight=scene != "startup")
-    assert not plan.found or plan.at_dead_end
+    for fuse in (False, True):
+        plan = lake.ilf._plan_pond_line(frame, seg, 0, tracking_straight=scene != "startup", fuse_cv_white_line=fuse)
+        assert not plan.found or plan.at_dead_end
 
 
 def _snow_lane(rear_y):

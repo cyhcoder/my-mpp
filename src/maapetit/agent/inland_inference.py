@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import BrokenExecutor, CancelledError, Future, ThreadPoolExecutor
+from contextvars import copy_context
 import ctypes
 import logging
 import os
@@ -146,7 +147,8 @@ class PondInference:
         try:
             if self._worker is None:
                 self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pond-fish")
-            proposal = self._worker.submit(self._detector.predict, frame)
+            # The worker outlives individual scans; bind metrics to the submitting action.
+            proposal = self._worker.submit(copy_context().run, self._detector.predict, frame)
         except (OSError, MemoryError, RuntimeError) as error:
             # Thread creation/submission can raise RuntimeError; model code must not get that exemption.
             self._disable_overlap(error)

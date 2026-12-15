@@ -1017,7 +1017,7 @@ def _return_to_white_line(
 
 
 FishDetectorFn = Callable[[Frame], list[FishShadow]]
-PondScanFn = Callable[[Frame], tuple[InlandSegResult | None, list[FishShadow]]]
+PondScanFn = Callable[[Frame, int], tuple[InlandSegResult | None, list[FishShadow]]]
 BankScanFn = Callable[[Frame, FishShadow], tuple[LineContour2DPlan, list[FishShadow]]]
 PlanLineFn = Callable[[Frame], LineContour2DPlan]
 RouteEndMode = Literal["turnaround", "stop"]
@@ -1084,12 +1084,14 @@ def _matches_covered_track(
 
 def _plan_pond_line(
     frame: Frame, seg: InlandSegResult | None, preferred_side_sign: int, *, tracking_straight: bool = False,
+    fuse_cv_white_line: bool = False,
 ) -> LineContour2DPlan:
     ai_mask = seg.white_line_mask if seg is not None and seg.white_line_px >= 600 else None
     water = seg.water_mask if seg is not None else None
 
     def contour(
         mask: Frame, water: Frame | None, *, verify_gap: bool = True, side: int = preferred_side_sign,
+        visible: Frame | None = None,
     ) -> LineContour2DPlan:
         candidate = plan_white_line_contour_2d(frame, line_mask=mask, preferred_side_sign=side)
         # The last HSV fallback can be the only result when the model sees nothing.
@@ -1100,7 +1102,9 @@ def _plan_pond_line(
         sx, sy = candidate.seed_xy
         gap = py - sy
         if gap > DEFAULT_LOOKAHEAD_PX:
-            if not _matches_covered_track(frame, mask, water, candidate, tracking_straight=tracking_straight):
+            # A neural guess behind the player cannot on its own bridge a long gap.
+            rear = mask if visible is None else visible
+            if not _matches_covered_track(frame, rear, water, candidate, tracking_straight=tracking_straight):
                 return LineContour2DPlan(False, False, rear_px=candidate.rear_px, mask_px=candidate.mask_px)
         elif (gap >= 1.5 * GRID_STEP_Y and water is not None and water.shape == mask.shape
               and py <= water.shape[0] and px < water.shape[1]):
@@ -1110,6 +1114,12 @@ def _plan_pond_line(
             if np.count_nonzero(water[ys, xs]) >= GRID_STEP_Y / 4:
                 return LineContour2DPlan(False, False, rear_px=candidate.rear_px, mask_px=candidate.mask_px)
         return candidate
+
+    if fuse_cv_white_line and seg is not None:
+        # Apply the pond gap guard to the actual v4 ribbon, not just its neural half.
+        visible = detect_route_line(frame)
+        fused = cv2.bitwise_or(visible, seg.white_line_mask)
+        return contour(cv2.subtract(fused, seg.water_mask), seg.water_mask, visible=visible)
 
     # A partial neural ribbon can report a long reach just from the hidden
     # span under the player. Check that a tile is actually visible ahead.
@@ -1388,6 +1398,10 @@ class _ContinuousLinePatrol:
         self._unchanged_frames += 1
         if self._unchanged_frames >= FROZEN_PATROL_FRAMES and now - self._unchanged_since >= FROZEN_PATROL_S:
             raise PondFault("frozen", "持续前进时画面长时间没有变化，请检查游戏画面或截图连接。", frozen_crc=_frame_crc(frame))
+
+    def restore_default_end_check(self) -> None:
+        self._dead_end_confirm_ticks = DEAD_END_CONFIRM_TICKS
+        self.dead_end_ticks = 0
 
     def reset_transient(self) -> None:
         self._recent_reach.clear()
@@ -2150,7 +2164,7 @@ def _make_inland_escape_checker(
                 return False
             last_scan_crc = crc
             started = wall_time.perf_counter()
-            seg, detected = scan_escape(frame)
+            seg, detected = scan_escape(frame, crc)
             fast = fast and wall_time.perf_counter() - started < ESCAPE_VERIFY_INTERVAL_S
         else:
             seg = segment_frame(frame) if segment_frame is not None else None
@@ -3833,7 +3847,11 @@ def _resolve_inland_segmenter(
     if fish_detector_fn is not None:
         return (None, "cv", "cv")
     if req_model == "v4":
-        seg = get_inland_segmenter("v4")
+        try:
+            seg = get_inland_segmenter("v4")
+        except (OSError, OrtCtypesError, cv2.error) as exc:
+            runtime.log(f"[鱼塘异常] v4 加载失败：{type(exc).__name__}。", detail=True)
+            seg = None
         if seg is not None:
             return (seg, "v4", str(seg.backend))
         runtime.log("经典轻量白线模型（v4）不可用，已自动回退至默认 4 类模型（v6）。")
@@ -4057,11 +4075,9 @@ def run_inland_lake_fishing(
         if not pref and patrol_ref and (guide := patrol_ref[0].guide) and guide.phase != Phase.FISH:
             pref = guide.preferred_side(task_time.monotonic())
         tracking = bool(patrol_ref and patrol_ref[0].walking and patrol_ref[0].straight_ticks)
-        if active_line_model == "v4" and sr is not None:
-            return plan_white_line_contour_2d(
-                img, seg_white_line_mask=sr.white_line_mask, preferred_side_sign=pref, fuse_cv_white_line=True,
-            )
-        return _plan_pond_line(img, sr, pref, tracking_straight=tracking)
+        return _plan_pond_line(
+            img, sr, pref, tracking_straight=tracking, fuse_cv_white_line=active_line_model == "v4",
+        )
 
     cpu_detector: FishDetectorAI | None = None
     try:
@@ -4107,8 +4123,7 @@ def run_inland_lake_fishing(
         cache.fish_crc = cache.segment_crc if performance.enabled and cache.last_image is img else _frame_crc(img)
         return _plan_frame(img, seg), cache.fish_hits
 
-    @TrackingFishDetector
-    def detect_fish(img: Frame, tracked: Sequence[FishShadow]) -> list[FishShadow]:
+    def _detect_tracked(img: Frame, tracked: Sequence[FishShadow]) -> list[FishShadow]:
         crc = _frame_crc(img)
         if img is not cache.fish_frame or crc != cache.fish_crc:
             performance.target_scan_at = wall_time.perf_counter()
@@ -4118,6 +4133,8 @@ def run_inland_lake_fishing(
                 _, cache.fish_hits = _scan_frame(img, refine=False, tracked=tracked, crc=crc if performance.enabled else None)
             cache.fish_frame, cache.fish_crc = img, crc
         return cache.fish_hits
+
+    detect_fish = TrackingFishDetector(_detect_tracked, frame_crc=lambda: cache.fish_crc)
 
     @timed_fn("detect")
     def _detect_fish_with_water(
@@ -4137,7 +4154,7 @@ def run_inland_lake_fishing(
                 img, conf_fish=INLAND_AI_ESCAPE_CONF_FISH if for_escape else INLAND_AI_CONF_FISH,
                 mask_route_line=not for_escape, water_mask=water_mask, use_inland_seg=False,
                 detector=cpu_detector or fish_ai, prediction=prediction, tracked=tracked, diagnostics=diagnostics,
-                sunset=inference.sunset, inland_segmenter=inland_seg,
+                sunset=inference.sunset,
             )
         except (OSError, OrtCtypesError, cv2.error) as exc:
             if for_escape:
@@ -4145,10 +4162,10 @@ def run_inland_lake_fishing(
             switch_fish_model()
             raise PondFault("vision", f"鱼影推理异常（{type(exc).__name__}），切换 OpenCV CPU。") from exc
 
-    def _scan_escape(img: Frame) -> tuple[InlandSegResult | None, list[FishShadow]]:
+    def _scan_escape(img: Frame, crc: int) -> tuple[InlandSegResult | None, list[FishShadow]]:
         if not counters.fish_retry_pending and not runtime.stopped:
             try:
-                return _scan_frame(img, refine=False, for_escape=True)
+                return _scan_frame(img, refine=False, for_escape=True, crc=crc)
             except (OSError, OrtCtypesError, cv2.error) as exc:
                 counters.fish_retry_pending = True
                 runtime.log(f"鱼影推理异常（{type(exc).__name__}），本竿按正常时限等待咬钩，空闲后再切换模型。")
@@ -4294,6 +4311,17 @@ def run_inland_lake_fishing(
         if cpu_segmenter is not None:
             cpu_segmenter.close()
             cpu_segmenter = None
+        if active_line_model == "v4" and not runtime.stopped:
+            patrol.restore_default_end_check()
+            try:
+                inland_seg = get_inland_segmenter()
+            except (OSError, OrtCtypesError, cv2.error) as exc:
+                runtime.log(f"[鱼塘异常] v6 加载失败：{type(exc).__name__}。", detail=True)
+            if inland_seg is not None:
+                active_line_model = "v4_fallback_v6"
+                seg_backend = inland_seg.backend
+                runtime.log("[鱼塘水面] v4 持续不可用，已回退至 v6，重新确认水面。")
+                return
         active_line_model = "cv"
         runtime.log("[鱼塘水面] 模型不可用，本次按保守模式沿白线巡逻，仅尝试近距离原地抛竿，不再靠岸。")
 
@@ -5055,7 +5083,7 @@ def run_inland_lake_fishing(
             model = model_digest(Path(model_path)) if root and model_path is not None else seg_backend
             if (performance.enabled and inland_segmenter is None and fish_detector_fn is None
                     and cpu_detector is None and fish_ai is not None and inland_seg is not None
-                    and cpu_segmenter is None and not water_retry_pending
+                    and cpu_segmenter is None and not water_retry_pending and not water_retried
                     and start_frame is not None and not runtime.stopped):
                 generation = adapter.generation
                 selected = choose_pond_plan(

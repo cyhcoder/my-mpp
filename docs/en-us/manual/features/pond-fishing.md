@@ -144,7 +144,7 @@ The task stops when reaching the target catch count or custom stop limit, when t
 
 ## Detection Performance
 
-Performance optimizations are on by default. Once the task finds the white line, it briefly compares serial and parallel inference on the same startup frame if system load permits. By default it uses the CPU only. On Windows, enable **Runtime Behavior → DirectML GPU Inference** and restart the task to also compare available GPU and mixed CPU/GPU configurations. The startup log shows the device actually used for each model. Enabling GPU inference does not force both models onto the GPU.
+Performance optimizations are on by default. Once the task finds the white line, it briefly compares serial and parallel inference on the same startup frame if system load permits. Windows uses the CPU by default. macOS tries CoreML first and falls back to the CPU if unavailable. On Windows, enable **Runtime Behavior → DirectML GPU Inference** and restart the task to also compare available GPU and mixed CPU/GPU configurations. The startup log shows the device actually used for each model. Enabling GPU inference does not force both models onto the GPU.
 
 Sustained fast scans on a stable straight allow a higher scan rate. Repeated frames, bends or high load restore conservative timing. During normal walking, the task can briefly skip redundant OCR after a clear check. It rechecks suspected text immediately and keeps periodic checks. At dusk the enhanced image can be prepared concurrently, but the current frame's water still determines whether to run the second pass.
 

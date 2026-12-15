@@ -42,6 +42,22 @@ class TestMacInput(TestCase):
             self.assertFalse(self.input.buttons)
             move.assert_not_called()
 
+    def test_frame_guard_runs_after_focus_wait_and_never_blocks_release(self):
+        from maapetit.agent.inland_recovery import PondFrameChanged
+
+        with (mock.patch.object(pointer, "button", return_value=True) as button,
+              mock.patch.object(pointer, "key", return_value=True) as key):
+            self.input.mouse_down(0)
+            guard = mock.Mock(side_effect=PondFrameChanged("stale"))
+            with mock.patch.object(self.input, "check", side_effect=lambda: setattr(self.input, "verify_press", guard)):
+                for press in (lambda: self.input._down(Binding("key", 0x57)), lambda: self.input.mouse_down(1),
+                              lambda: self.input.click_window_key(0x57), lambda: self.input.click_window_pos(10, 10)):
+                    with self.subTest(press=press), self.assertRaises(PondFrameChanged):
+                        press()
+                self.input.mouse_up(0)
+            key.assert_not_called()
+            self.assertEqual(button.call_args_list, [mock.call(0, True), mock.call(0, False)])
+
     def test_stop_and_focus_loss_do_not_block_release(self):
         with mock.patch.object(pointer, "button", return_value=True), mock.patch.object(pointer, "key", return_value=True) as key:
             self.input._down(Binding("key", 0x57))

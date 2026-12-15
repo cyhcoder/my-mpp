@@ -511,6 +511,7 @@ class OrtCtypesSession:
                 self._session = ctypes.c_void_p(0)
                 self._closed = False
                 self.backend_device = "cpu"
+                self.execution_provider = "CPUExecutionProvider"
                 self._cold.reset()
                 opts = ctypes.c_void_p(0)
                 try:
@@ -563,6 +564,8 @@ class OrtCtypesSession:
         if _first_log:
             if self.backend_device.startswith("dml"):
                 _LOG.warning("DirectML 推理已启用（%s，ORT %s）", self.backend_device, self._rt.version)
+            elif self.backend_device == "coreml":
+                _LOG.debug("CoreML 推理已启用（ORT %s）", self._rt.version)
             elif dml_requested:
                 # 仅当用户显式开启 DirectML 却失败时才告警，默认 CPU 配置保持安静
                 _LOG.warning(
@@ -807,6 +810,8 @@ def current_ort_provider() -> str:
         fatal = _DML_FATAL.get("reason")
     if any(dev.startswith("dml") for _, dev in logged):
         return "dml"
+    if any(dev == "coreml" for _, dev in logged):
+        return "coreml"
     if any(req and dev == "cpu" for req, dev in logged) or fatal:
         return "dml_fallback_cpu"
     if any(dev == "cpu" for _, dev in logged):

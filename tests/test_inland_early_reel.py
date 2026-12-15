@@ -26,7 +26,7 @@ class Water:
         self.times = []
         self.check, self.reset = pond._make_inland_escape_checker(lambda _: [], FLOAT, scan_escape=self.scan)
 
-    def scan(self, frame):
+    def scan(self, frame, crc):
         self.times.append(self.now)
         return self.seg, self.hits
 

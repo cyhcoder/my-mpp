@@ -413,8 +413,16 @@ class InlandSegmenterModelParityTest(unittest.TestCase):
                 else:
                     # Apple Silicon CoreML EP runs internal FP16 kernels; verify bounded logit drift
                     # and exact argmax/mask parity against FP32 OpenCV DNN.
-                    self.assertLess(float(np.max(np.abs(out_ort - out_cv))), 0.1)
-                    self.assertLess(float(np.mean(np.abs(out_ort - out_cv))), 0.02)
+                    drift = np.abs(out_ort - out_cv)
+                    if seg_ort.device == "coreml":
+                        # FP16 rounding can affect the last bits of large logits.
+                        np.testing.assert_allclose(out_ort, out_cv, atol=0.1, rtol=np.finfo(np.float16).eps)
+                        res_ort = seg_ort.segment(frame, refine_white_line_cv=False)
+                        for mask in ("white_line_mask", "water_mask", "soil_mask"):
+                            np.testing.assert_array_equal(getattr(res_ort, mask), getattr(res_cv, mask))
+                    else:
+                        self.assertLess(float(drift.max()), 0.1)
+                    self.assertLess(float(drift.mean()), 0.02)
                     self.assertTrue(
                         np.array_equal(np.argmax(out_ort[0], axis=0), np.argmax(out_cv[0], axis=0))
                     )

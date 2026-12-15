@@ -154,6 +154,32 @@ def test_startup_fallback_is_private_and_does_not_benchmark_a_failed_model(probl
     pulse.assert_not_called()
 
 
+def test_v4_failure_falls_back_once_and_restores_v6_dead_end_checks():
+    world = straight()
+    broken = _model(Mock(side_effect=OSError("v4")))
+    private = _model(Mock(side_effect=OSError("v4 cpu")))
+    stable = _model(Mock(return_value=lake._right_bank(755)))
+    ticks = []
+    step = pond._ContinuousLinePatrol.step
+
+    def record(patrol, *args, **kwargs):
+        ticks.append(patrol._dead_end_confirm_ticks)
+        return step(patrol, *args, **kwargs)
+
+    with (lake._patrol_clock(world), patch.object(pond, "InlandSegmenterAI") as model,
+          patch.object(pond, "get_inland_segmenter", return_value=stable) as load,
+          patch.object(pond._ContinuousLinePatrol, "step", record)):
+        model.for_model.return_value = private
+        result = run_world(world, lake._DummyFishingVision(), params={"line_model": "v4", "max_grid_steps": 4},
+                           inland_segmenter=broken, fish_detector_fn=lambda _: [], aim_side_effect=None)
+    assert result.succeeded and ticks[-1] == pond.DEAD_END_CONFIRM_TICKS
+    model.for_model.assert_called_once_with("v4", prefer_ort=False)
+    load.assert_called_once_with()
+    private.close.assert_called_once()
+    stable.close.assert_not_called()
+    assert stable.segment.called
+
+
 @pytest.mark.parametrize("failures", [1, 2])
 def test_startup_retries_before_turning_when_only_the_model_can_see_the_line(failures):
     world = straight()
@@ -243,7 +269,9 @@ def test_failure_while_waiting_for_bite_finishes_the_cast_before_retrying():
         nonlocal phase
         if phase == "patrol":
             phase = "waiting"
-            assert not kw["check_escape"](world.capture(), 6.0, 0.0)
+            with patch.object(pond, "_frame_crc", wraps=pond._frame_crc) as crc:
+                assert not kw["check_escape"](world.capture(), 6.0, 0.0)
+                crc.assert_called_once()
             assert not kw["check_escape"](world.capture(), 7.0, 0.0)
             phase = "settled"
         return lake.CastCaught(name="草鱼")
