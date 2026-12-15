@@ -201,7 +201,7 @@ from maapetit.agent.tree_chopping_line import (
     parse_sun_hours,
     set_line_light,
 )
-from maapetit.agent.tree_chopping_vision import GRID_STEP_Y, PLAYER_TILE_CENTER_XY
+from maapetit.agent.tree_chopping_vision import GRID_STEP_X, GRID_STEP_Y, PLAYER_TILE_CENTER_XY
 from maapetit.paths import app_root
 
 PATROL_TICK_S: float = 0.12
@@ -1030,45 +1030,86 @@ def _patrol_capture(runtime: Runtime) -> Frame | None:
         raise
 
 
-def _plan_pond_line(frame: Frame, seg: InlandSegResult | None, preferred_side_sign: int) -> LineContour2DPlan:
+def _matches_covered_track(
+    frame: Frame, mask: Frame, water: Frame | None, plan: LineContour2DPlan, *, tracking_straight: bool,
+) -> bool:
+    """Check a long sprite occlusion against a full tile behind the feet in this frame."""
+    px, py = PLAYER_TILE_CENTER_XY
+    sx, sy = plan.seed_xy
+    tx, ty = plan.target_xy
+    vx, vy = plan.preview_xy
+    gap = py - sy
+    extended = gap > DEFAULT_LOOKAHEAD_PX + GRID_STEP_Y / 2
+    if extended and (not tracking_straight or gap > DEFAULT_LOOKAHEAD_PX + GRID_STEP_Y):
+        return False
+
+    # The seed is the closest edge, not the center of the paint. Project the two
+    # centerline samples instead of looking directly below the seed on a tilted road.
+    if ty - vy < (GRID_STEP_Y if extended else GRID_STEP_Y / 3) or abs(plan.bearing_deg) > 15:
+        return False
+    slope = (tx - vx) / (ty - vy)
+    foot_x = tx + (py - ty) * slope
+    if abs(slope) > 1 / 3 or abs(foot_x - px) > 40 or abs(foot_x - gap * slope - sx) > 18:
+        return False
+
+    rear_y = py + 24
+    rows = np.arange(round(sy), rear_y + GRID_STEP_Y)
+    xs = np.rint(foot_x + (rows - py) * slope).astype(np.intp)
+    if rows[-1] >= mask.shape[0] or xs.min() < 18 or xs.max() + 18 >= mask.shape[1]:
+        return False
+    if water is not None and water.shape == mask.shape and np.any(water[rows, xs]):
+        return False
+    if extended:
+        # A whole tile of exposed dirt or grass is a break, not the player's outfit.
+        # Sample the shoulders and lawn beside the visible line in the same lighting.
+        probes = round(tx) + np.array([-3, -1, 1, 3]) * (GRID_STEP_X // 4)
+        if probes[0] < 0 or probes[-1] >= frame.shape[1]:
+            return False
+        ground = np.median(frame[round(ty) - 5:round(ty) + 6, probes], axis=0)
+        covered = frame[rows[:GRID_STEP_Y], xs[:GRID_STEP_Y]]
+        matches = np.max(np.abs(covered[:, None] - ground), axis=2) <= 10
+        if np.count_nonzero(np.any(matches, axis=1)) >= GRID_STEP_Y * 0.8:
+            return False
+    cols = xs[-GRID_STEP_Y:, None] + np.arange(-18, 19)
+    rear = mask[rows[-GRID_STEP_Y:, None], cols]
+    return np.count_nonzero(np.count_nonzero(rear, axis=1) >= 6) >= GRID_STEP_Y * 0.8
+
+
+def _plan_pond_line(
+    frame: Frame, seg: InlandSegResult | None, preferred_side_sign: int, *, tracking_straight: bool = False,
+) -> LineContour2DPlan:
     ai_mask = seg.white_line_mask if seg is not None and seg.white_line_px >= 600 else None
     water = seg.water_mask if seg is not None else None
 
-    def contour(mask: Frame) -> LineContour2DPlan:
-        return plan_white_line_contour_2d(frame, line_mask=mask, preferred_side_sign=preferred_side_sign)
+    def contour(mask: Frame, *, verify_gap: bool = True) -> LineContour2DPlan:
+        candidate = plan_white_line_contour_2d(frame, line_mask=mask, preferred_side_sign=preferred_side_sign)
+        # The last HSV fallback can be the only result when the model sees nothing.
+        # It must not bypass the same gap check as the soil-based fallback.
+        if (verify_gap and candidate.found and not candidate.at_dead_end and candidate.dist_to_line_px <= 90.0
+                and PLAYER_TILE_CENTER_XY[1] - candidate.seed_xy[1] > DEFAULT_LOOKAHEAD_PX
+                and not _matches_covered_track(frame, mask, water, candidate, tracking_straight=tracking_straight)):
+            return LineContour2DPlan(False, False, rear_px=candidate.rear_px, mask_px=candidate.mask_px)
+        return candidate
 
     # A partial neural ribbon can report a long reach just from the hidden
     # span under the player. Check that a tile is actually visible ahead.
-    primary = detect_route_line(frame) if seg is None else ai_mask
-    plan = contour(primary) if primary is not None else None
+    if seg is None:
+        plan = contour(detect_route_line(frame))
+    else:
+        plan = contour(ai_mask, verify_gap=False) if ai_mask is not None else None
     if plan is not None and plan.found and not plan.at_dead_end and plan.dist_to_line_px <= 90.0:
         if ai_mask is None or abs(plan.bearing_deg) > 30.0 or math.dist(plan.seed_xy, plan.preview_xy) >= GRID_STEP_Y:
             return plan
 
     def nearby_route(mask: Frame) -> LineContour2DPlan | None:
         candidate = contour(mask)
-        px, py = PLAYER_TILE_CENTER_XY
-        sx, sy = candidate.seed_xy
-        gap = py - sy
-        if gap > DEFAULT_LOOKAHEAD_PX:
-            # A taller sprite can hide the seed. Only extend the gap when a full
-            # tile behind the feet agrees with the straight track ahead.
-            if (gap > DEFAULT_LOOKAHEAD_PX + GRID_STEP_Y / 2 or abs(sx - px) > 40
-                    or abs(candidate.bearing_deg) > 12):
-                return None
-            x = round(sx)
-            rear = mask[py + 24:py + 24 + GRID_STEP_Y, x - 24:x + 25]
-            if np.count_nonzero(np.count_nonzero(rear, axis=1) >= 6) < GRID_STEP_Y * 0.8:
-                return None
         # reach_px credits the hidden span under the player. Require a visible tile as well,
         # so a short reflection beyond the end or a distant parallel track cannot restart patrol.
-        if (
-            candidate.found and not candidate.at_dead_end
-            and candidate.mask_px >= 600 and candidate.dist_to_line_px <= 90.0
-            and math.dist(candidate.seed_xy, candidate.preview_xy) >= GRID_STEP_Y
-        ):
-            return candidate
-        return None
+        if (not candidate.found or candidate.at_dead_end
+                or candidate.mask_px < 600 or candidate.dist_to_line_px > 90.0
+                or math.dist(candidate.seed_xy, candidate.preview_xy) < GRID_STEP_Y):
+            return None
+        return candidate
 
     # Try the smaller, soil-verified image before a full-frame HSV pass.
     recovered = nearby_route(extract_soil_sandwich_white_line(frame, water_mask=water))
@@ -3812,7 +3853,8 @@ def run_inland_lake_fishing(
         pref = patrol_ref[0].pivot_lock_sign if patrol_ref else 0
         if not pref and patrol_ref and (guide := patrol_ref[0].guide) and guide.phase != Phase.FISH:
             pref = guide.preferred_side(task_time.monotonic())
-        return _plan_pond_line(img, sr, pref)
+        tracking = bool(patrol_ref and patrol_ref[0].walking and patrol_ref[0].straight_ticks)
+        return _plan_pond_line(img, sr, pref, tracking_straight=tracking)
 
     cpu_detector: FishDetectorAI | None = None
     try:

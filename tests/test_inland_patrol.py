@@ -20,6 +20,74 @@ def replay(world, **kwargs):
     )
 
 
+@pytest.mark.parametrize(("yaw", "top", "period", "shadow"), [
+    (0, 225, 1, False), (8, 245, 4, False), (-8, 245, 4, False), (0, 225, 1, True),
+])
+def test_walking_keeps_aligned_ribbons_across_sprite(yaw, top, period, shadow):
+    from types import SimpleNamespace
+    import numpy as np
+
+    world = straight()
+    world.enable_camera_yaw = True
+    world.camera_yaw_deg = yaw
+    render, move = world.capture, world.wait
+    captures = 0
+
+    def capture():
+        nonlocal captures
+        frame = render()
+        if shadow:
+            # The model misses both halves in shadow; only the soil-based fallback sees them.
+            frame[frame[:, :, 0] == 238] = (104, 107, 110)
+            frame[frame[:, :, 1] == 81] = (19, 44, 79)
+            frame[frame[:, :, 1] == 146] = (24, 71, 30)
+        captures += 1
+        # Startup and two clear walking scans, then the animation covers the middle.
+        if captures >= 5 and (captures - 5) % period == 0:
+            frame[top:465, 575:705] = (35, 105, 92)
+        return frame
+
+    def segment(frame, **_):
+        line = (frame[:, :, 0] == 238).astype(np.uint8) * 255
+        line[:465] = 0  # The model only picked up the ribbon behind the player.
+        return lake.InlandSegResult(line, np.zeros_like(line), int(np.count_nonzero(line)), 0)
+
+    with (lake._patrol_clock(world) as clock, patch.object(world, "capture", side_effect=capture),
+          patch.object(lake.ilf, "game_hour_now", return_value=12.0)):
+        world.wait.side_effect = lambda s, **kw: (move(s, **kw), clock.sleep(s))
+        result = replay(world, inland_segmenter=SimpleNamespace(backend="test", segment=segment))
+    assert result.stop_reason == "max_steps_reached"
+    assert len(world.forward_yaws) == 1
+    assert world.wy < -2 and not world._active_key_codes
+
+
+@pytest.mark.parametrize("model_has_rear", [True, False])
+@pytest.mark.parametrize("scene", ["startup", "shifted", "water", "too_far", "no_rear", "grass", "bare_soil"])
+def test_extended_sprite_gap_needs_the_same_dry_track(scene, model_has_rear):
+    import numpy as np
+
+    frame = straight().capture()
+    top = 180 if scene == "too_far" else 225
+    frame[top:465, 575:705] = (35, 105, 92)
+    water = np.zeros(frame.shape[:2], np.uint8)
+    if scene == "shifted":
+        frame[465:] = np.roll(frame[465:], 50, axis=1)
+    elif scene == "water":
+        water[260:300, 580:700] = 255
+    elif scene == "no_rear":
+        frame[465:] = (32, 146, 120)
+    elif scene == "grass":
+        frame[top:305] = (32, 146, 120)
+    elif scene == "bare_soil":
+        frame[top:305, 590:691] = (32, 81, 133)
+    rear = np.zeros_like(water)
+    if model_has_rear:
+        rear[470:, 630:651] = 255
+    seg = lake.InlandSegResult(rear, water, int(np.count_nonzero(rear)), int(np.count_nonzero(water)))
+    plan = lake.ilf._plan_pond_line(frame, seg, 0, tracking_straight=scene != "startup")
+    assert not plan.found or plan.at_dead_end
+
+
 def test_occlusion_outlasts_old_frame_limit_without_blind_walking():
     world = straight()
     clear = world.capture()
