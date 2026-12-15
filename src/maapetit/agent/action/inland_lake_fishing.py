@@ -51,6 +51,7 @@ from maapetit.agent.coastal_vision import (
     CoastalVision,
     FishShadow,
     ReticleApproachTuning,
+    RouteRecast,
     TrackingFishDetector,
     aim_and_cast_reticle,
     detect_runtime_reticle,
@@ -343,6 +344,7 @@ class _SessionCounters:
     timeouts: int = 0
     post_eat_grace_until: float = 0.0
     diagnostics: Counter[str] | None = None
+    range_retry: RouteRecast | None = None
 
     rod: RodRecovery = field(default_factory=RodRecovery)
 
@@ -411,7 +413,7 @@ class _PatrolPopupState:
 @dataclass(frozen=True)
 class _FishAttemptOutcome:
     status: Literal[
-        "caught", "approach", "cancelled", "miss", "stop", "stopped", "network_recovered", "network_failed",
+        "caught", "approach", "retry_route", "cancelled", "miss", "stop", "stopped", "network_recovered", "network_failed",
         "recheck", "overlay_blocked",
     ]
     cancel_reason: str | None = None
@@ -2226,10 +2228,10 @@ def _fish_confirmed_target(
     allow_shore_retry: bool = False,
     flick_facing: tuple[str, ...] = (),
     performance: _PondPerformance | None = None,
+    recast_used: bool = False,
 ) -> _FishAttemptOutcome:
     """Run strict reticle aim -> cast -> bite wait -> reel -> settle for one confirmed inland fish."""
     exhausted_recoveries = 0
-    recast_used = False
     cur_target = target
     cur_frame = target_frame
 
@@ -2306,6 +2308,8 @@ def _fish_confirmed_target(
         if live is None or not can_act(live):
             return _FishAttemptOutcome("recheck")
         ocean_side, cancel_dir = infer_cancel_hint(cur_target)
+        if direct_first_move:
+            adaptive_tracker.begin_flick(runtime, "pond", account_profile=True)
         with timed("aim"):
             aim_res: AimResult = aim_and_cast_reticle(
                 runtime,
@@ -2327,6 +2331,8 @@ def _fish_confirmed_target(
                 approach_tuning=performance.aim_tuning if performance else _INLAND_AIM_TUNING,
                 initial_evidence_frame=cur_frame,
             )
+        if direct_first_move:
+            adaptive_tracker.finish_flick(runtime, aim_res)
         if counters.diagnostics is not None:
             counters.diagnostics["aim_attempts"] += 1
             counters.diagnostics["aim_released"] += int(aim_res.status == "hit_cast")
@@ -2356,11 +2362,14 @@ def _fish_confirmed_target(
                     extra_meta={"cast_strategy": cast_strategy_key or None},
                     miss_event="inland_reticle_miss",
                 )
-            if allow_shore_retry and not recast_used and not exhausted_recoveries and reason == "out_of_range":
-                runtime.log("原地直抛距离不足，重新确认鱼影后尝试靠岸一次。", detail=True)
-                until = task_time.monotonic() + SKIP_ZONE_OUT_OF_RANGE_TTL_S
-                pending = _aim_cooldown(cur_target, school, cur_frame, aim_res, until)
-                return _FishAttemptOutcome("approach", deferred_cooldown=pending)
+            if reason == "out_of_range" and not recast_used and not exhausted_recoveries:
+                if allow_shore_retry:
+                    runtime.log("原地直抛距离不足，重新确认鱼影后尝试靠岸一次。", detail=True)
+                    until = task_time.monotonic() + SKIP_ZONE_OUT_OF_RANGE_TTL_S
+                    pending = _aim_cooldown(cur_target, school, cur_frame, aim_res, until)
+                    return _FishAttemptOutcome("approach", deferred_cooldown=pending)
+                # Keep the target detectable until the route retry expires.
+                return _FishAttemptOutcome("retry_route", cancel_reason=reason)
             runtime.log(
                 f"鱼塘鱼影瞄准未锁定实线（{reason}），暂时跳过该位置。",
                 detail=True,
@@ -3310,6 +3319,9 @@ def _run_confirmed_school_session(
     flick_profile: _PondFlickProfile | None = None,
 ) -> tuple[Literal["continue", "stop", "stopped", "network_disconnected", "rod_equip_failed", "overlay_blocked"], float]:
     """Share one bounded shore approach and return across the entire school."""
+    retrying_range = counters.range_retry is not None
+    counters.range_retry = None
+    retry_target: FishShadow | None = None
     cur_target, cur_frame = initial_target, initial_frame
     generation = adapter.generation
     approach_res: _ShoreApproachResult | None = None
@@ -3322,7 +3334,10 @@ def _run_confirmed_school_session(
         skip_zones.append(FishCooldown.from_fish(cur_target, until, detect_fish(cur_frame)))
         return ("continue", until)
     # The first long flick depends on the avatar's facing, not just cast range.
-    direct = approach_shore and ready and not direct_first_move and _has_direct_cast_margin(cur_target, water_mask)
+    direct = (
+        approach_shore and ready and not direct_first_move and not retrying_range
+        and _has_direct_cast_margin(cur_target, water_mask)
+    )
     if direct:
         if counters.diagnostics is not None:
             counters.diagnostics["direct_ready"] += 1
@@ -3448,11 +3463,13 @@ def _run_confirmed_school_session(
             footprints_state=footprints_state,
             sampler=sampler,
             cast_strategy_key=cast_strategy_key,
+            recast_used=retrying_range,
             allow_shore_retry=direct,
             flick_facing=facing if direct_first_move else (),
             performance=patrol.performance,
         )
         direct = False
+        retrying_range = False
         if outcome.status == "recheck" or outcome.cancel_reason == "input_interrupted":
             # Recheck the idle HUD before moving or starting a new cast.
             return ("continue", next_skip_until)
@@ -3508,6 +3525,10 @@ def _run_confirmed_school_session(
             return ("continue", next_skip_until)
         if runtime.stopped or stop_ctrl.check(counters.catches) is not None or stop_ctrl.timed_stop() is not None:
             break
+        if outcome.status == "retry_route":
+            # Compare distances in the patrol view, not at the water's edge.
+            retry_target = initial_target if not chained and not failures else cur_target
+            break
         if outcome.deferred_cooldown is not None:
             pending = outcome.deferred_cooldown
             refreshed = _confirm_inland_fish(
@@ -3524,6 +3545,7 @@ def _run_confirmed_school_session(
                     and (is_ready_to_cast_inland(fish, water_mask=water) or _can_approach_inland(fish, water))
                 ):
                     cur_target, cur_frame, water_mask = fish, frame, water
+                    retrying_range = True  # The bank and the route share one retry.
                     need_approach = True
                     continue
             skip_zones.append(pending)
@@ -3580,6 +3602,10 @@ def _run_confirmed_school_session(
             runtime, adapter, approach_res, plan_line_fn=plan_frame, guide=patrol.guide,
             skip_zones=skip_zones, diagnostics=counters.diagnostics, can_move=can_act,
         )
+    if (retry_target is not None and adapter.generation == generation and not runtime.stopped
+            and stop_ctrl.timed_stop() is None):
+        counters.range_retry = RouteRecast(retry_target, patrol.walk_seconds, task_time.monotonic())
+        runtime.log("鱼塘抛竿越界，继续沿白线巡逻，靠近原鱼影后再试。", detail=True)
     return ("continue", next_skip_until)
 
 
@@ -3983,6 +4009,7 @@ def run_inland_lake_fishing(
         recovery.event(runtime, rod, 5 if action == Action.RESTART else 4, action)
         cache.clear()
         skip_zones.clear()
+        counters.range_retry = None
         counters.aim_input_failures = 0
         cooldown_until = max(cooldown_until, task_time.monotonic() + 1.0)
         adaptive_tracker = CoastalAdaptiveTracker()
@@ -4043,6 +4070,7 @@ def run_inland_lake_fishing(
     def reset_after_pause() -> None:
         nonlocal popup_state
         counters.aim_input_failures = 0
+        counters.range_retry = None
         patrol.reset_after_pause(adapter)
         cache.clear()
         skip_zones.clear()
@@ -4288,6 +4316,19 @@ def run_inland_lake_fishing(
                     runtime.sleep(FISH_CONFIRM_SETTLE_S)
                     continue
                 castable = []
+            retry = counters.range_retry
+            if retry is not None:
+                if retry.expired(patrol.walk_seconds, now_t):
+                    runtime.log("沿白线未能靠近原鱼影，结束本次越界追踪。", detail=True)
+                    skip_zones.append(FishCooldown.from_fish(
+                        retry.target, now_t + SKIP_ZONE_OUT_OF_RANGE_TTL_S, castable,
+                    ))
+                    counters.range_retry = None
+                    castable = []
+                else:
+                    matches = (f for f in castable if similar_inland_fish(retry.target, f))
+                    closer = retry.observe(matches, patrol.walk_seconds)
+                    castable = [closer] if closer is not None else []
             scan_counts["frames"] += 1
             scan_counts["detected"] += len(detected)
             scan_counts["filtered"] += len(detected) - len(castable)
@@ -4297,7 +4338,7 @@ def run_inland_lake_fishing(
             # Retain only the scan cadence across one missed sighting, never an old target.
             fast_recheck = not castable and scan_started < fast_recheck_until
             fast_recheck_until = 0.0
-            brake = cooling or fast_recheck or _brake_for_fish(
+            brake = cooling or fast_recheck or counters.range_retry is not None or _brake_for_fish(
                 castable, scan_s=scan_s, approach_shore=approach_shore and water_mask is not None,
             )
             if guide and guide.route and guide.route.overloaded(scan_s):
@@ -4345,6 +4386,8 @@ def run_inland_lake_fishing(
                             diagnostics["confirmed"] += 1
                         if adapter.generation != patrol_generation:
                             continue
+                        if counters.range_retry is not None:
+                            runtime.log("沿白线已靠近原鱼影，复核通过，补抛一次。", detail=True)
                         checkpoint("离线前")
                         recovery.phase = "靠岸/瞄准"
                         if guide:
@@ -4465,15 +4508,16 @@ def run_inland_lake_fishing(
                     align_camera=align_camera,
                     loop_at_end=(route_end_mode == "turnaround"),
                     brake=brake or bool(guide and (guide.searching or guide.anticipating or guide.phase == Phase.RETURN)),
-                    enable_sprint=enable_sprint,
+                    enable_sprint=enable_sprint and counters.range_retry is None,
                     scan_started=scan_started,
-                    tracking_fish=bool(castable) or fast_recheck,
+                    tracking_fish=bool(castable) or fast_recheck or counters.range_retry is not None,
                 )
             if diagnostics is not None:
                 diagnostics[f"step_{step_status}"] += 1
             if step_status == "moved":
                 skip_zones = shift_skip_zones(skip_zones, shift_dy=fwd_px, now=task_time.monotonic())
             elif step_status == "turned_around":
+                counters.range_retry = None
                 skip_zones.clear()
                 cooldown_until = 0.0
             elif step_status == "corner_needs_camera":

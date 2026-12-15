@@ -78,6 +78,7 @@ import {
   type AutoConnectPhase,
 } from '@/services/taskStartService';
 import { reserveDailyWindow } from '@/services/explorationService';
+import { starVisitBusy, stopStarVisit, useStarVisitStore } from '@/services/starVisitService';
 import { isTaskSelectedForRun, filterTasksForRun } from '@/utils/taskRunFilter';
 import { isTaskAvailable } from '@/utils/developerTasks';
 import { isTauri } from '@/utils/paths';
@@ -239,6 +240,8 @@ export function Toolbar({
       globalOptionValues: state.globalOptionValues,
     })),
   );
+
+  const isStarVisitRunning = useStarVisitStore((s) => s.phase !== 'idle');
 
   const [isStarting, setIsStarting] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
@@ -424,6 +427,7 @@ export function Toolbar({
       }
       const otherBusy =
         useAppStore.getState().instances.some((item) => item.id !== targetId && item.isRunning) ||
+        starVisitBusy() ||
         (preActionControlledInstanceIdRef.current !== null &&
           preActionControlledInstanceIdRef.current !== targetId);
       if (otherBusy) {
@@ -1773,7 +1777,12 @@ export function Toolbar({
         (preActionControlledInstanceIdRef.current
           ? storeState.instances.find((i) => i.id === preActionControlledInstanceIdRef.current)
           : undefined);
-      if (!runningInstance) return;
+      if (!runningInstance) {
+        if (starVisitBusy()) {
+          stopStarVisit();
+        }
+        return;
+      }
       if (isStopping) return;
 
       const detail = (evt as CustomEvent | undefined)?.detail as
@@ -1826,6 +1835,7 @@ export function Toolbar({
   // canRun 只检查是否有启用的任务；运行中时按钮用于停止，不应禁用
   const otherInstanceBusy =
     otherInstanceRunning ||
+    isStarVisitRunning ||
     (preActionControlledInstanceId !== null && preActionControlledInstanceId !== instance?.id);
   const isDisabled =
     (tasks.length === 0 || !canRun || otherInstanceBusy) && !isStartStopRunning;
@@ -1888,6 +1898,7 @@ export function Toolbar({
         desktopHeaderMode
           ? clsx(
               'mp-btn mp-btn-sm whitespace-nowrap shrink-0',
+              !isMobile && 'mp-header-action',
               isMobile && 'max-w-[116px] overflow-hidden',
             )
           : 'flex items-center gap-1.5 px-3.5 h-9 rounded-[8px] text-sm font-semibold whitespace-nowrap shrink-0 transition-all',
@@ -1903,7 +1914,7 @@ export function Toolbar({
                   : 'bg-bg-active text-text-tertiary cursor-not-allowed'
                 : 'mp-btn-primary',
       )}
-      title={getButtonTitle() ?? (isMobile ? startStopLabel : undefined)}
+      title={getButtonTitle() ?? startStopLabel}
     >
       {isStopping ? (
         <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
@@ -1914,7 +1925,12 @@ export function Toolbar({
       ) : (
         <Play className="w-3.5 h-3.5 shrink-0" />
       )}
-      <span className={clsx(desktopHeaderMode && isMobile && 'truncate min-w-0')}>
+      <span
+        className={clsx(
+          desktopHeaderMode && !isMobile && 'mp-header-action-label',
+          desktopHeaderMode && isMobile && 'truncate min-w-0',
+        )}
+      >
         {startStopLabel}
       </span>
     </button>

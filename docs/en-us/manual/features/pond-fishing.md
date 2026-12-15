@@ -17,6 +17,7 @@ Patrols automatically along a white-line soil road around home ponds or inland l
 
 - In game, the **terrain (dug pond)** grid and the **road-paving** grid are offset by **0.5 tiles**, so there is no integer 0-, 1-, or 2-tile spacing—simply pave the white-line road right against the pond edge to leave the natural **0.5-tile** grass lip.
 - Ponds on either or both sides are supported. Center Recheck can cast directly from the line at a nearby fish in clear water. Flick Cast steps toward the fish first, or taps a direction key at the bank to turn the character without rotating the patrol camera. The task then checks the fish again. For a fish just inside the water, it may take a second short step even within casting range, but only on a straight path with verified progress and room to move. It skips this step near bends, at the water's edge or after losing the target.
+- If the first aim is out of range after a direct attempt from the line, the character checks the fish again before moving to the bank. Otherwise, it follows the white line until it gets closer and confirms the same fish. Either way, it retries only once and skips the fish if it is still out of range.
 
 ## What You Need
 

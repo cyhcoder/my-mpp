@@ -63,8 +63,8 @@ class _FakeController:
         self.calls.append(("click", x, y))
         return _Job(self.succeeded)
 
-    def post_swipe(self, x1, y1, x2, y2, duration):
-        self.calls.append(("swipe", x1, y1, x2, y2, duration))
+    def post_swipe(self, x1, y1, x2, y2, duration, contact=0):
+        self.calls.append(("swipe", x1, y1, x2, y2, duration, contact))
         return _Job(self.succeeded)
 
     def post_scroll(self, dx, dy):
@@ -184,7 +184,7 @@ class LinuxForegroundInputTests(unittest.TestCase):
     def test_swipe_and_scroll_use_touch_and_scroll_api(self) -> None:
         adapter = self._adapter()
         self.assertTrue(adapter.swipe_window_pos((200, 300), (400, 300), duration_ms=100))
-        self.assertEqual(self.controller.calls[0][0], "swipe")
+        self.assertEqual(self.controller.calls[0], ("swipe", 200, 300, 400, 300, 100, 0))
 
         self.controller.calls.clear()
         self.assertTrue(adapter.scroll_window_pos(640, 360, 0, -120))

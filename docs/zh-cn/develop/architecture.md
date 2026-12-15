@@ -57,6 +57,7 @@ MaaPetit 运行期由四个层次协同工作：前端界面负责配置管理�
 
 - `crates/maapetit-core/src/commands/`：封装 MaaFramework 实例管理（`maa_core.rs`、`maa_agent.rs`）、在线增量更新与多线路测速（`update.rs`、`update_mirrors.rs`）、钓鱼统计（`fishing_stats.rs`）、失败现场打包上传（`task_diagnostics.rs`、`diagnostic_upload.rs`）和匿名遥测（`telemetry.rs`）；桌面壳专用窗口/托盘/悬浮窗命令位于 `src/commands/`。
 - `commands/aggregator.rs` 在 IPC 与 HTTP 入口间共享进程内缓存；`user_routes.rs` 管理路线文件，Agent 使用前再次校验。`debug_overlay.rs` 管理调试悬浮窗与本地 UDP 接收，`storage_cleanup.rs` 按时间与容量清理缓存和日志。
+- `crates/maapetit-core/src/single_instance.rs`：目录级单实例锁。作用域为规范化后的数据目录与当前用户标识联合计算的 SHA-256 哈希；Windows 以命名管道（`FILE_FLAG_FIRST_PIPE_INSTANCE` + 当前用户 SID DACL + Medium 完整性标签）同时承担互斥与唤醒通道，普通权限双击可直接唤醒并置顶管理员实例且不重复触发 UAC；Unix 用 `flock` + 每用户运行目录下的 Unix socket + `poll` 自管道退出。启动探测位于 UAC 自提权与 WebView2 检测之前，应用内重启通过 `--replace-pid` / `MAAPETIT_REPLACE_PID` 等待旧进程退出后交接。
 - `crates/maapetit-core/src/mouse_guard.rs`：在独立线程维护 Windows `WH_MOUSE_LL` 低级鼠标钩子，通过共享内存与 Python Agent 协同保护点击瞬间不被物理手部移动带偏。
 - `webview2/`（`detection.rs`、`dialog.rs`、`install.rs`、`mod.rs`）：启动前探测系统 WebView2 Runtime，缺失时弹窗引导下载。
 - **受限环境兼容细节**：`Cargo.toml` 中 `tauri-plugin-http` 显式关闭默认 `cookies` 特性，避免插件初始化时在 `%LOCALAPPDATA%\org.maapetit.desktop\.cookies` 触发权限异常（`os error 5`）导致客户端启动崩溃。
@@ -134,6 +135,13 @@ Python Agent 运行在独立子进程 `./python/python.exe -u -m maapetit.agent 
 - `fishing_vision.py` 结合 `fish_det.onnx` 与色彩形态特征完成鱼影品质筛选、咬钩判定和拉鱼张力环跟踪；起竿结算阶段通过 `recognize_catch_info` 解析普通结算卡、首次上钩弹窗以及「焕彩个体」描述性对话气泡中的真实鱼名。
 - `fish_rarity.py` 将 `ACTIVE_FISH_NAMES` 和 `EXTRA_FISH_NAMES` 合并为已知鱼名集合 `ALL_KNOWN_FISH_NAMES`，并维护蓝/紫/金稀有度映射，供 `fishing_stats.py` 落盘统计并在客户端报表中支持焕彩标记与筛选。
 - `food_vision.py` 在饥饿值为 0 触发自动进食前，先做界面无遮挡确认，防止残留弹窗吞掉快捷进食 `Z` 键。
+
+### 林区地图与路线规划
+
+- `orchard.py` 在 1280×720 归一化截图上用 `GameViewport` 区分边缘控件和居中的地图。名牌靠近边缘、过短或过长时，复用 `navigation/map_player_locator.py` 确认同一名牌的橙色箭头。离屏白箭头只提示拖图方向。开关地图、找回视野等需要输入的操作由任务层协调现有 `navigation/map_return.py`。
+- `orchard_map.py` 的 `Atlas` 在拼接前遮挡 UID 和名牌。配准也避开固定界面和遮罩边界。首帧定位失败时只用边缘选点缩小搜索范围，各视野必须给出一致的实测位置。选树码包含两张参考图的摘要、树冠点与禁行点，摘要只检查版本。未扫描区域、水面和禁行区不可通行。
+- 手动选树和禁行标注面向同层、不规则林区。规则树阵沿用已有盲砍和白线方案。离线页只展示地图、选点与调用方提供的图例，任务入口和回执含义留给调用方。地图可能漏显植物，候选数不能衡量全林覆盖率。
+- `orchard_navigation.py` 的 `Route.approach` 按实际落点分段规划。目标子集只决定去哪里，完整树位与原始树距始终参与避障和站位选择。折返不生成朝向动作，也不消耗待砍队列。规划器不读取窗口、不发送输入，无法从平面图确认高度或树龄。
 
 ### DirectML 与拟人鼠标
 

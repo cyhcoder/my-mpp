@@ -59,6 +59,7 @@ The frontend uses React 19, Vite, and Zustand stores, sharing the same bundle be
 
 - **`crates/maapetit-core/src/commands/`**: Core command handlers covering MaaFramework lifecycle (`maa_core.rs`, `maa_agent.rs`), fishing harvest aggregation (`fishing_stats.rs`), update mirror probing and delta patching (`update.rs`, `update_mirrors.rs`), diagnostic bundles (`task_diagnostics.rs`, `diagnostic_upload.rs`), and telemetry (`telemetry.rs`). Shell-only tray/window/overlay commands live in `src/commands/`.
 - **Host services**: `commands/aggregator.rs` shares a process-local cache between IPC and HTTP. `user_routes.rs` manages route files that the Agent validates again. `debug_overlay.rs` manages the debug HUD and local UDP receiver, while `storage_cleanup.rs` enforces age and size limits on caches and logs.
+- **`crates/maapetit-core/src/single_instance.rs`**: folder-scoped single-instance lock. The scope is a SHA-256 hash over the normalized data directory and current user identity; on Windows a named pipe (`FILE_FLAG_FIRST_PIPE_INSTANCE` + current-user SID DACL + Medium integrity label) serves as both the mutex and the wake channel, so an unelevated double-click wakes and focuses the elevated instance without another UAC prompt; on Unix it combines `flock`, a per-user runtime-directory Unix socket, and a `poll` self-pipe for shutdown. The probe runs before UAC self-elevation and WebView2 detection, and in-app restarts hand the lock over through `--replace-pid` / `MAAPETIT_REPLACE_PID`.
 - **`crates/maapetit-core/src/mouse_guard.rs`**: hosts a low-level Windows mouse hook (`WH_MOUSE_LL`) controlled over named shared memory (`"MPMG"`, magic `0x4D50_4D47`) so background synthetic clicks are never deflected by physical mouse movement.
 - **`src/webview2/`**: detects missing Microsoft Edge WebView2 runtimes on clean Windows installations (`detection.rs`, `dialog.rs`, `install.rs`) and guides bootstrap installation.
 
@@ -112,6 +113,13 @@ Rather than shipping a separate `onnxruntime` Python wheel, `ort_ctypes.py` bind
 - **Fishing, Radiant Catches & Safe Auto-Eat**:
   - `fish_rarity.py` and `fishing_vision.py`: combine `fish_det.onnx` shadow detection with `recognize_catch_info()`, matching dialogue bubbles against `ALL_KNOWN_FISH_NAMES` (the union of `ACTIVE_FISH_NAMES` and `EXTRA_FISH_NAMES`) to record first-time catches and radiant individuals (`fishing_stats.py` + `FishingReportPanel.tsx`).
   - `food_vision.py`: verifies an unobstructed main HUD before pressing `Z` to consume stamina food so popups or transitions do not swallow keystrokes.
+
+### Orchard map and route planner
+
+- `orchard.py` uses `GameViewport` on a normalized 1280×720 capture. Near the edges or with unusually sized labels, it uses `navigation/map_player_locator.py` to confirm the orange arrow for that label. White off-screen arrows only indicate a pan direction. The task layer coordinates map controls and recovery with `navigation/map_return.py`.
+- `Atlas` in `orchard_map.py` hides the UID and nameplates before stitching. Registration excludes fixed controls and mask boundaries. If the first frame fails to match, edge selections narrow the search. Matching views must agree on the measured position. The selection code includes a version digest of both images, crown coordinates and exclusions. Unknown terrain, water and exclusions remain impassable.
+- Manual tree selection and exclusions target irregular, single-level groves. Regular rows keep the existing blind and line-guided routes. The offline picker displays the map, selections and an optional legend from its caller. The caller owns task instructions and result semantics. Some plants do not appear on the map, so candidate counts cannot measure coverage.
+- `Route.approach` in `orchard_navigation.py` plans each leg using measured positions. Filtering the next goals preserves the full set of trunks and their spacing for avoidance and positioning. A return visit generates no facing input and preserves the outstanding targets. The planner has no window or input access and cannot infer elevation or maturity from the map.
 
 ### DirectML and Humanized Mouse Motion
 
