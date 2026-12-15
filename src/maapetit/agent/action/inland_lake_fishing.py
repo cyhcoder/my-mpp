@@ -39,7 +39,7 @@ from maapetit.agent.claim_assist import (
     warn_if_invalid_scheduled_footprints_time,
 )
 from maapetit.agent.client_config import parse_custom_param
-from maapetit.agent.coastal_ai import FishPrediction, get_fish_detector
+from maapetit.agent.coastal_ai import FishPrediction, get_fish_detector, get_reticle_classifier
 from maapetit.agent.coastal_samples import CoastalSampleCollector, submit_aim_samples
 from maapetit.agent.coastal_vision import (
     COAST_RED_LINE_ROI,
@@ -649,6 +649,7 @@ def _straight_for_trim(plan: LineContour2DPlan) -> bool:
 def _shore_trim_seconds(
     fish: FishShadow, keys: tuple[str, ...], shift: tuple[float, float],
     original_shore: float, water: Frame, plan: LineContour2DPlan, *, face_fish: bool,
+    close_limit: float = DIRECT_CAST_MAX_DISTANCE_PX,
 ) -> float:
     direction = _shore_direction(keys)
     advance = -(shift[0] * direction[0] + shift[1] * direction[1])
@@ -670,7 +671,7 @@ def _shore_trim_seconds(
     # A fish just inside the water can be in range while the bank hides the hook.
     at_lip = _at_shore_lip(fish, shore)
     if (reachable and not at_lip
-            and (shore <= DIRECT_CAST_MAX_SHORE_PX or fish.dist_to_player <= DIRECT_CAST_MAX_DISTANCE_PX)):
+            and (shore <= DIRECT_CAST_MAX_SHORE_PX or fish.dist_to_player <= close_limit)):
         return 0.0
     speed = advance / SHORE_APPROACH_PULSE_S
     margin = SHORE_NEAR_EDGE_PX if reachable and not at_lip else SHORE_ALREADY_AT_EDGE_PX
@@ -703,6 +704,7 @@ def _approach_shore_airwall(
     scan_bank: BankScanFn | None = None,
     face_fish: bool = False,
     turn_only: bool = False,
+    skip_safe_trim: bool = False,
 ) -> _ShoreApproachResult:
     """Take a measured step, then at most one shorter correction for the same fish."""
     if runtime.stopped:
@@ -811,8 +813,11 @@ def _approach_shore_airwall(
             if (not turn_only and not trimming and not attempt and len(same_target) == 1 and post_water is not None
                     and init_shore_dist is not None and shift is not None
                     and (matched is None or matched is same_target[0])):
+                # Only widen the no-trim band after a live, reachable match. Lip protection stays intact.
+                close = skip_safe_trim and matched is not None and progressed
                 trim_s = _shore_trim_seconds(
                     same_target[0], keys, shift, init_shore_dist, post_water, plan, face_fish=face_fish,
+                    close_limit=SHORE_POST_STEP_CLOSE_PX if close else DIRECT_CAST_MAX_DISTANCE_PX,
                 )
                 if trim_s:
                     target = same_target[0]
@@ -986,6 +991,63 @@ def _timed_stop_label(stop_ctrl: FishingStopController) -> str:
     return stop_ctrl.duration_reason_label()
 
 
+@dataclass
+class _PondPerformance:
+    """One task's policy. Never modify process-wide model or input settings."""
+
+    enabled: bool
+    inference: PondInference | None = None
+    scan_cost_s: float = 0.0
+    fresh_scans: int = 0
+
+    @property
+    def responsive(self) -> bool:
+        return self.enabled and self.inference is not None and self.inference.has_headroom
+
+    @property
+    def reel_policy(self) -> CastReelPolicy:
+        if not self.enabled:
+            return _INLAND_CAST_REEL_POLICY
+        return replace(
+            _INLAND_CAST_REEL_POLICY, defer_cast_capture=True,
+            bite_poll_period_s=1 / 30 if self.responsive else None,
+        )
+
+    @property
+    def aim_tuning(self) -> ReticleApproachTuning:
+        if not self.responsive:
+            return _INLAND_AIM_TUNING
+        return replace(_INLAND_AIM_TUNING, early_feedback_s=1 / 30)
+
+    def reset(self) -> None:
+        self.scan_cost_s = 0.0
+        self.fresh_scans = 0
+
+    def patrol_wait(
+        self, elapsed: float, *, straight: bool, sprint: bool, tracking: bool,
+        repeated: bool, gentle_bend: bool,
+    ) -> float:
+        period = PATROL_SPRINT_PERIOD_S if sprint else PATROL_WALK_PERIOD_S
+        if tracking:
+            period = PATROL_FISH_PERIOD_S
+        original = max(PATROL_MIN_WAIT_S, period - elapsed) if straight else PATROL_TICK_S
+        if not self.responsive or repeated or elapsed >= PATROL_TICK_S:
+            self.reset()
+            return original
+
+        # Recover gradually after a stall. Count the entire scan, including OCR and input.
+        self.scan_cost_s = elapsed if not self.fresh_scans else 0.8 * self.scan_cost_s + 0.2 * elapsed
+        self.fresh_scans += 1
+        if self.fresh_scans < 4:
+            return original
+        if not straight:
+            # Keep the steering time base and a post-turn settling floor. Never accelerate pivots.
+            return max(0.080, PATROL_TICK_S - elapsed) if gentle_bend else original
+        target = 1 / 30 if tracking else (1 / 20 if sprint else 1 / 15)
+        budget = min(period, max(target, 1.35 * self.scan_cost_s))
+        return max(PATROL_MIN_WAIT_S, budget - elapsed)
+
+
 class _ContinuousLinePatrol:
     """Continuous `W` + Pure Pursuit + smart `Shift` sprint controller for white-line routes."""
 
@@ -996,7 +1058,9 @@ class _ContinuousLinePatrol:
         camera_move_fn: Callable[..., object] | None = None,
         sunrise_h: float = GAME_DEFAULT_SUNRISE_H,
         sunset_h: float = GAME_DEFAULT_SUNSET_H,
+        performance: _PondPerformance | None = None,
     ) -> None:
+        self.performance = performance or _PondPerformance(enabled=False)
         self._plan_fn = plan_fn
         self._cam = (lambda *a, **kw: relative_camera(*a, **kw)) if camera_move_fn is None else camera_move_fn
         self._sunrise_h: float = float(sunrise_h)
@@ -1050,6 +1114,7 @@ class _ContinuousLinePatrol:
             release_binding(adapter, adapter.bindings.get("forward"))
         self.walking = False
         self._walk_sample = None
+        self.performance.reset()
 
     def check_walk_frame(self, frame: Frame, now: float) -> None:
         # Exact repeats only. Low ground-motion confidence alone is common on uniform paths.
@@ -1068,6 +1133,7 @@ class _ContinuousLinePatrol:
     def reset_after_pause(self, adapter: ForegroundInput) -> None:
         # ForegroundSession released our keys. Do not resume a blind step or a pending turn.
         self.stop_walk(adapter)
+        self.performance.reset()
         self.currently_sprinting = False
         self.last_sprint_frame = None
         self.last_bearing_deg = 0.0
@@ -1371,14 +1437,12 @@ class _ContinuousLinePatrol:
         if yaw_dx != 0 and align_camera:
             self._cam(runtime.controller, yaw_dx, 0)
 
-        # Straight runs budget the entire scan, including key and camera work. Bends keep their steering tick.
         before_wait = wall_time.perf_counter()
-        wait_s = PATROL_TICK_S
-        if straight:
-            period = PATROL_SPRINT_PERIOD_S if self.currently_sprinting else PATROL_WALK_PERIOD_S
-            if tracking_fish:
-                period = PATROL_FISH_PERIOD_S
-            wait_s = max(PATROL_MIN_WAIT_S, period - (before_wait - scan_started))
+        wait_s = self.performance.patrol_wait(
+            before_wait - scan_started, straight=straight, sprint=self.currently_sprinting,
+            tracking=tracking_fish, repeated=self._unchanged_frames > 0,
+            gentle_bend=not straight and _straight_for_trim(plan),
+        )
         adapter.wait(wait_s, restore=False)
         if adapter.generation != generation:
             return ("interrupted", 0.0)
@@ -1782,6 +1846,7 @@ def _fish_confirmed_target(
     cast_strategy_key: str = "",
     allow_shore_retry: bool = False,
     flick_facing: tuple[str, ...] = (),
+    performance: _PondPerformance | None = None,
 ) -> _FishAttemptOutcome:
     """Run strict reticle aim -> cast -> bite wait -> reel -> settle for one confirmed inland fish."""
     exhausted_recoveries = 0
@@ -1838,7 +1903,7 @@ def _fish_confirmed_target(
                 predictive_lead=predictive_lead,
                 direct_first_move=direct_first_move,
                 unhide_upward_on_miss=True,
-                approach_tuning=_INLAND_AIM_TUNING,
+                approach_tuning=performance.aim_tuning if performance else _INLAND_AIM_TUNING,
                 initial_evidence_frame=cur_frame,
             )
         if counters.diagnostics is not None:
@@ -1904,7 +1969,7 @@ def _fish_confirmed_target(
                 fishing_vision,
                 detector,
                 food_vision,
-                policy=_INLAND_CAST_REEL_POLICY,
+                policy=performance.reel_policy if performance else _INLAND_CAST_REEL_POLICY,
                 bite_timeout=bite_timeout,
                 reel_timeout=reel_timeout,
                 record_harvest=record_harvest,
@@ -2258,6 +2323,22 @@ def _clear_startup_blocking_popup(
     return cleared_any
 
 
+def _vitality_exhausted(runtime: Runtime, frame: Frame, *, crop: bool) -> bool:
+    # Only the presence of the text matters. Send the same pixels over IPC, not the whole frame.
+    # Ultrawide OCR must still expand the original image before applying its anchored ROI.
+    if crop and frame.shape[:2] == (720, 1280) and getattr(runtime, "capture_horizontal_scale", None) == 1.0:
+        x, y, w, h = CENTER_TOAST_ROI
+        region = np.ascontiguousarray(frame[y:y + h, x:x + w])
+        hits = runtime.ocr(roi=(0, 0, w, h), frame=region)
+        return any(
+            word.casefold() in hit.text.casefold()
+            for hit in hits for word in MULTIPLAYER_VITALITY_EXHAUSTED_KEYWORDS
+        )
+    return runtime.find_text(
+        MULTIPLAYER_VITALITY_EXHAUSTED_KEYWORDS, roi=CENTER_TOAST_ROI, frame=frame, ignore_case=True,
+    ) is not None
+
+
 @timed_fn("guard")
 def _guard_patrol_frame(
     runtime: Runtime,
@@ -2401,13 +2482,22 @@ def _guard_patrol_frame(
     # Guard against blocking popups (06:00 monthly/season card, stacked guide, reward, friend
     # summary, overeat confirm) or lingering cast line BEFORE checking hunger HUD / white line.
     popup_hint = now >= state.next_social_popup_check_at and has_fishing_blocking_popup_cue(frame)
-    if _is_blurred_rod_occluded(f_vision, frame):
+    if patrol.performance.enabled and f_vision.tool_tab_ready and f_vision.rod_action_ready:
+        # Both the blur guard and idle predicate inspect these same HUD regions.
+        tab = f_vision.is_tool_visible(frame)
+        equipped = f_vision.is_fishing_rod_equipped(frame)
+        blurred = tab and not equipped
+        idle = tab or equipped
+    else:
+        blurred = _is_blurred_rod_occluded(f_vision, frame)
+        idle = not hud_checkable or is_idle_hud(f_vision, frame)
+    if blurred:
         state.blurred_rod_occluded_streak += 1
     else:
         state.blurred_rod_occluded_streak = 0
     blurred_modal_hint = state.blurred_rod_occluded_streak >= 4
 
-    if (hud_checkable and not is_idle_hud(f_vision, frame)) or popup_hint or blurred_modal_hint:
+    if not idle or popup_hint or blurred_modal_hint:
         line_active = f_vision.rod_action_ready and is_cast_line_active(f_vision, frame)
         patrol.sync_sprint(runtime, adapter, frame, now, want=False)
         patrol.stop_walk(adapter)
@@ -2528,15 +2618,7 @@ def _guard_patrol_frame(
         state.hidden_hud_miss_streak = 0
         state.hidden_hud_diag_logged = False
 
-    if (
-        runtime.find_text(
-            MULTIPLAYER_VITALITY_EXHAUSTED_KEYWORDS,
-            roi=CENTER_TOAST_ROI,
-            frame=frame,
-            ignore_case=True,
-        )
-        is not None
-    ):
+    if _vitality_exhausted(runtime, frame, crop=patrol.performance.enabled):
         counters.stop_reason = "联机生机值已耗尽"
         runtime.log("检测到「联机生机值已耗尽」提示，鱼塘自动钓鱼安全停止。")
         return ("stop", frame)
@@ -2695,6 +2777,7 @@ def _run_confirmed_school_session(
                 detect_fish=detect_fish, plan_line_fn=plan_frame, target_quality=target_quality,
                 skip_zones=skip_zones, water_mask=water_mask, segment_frame=segment_frame, scan_bank=scan_bank,
                 face_fish=direct_first_move, turn_only=approach_res is not None,
+                skip_safe_trim=patrol.performance.responsive,
             )
             if runtime.stopped:
                 counters.stop_reason = "手动停止"
@@ -2775,6 +2858,7 @@ def _run_confirmed_school_session(
             cast_strategy_key=cast_strategy_key,
             allow_shore_retry=direct,
             flick_facing=facing if direct_first_move else (),
+            performance=patrol.performance,
         )
         direct = False
         if outcome.cancel_reason == "input_interrupted":
@@ -2958,11 +3042,12 @@ def run_inland_lake_fishing(
     last_seg: InlandSegResult | None = None
     last_refined = False
 
-    def _segment_frame(img: Frame, *, refine: bool = True) -> InlandSegResult | None:
+    def _segment_frame(img: Frame, *, refine: bool = True, crc: int | None = None) -> InlandSegResult | None:
         nonlocal last_image, segment_crc, last_seg, last_refined
         if inland_seg is None:
             return None
-        crc = _frame_crc(img)
+        if crc is None:
+            crc = _frame_crc(img)
         if img is not last_image or crc != segment_crc or (refine and not last_refined):
             with timed("segment"):
                 last_seg = inland_seg.segment(img) if refine else inland_seg.segment(
@@ -2996,13 +3081,18 @@ def run_inland_lake_fishing(
     fish_hits: list[FishShadow] = []
 
     inference = PondInference(fish_ai if inland_seg is not None else None)
+    performance = _PondPerformance(
+        enabled=os.environ.get("MAAPETIT_POND_PERFORMANCE", "1").strip().lower() not in ("0", "off", "false", "no"),
+        inference=inference,
+    )
 
     @timed_fn("detect")
     def _scan_frame(
         img: Frame, *, refine: bool, tracked: Sequence[FishShadow] = (), for_escape: bool = False,
+        crc: int | None = None,
     ) -> tuple[InlandSegResult | None, list[FishShadow]]:
-        segment = _segment_frame if refine else _segment_water_only
-        seg, prediction = inference.scan(img, segment)
+        # Share a fingerprint only inside this synchronous scan. A later capture can mutate img.
+        seg, prediction = inference.scan(img, lambda frame: _segment_frame(frame, refine=refine, crc=crc))
         if prediction is not None and diagnostics is not None:
             diagnostics["parallel_scans"] += 1
         return seg, _detect_fish_with_water(
@@ -3014,7 +3104,8 @@ def run_inland_lake_fishing(
         # projected fish. Share the result with cooldowns and aim setup.
         nonlocal fish_frame, fish_crc, fish_hits
         seg, fish_hits = _scan_frame(img, refine=True, tracked=(expected,))
-        fish_frame, fish_crc = img, _frame_crc(img)
+        fish_frame = img
+        fish_crc = segment_crc if performance.enabled and last_image is img else _frame_crc(img)
         return _plan_frame(img, seg), fish_hits
 
     @TrackingFishDetector
@@ -3025,7 +3116,7 @@ def run_inland_lake_fishing(
             if img is last_image and crc == segment_crc:
                 fish_hits = _detect_fish_with_water(img, _water_mask(last_seg), tracked=tracked)
             else:
-                _, fish_hits = _scan_frame(img, refine=False, tracked=tracked)
+                _, fish_hits = _scan_frame(img, refine=False, tracked=tracked, crc=crc if performance.enabled else None)
             fish_frame, fish_crc = img, crc
         return fish_hits
 
@@ -3087,6 +3178,7 @@ def run_inland_lake_fishing(
         camera_move_fn=lambda *a, **kw: relative_camera(*a, **kw),
         sunrise_h=sunrise_h,
         sunset_h=sunset_h,
+        performance=performance,
     )
     patrol_ref.append(patrol)
     counters = _SessionCounters(diagnostics=diagnostics)
@@ -3192,6 +3284,12 @@ def run_inland_lake_fishing(
             meta={"frame_kind": "startup", "seg_backend": seg_backend, "route_end_mode": route_end_mode},
         )
 
+        if performance.enabled and fish_detector_fn is None and not runtime.stopped:
+            # Resolve the lazy classifier (including any DML warmup) before holding LMB.
+            try:
+                get_reticle_classifier()
+            except (OSError, cv2.error) as exc:
+                runtime.log(f"鱼塘落点模型预加载失败，将按原流程加载：{exc}", detail=True)
         stop_ctrl.start()
         account = tracker.try_detect_account(runtime, frame=start_frame)
         flick_profile = None
@@ -3278,6 +3376,10 @@ def run_inland_lake_fishing(
                 patrol_generation = adapter.generation
                 counters.aim_input_failures = 0
                 patrol.reset_after_pause(adapter)
+                last_image = fish_frame = None
+                last_seg = None
+                fish_hits = []
+                fast_recheck_until = 0.0
                 continue  # Discard the interrupted scan, including its wall-clock duration.
             patrol.check_walk_frame(frame, now_t)
             if (

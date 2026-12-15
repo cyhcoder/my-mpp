@@ -367,16 +367,21 @@ def confirm_cast_entered(
     initial_frame: Frame | None = None,
     timeout_s: float = 2.2,
     poll_s: float = 0.12,
+    defer_capture: bool = False,
 ) -> CastConfirmOutcome:
     """Confirm that a cast entered the fishing state (bottom-right Tab disappears)."""
-    check_frame = initial_frame if initial_frame is not None else runtime.capture()
-    if runtime.stopped:
-        return CastConfirmStopped()
-    if not vision.tool_tab_ready:
-        return CastConfirmed(frame=check_frame)
+    # With a Tab template the first meaningful observation is after the settle wait.
+    if not defer_capture or not vision.tool_tab_ready:
+        check_frame = initial_frame if initial_frame is not None else runtime.capture()
+        if runtime.stopped:
+            return CastConfirmStopped()
+        if not vision.tool_tab_ready:
+            return CastConfirmed(frame=check_frame)
     cast_confirm_deadline = task_time.monotonic() + timeout_s
     while task_time.monotonic() < cast_confirm_deadline and not runtime.stopped:
         runtime.sleep(poll_s)
+        if defer_capture and runtime.stopped:
+            return CastConfirmStopped()
         check_frame = runtime.capture()
         if not vision.is_tool_visible(check_frame):
             has_stamina_toast = (
@@ -483,6 +488,7 @@ def wait_for_bite(
     network_guard: NetworkReconnectGuard | None = None,
     check_escape: Callable[[Frame, float, float], bool] = _never_escaped,
     reset_escape: Callable[[], None] = _noop,
+    poll_period_s: float | None = None,
 ) -> BiteWaitOutcome:
     """Wait for the golden hook bite icon while monitoring popups, network disconnects, and escape."""
     bite_deadline = task_time.monotonic() + bite_timeout
@@ -511,6 +517,7 @@ def wait_for_bite(
     while task_time.monotonic() < bite_deadline and not runtime.stopped:
         if duration_expired_fn():
             return BiteStopped() if runtime.stopped else BiteDurationReached(frame=frame)
+        scan_started = task_time.monotonic() if poll_period_s is not None else 0.0
         frame = runtime.capture()
         now_b = task_time.monotonic()
         if network_guard is not None and (now_b - last_net_check_at) >= 1.0:
@@ -640,7 +647,11 @@ def wait_for_bite(
                     "hit": False,
                 },
             )
-        runtime.sleep(0.06)
+        # Do not compress the three-frame Tab return guard into a transient HUD flash.
+        if poll_period_s is None or tab_return_streak:
+            runtime.sleep(0.06)
+        else:
+            runtime.sleep(max(0.015, poll_period_s - (task_time.monotonic() - scan_started)))
 
     if runtime.stopped:
         return BiteStopped()
@@ -666,6 +677,8 @@ class CastReelPolicy:
     red_line_bounds: tuple[int, int, int, int]
     recheck_before_retract: bool = False
     guard_recast: bool = False
+    defer_cast_capture: bool = False
+    bite_poll_period_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -840,7 +853,7 @@ def finish_cast_and_reel(
 ) -> CastReelOutcome:
     """Confirm cast, wait for bite, reel in with red-line guard, and settle catch dialogue/OCR."""
     with timed("cast"):
-        confirm = confirm_cast_entered(runtime, vision)
+        confirm = confirm_cast_entered(runtime, vision, defer_capture=policy.defer_cast_capture)
     if isinstance(confirm, CastConfirmStopped):
         return CastStopped()
     if isinstance(confirm, CastConfirmStamina):
@@ -863,6 +876,7 @@ def finish_cast_and_reel(
             network_guard=network_guard,
             check_escape=check_escape,
             reset_escape=reset_escape,
+            poll_period_s=policy.bite_poll_period_s,
         )
     if isinstance(bite_res, BiteStopped):
         return CastStopped()

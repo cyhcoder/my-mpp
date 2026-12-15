@@ -160,6 +160,7 @@ class ReticleApproachTuning:
     track_initial_target: bool = False
     red_stall_frames: int = 0
     flick_lead_s: float = 0.0
+    early_feedback_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -3847,6 +3848,16 @@ class _ReticleServo:
         progress = (rx * ex + ry * ey) / travel
         return travel, math.hypot(rx, ry), progress
 
+    def movement_arrived(self, ret: CastReticle | None) -> bool:
+        """An early sample must account for the actual command, not just moving scenery."""
+        if ret is None or ret.state == "red":
+            return False
+        sample = self.response(ret)
+        if sample is None:
+            return False
+        expected, actual, forward = sample
+        return 0.90 * expected <= forward and forward >= 0.95 * actual and actual <= 1.10 * expected
+
     def awaiting_response(self, ret: CastReticle, *, near: bool = False) -> bool:
         sample = self.response(ret)
         if sample is None:
@@ -4907,6 +4918,8 @@ def aim_and_cast_reticle(
         lead_s = approach_tuning.flick_lead_s if predictive_lead else 0.0
     relock_pending = approach_tuning is not None and direct_pending
     approach_moves = 0
+    early_feedback = approach_tuning.early_feedback_s if approach_tuning is not None else 0.0
+    settle_until = 0.0
     red_streak = 0
     settling = False
     response = _CastResponse(deadline=0.0, near=False)
@@ -5017,6 +5030,14 @@ def aim_and_cast_reticle(
                         target=_phase_target(phase),
                     )
                     break
+            if settle_until:
+                deadline, settle_until = settle_until, 0.0
+                if not servo.movement_arrived(ret):
+                    # Do not steer, calibrate or count a lock from an incomplete early sample.
+                    # Return to the original cadence for the rest of this cast.
+                    early_feedback = 0.0
+                    runtime.sleep(max(0.0, deadline - task_time.monotonic()))
+                    continue
             if ret is None:
                 if pond_lock is not None:
                     pond_lock.reset()
@@ -5385,6 +5406,11 @@ def aim_and_cast_reticle(
                     math.hypot(phase.target.x - ret.cx, phase.target.y - ret.cy) > _CAST_DIRECT_MIN_DISTANCE
                 ):
                     delay = approach_tuning.step_settle_s
+                    if (pond_lock is not None and 0.0 < early_feedback < delay and ret.state == "miss"
+                            and not retrying and not active_tracker.flick_overran
+                            and active_tracker.direct_confidence(phase.target.x - ret.cx, phase.target.y - ret.cy) > 0):
+                        settle_until = task_time.monotonic() + delay
+                        delay = early_feedback
             runtime.sleep(delay)
 
         if loop_exit is None:

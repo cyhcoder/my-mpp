@@ -330,6 +330,26 @@ class FishingSharedTests(unittest.TestCase):
         self.assertEqual(rt.sleeps, [])
         self.assertEqual(rt._idx, 0)
 
+    def test_deferred_cast_capture_and_bite_poll_budget(self) -> None:
+        clock = _FakeClock(0.005)
+        rt = _FakeRuntime(["tab_off", "empty", "bite"])
+        hit = SimpleNamespace(scale=1.0)
+        vision = SimpleNamespace(
+            tool_tab_ready=True, rod_action_ready=False, is_tool_visible=lambda _: False,
+            detect_bite=lambda f: hit if f == "bite" else None,
+        )
+        with patch.object(fs.task_time, "monotonic", side_effect=clock.monotonic):
+            confirmed = fs.confirm_cast_entered(rt, vision, defer_capture=True)
+            self.assertEqual(confirmed, fs.CastConfirmed("tab_off"))
+            self.assertEqual(rt._idx, 1)
+            self.assertEqual(rt.sleeps, [0.12])
+            result = fs.wait_for_bite(
+                rt, _FakeAdapter(), vision, SimpleNamespace(detect=lambda _: None), _FakeFoodVision(),
+                initial_frame=confirmed.frame, bite_timeout=20.0, poll_period_s=1 / 30,
+            )
+            self.assertEqual(result, fs.BiteDetected(hit, "bite"))
+            self.assertAlmostEqual(rt.sleeps[1], 1 / 30 - 0.010)
+
     def test_wait_for_bite_popup_reset_and_escape(self) -> None:
         reset_calls = [0]
         popup_calls = [0]

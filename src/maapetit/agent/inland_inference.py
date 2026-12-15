@@ -92,6 +92,11 @@ class PondInference:
                 self._overlap = max(cpu, memory) < limit
         return self._overlap
 
+    @property
+    def has_headroom(self) -> bool:
+        """Reuse the paired scan's load sample, including its recovery hysteresis."""
+        return self._overlap
+
     def scan(
         self, frame: Frame, segment: Callable[[Frame], InlandSegResult | None],
     ) -> tuple[InlandSegResult | None, FishPrediction | None]:

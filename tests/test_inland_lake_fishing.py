@@ -1254,7 +1254,7 @@ class InlandControlTests(unittest.TestCase):
         self.assertEqual(durations, [ilf.SHORE_APPROACH_PULSE_S])
 
     def _adaptive_approach(self, *, first=1045, second=1030, shift=(-20, 0), edge=770,
-                           plan=None, neighbour=None, start=1065, on_capture=None):
+                           plan=None, neighbour=None, start=1065, on_capture=None, skip_safe_trim=False):
         plan = plan or LineContour2DPlan(True, False, reach_px=360, dist_to_line_px=20)
         steps = []
         waits = []
@@ -1283,6 +1283,7 @@ class InlandControlTests(unittest.TestCase):
                 detect_fish=scan, plan_line_fn=lambda _: plan, target_quality="all", skip_zones=zones,
                 water_mask=_right_bank(790).water_mask,
                 segment_frame=lambda _: _right_bank(edge if len(steps) == 1 else edge - 15),
+                skip_safe_trim=skip_safe_trim,
             )
         return result, steps, waits, zones
 
@@ -1314,6 +1315,15 @@ class InlandControlTests(unittest.TestCase):
                 self.assertEqual(result.target, target if scene == "lip" else None)
                 if scene == "focus":
                     self.assertFalse(result.keys)
+
+    def test_pond_fast_approach_only_skips_the_clear_close_trim(self) -> None:
+        for fast, x, expected in ((False, 890, 2), (True, 890, 1), (True, 790, 2), (True, 965, 2)):
+            with self.subTest(fast=fast, x=x):
+                result, steps, _, _ = self._adaptive_approach(
+                    start=x + 20, first=x, second=x - 15, edge=770, skip_safe_trim=fast,
+                )
+                self.assertEqual(len(steps), expected)
+                self.assertEqual(result.target, _shadow(x if expected == 1 else x - 15, 405))
 
     def test_pond_lip_fish_gets_safe_bank_trim_even_when_in_range(self) -> None:
         result, steps, _, _ = self._adaptive_approach(start=810, first=790, second=775, edge=770)
@@ -1431,6 +1441,35 @@ class InlandControlTests(unittest.TestCase):
         self.assertEqual(result.target, original)
         result, _ = self._approach([(-60, 0)], [755, 695], [[other], [other]])
         self.assertIsNone(result.target)
+
+    def test_pond_fast_aim_never_repeats_motion_on_a_late_frame(self) -> None:
+        target = _shadow(850, 400)
+        start = CastReticle("miss", 750, 400, 0.95, 0.45, 8, 60)
+        hit = CastReticle("hit", 824, 400, 0.99, 0.98, 0, 195)
+        for late in (False, True):
+            tracker = CoastalAdaptiveTracker()
+            tracker.seed_reticle_gain(3.2, 3.2)
+            rings = [start, *([start] if late else []), hit, hit]
+            seen = []
+            with (
+                self.subTest(late=late), _patrol_clock(self.world) as clock,
+                patch.object(self.world, "sleep", side_effect=clock.sleep),
+                patch.object(self.world, "capture", side_effect=self.frame.copy),
+                patch("maapetit.agent.fishing_vision.set_left_hold", return_value=True),
+                patch("maapetit.agent.navigation.controller.relative_camera", return_value=True) as move,
+                patch("maapetit.agent.coastal_vision.detect_runtime_reticle", side_effect=rings),
+            ):
+                result = aim_and_cast_reticle(
+                    self.world, self.world, _DummyCoastalVision(), _DummyFishingVision(),
+                    initial_target=target, tracker=tracker, verify_fish_before_release=True,
+                    fish_detector=lambda _: seen.append(clock.perf_counter()) or [target],
+                    approach_tuning=ilf._PondPerformance(True, SimpleNamespace(has_headroom=True)).aim_tuning,
+                )
+                self.assertEqual(result.status, "hit_cast")
+                move.assert_called_once()
+                self.assertEqual(len(seen), 3)
+                self.assertAlmostEqual(seen[1] - seen[0], 0.055 if late else 1 / 30)
+                self.assertAlmostEqual(seen[2] - seen[1], 0.05)
 
     def test_pond_forward_center_recheck_keeps_original_target_when_gold_appears(self) -> None:
         target, other = _shadow(640, 260), _shadow(910, 450, gold=True)
@@ -2394,6 +2433,48 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             )
         self.assertFalse(world._active_key_codes)
         self.assertFalse(any("操作异常" in msg or "已完成" in msg for msg in world.logs))
+
+    def test_pond_fast_patrol_backs_off_on_load_repeats_and_pause(self) -> None:
+        load = SimpleNamespace(has_headroom=True)
+        policy = ilf._PondPerformance(enabled=True, inference=load)
+        def period(cost=0.012, repeated=False, sprint=False, tracking=False):
+            return cost + policy.patrol_wait(
+                cost, straight=True, sprint=sprint, tracking=tracking, repeated=repeated, gentle_bend=False,
+            )
+        for _ in range(3):
+            self.assertAlmostEqual(period(), 0.1)
+        self.assertAlmostEqual(period(), 1 / 15)
+        self.assertAlmostEqual(period(sprint=True), 1 / 20)
+        self.assertAlmostEqual(period(tracking=True), 1 / 30)
+        self.assertAlmostEqual(period(cost=0.095), 0.110)
+        self.assertAlmostEqual(period(repeated=True), 0.1)
+        self.assertAlmostEqual(period(), 0.1)
+        load.has_headroom = False
+        self.assertEqual(policy.aim_tuning, ilf._INLAND_AIM_TUNING)
+        self.assertIsNone(policy.reel_policy.bite_poll_period_s)
+        self.assertAlmostEqual(period(tracking=True), 0.06)
+        load.has_headroom = True
+        policy.enabled = False
+        self.assertEqual(policy.reel_policy, ilf._INLAND_CAST_REEL_POLICY)
+        self.assertAlmostEqual(period(sprint=True), 0.08)
+
+    def test_pond_ocr_crop_preserves_center_pixels_and_ultrawide_mapping(self) -> None:
+        from ._fishing_fakes import FakeRuntime
+        runtime = FakeRuntime()
+        frame = np.arange(720 * 1280 * 3, dtype=np.uint8).reshape(720, 1280, 3)
+        x, y, w, h = ilf.CENTER_TOAST_ROI
+        hit = OCRHit(ilf.MULTIPLAYER_VITALITY_EXHAUSTED_KEYWORDS[0], (0, 0, 10, 10))
+        with patch.object(runtime, "ocr", return_value=[hit]) as ocr, patch.object(runtime, "find_text") as find:
+            runtime.capture_horizontal_scale = 1.0
+            self.assertTrue(ilf._vitality_exhausted(runtime, frame, crop=True))
+            self.assertEqual(ocr.call_args.kwargs["roi"], (0, 0, w, h))
+            np.testing.assert_array_equal(ocr.call_args.kwargs["frame"], frame[y:y + h, x:x + w])
+            find.assert_not_called()
+            runtime.capture_horizontal_scale = 0.8
+            ilf._vitality_exhausted(runtime, frame, crop=True)
+            self.assertIs(find.call_args.kwargs["frame"], frame)
+            self.assertEqual(find.call_args.kwargs["roi"], ilf.CENTER_TOAST_ROI)
+            ocr.assert_called_once()
 
     def test_straight_patrol_uses_total_scan_budget_and_a_minimum_wait_on_slow_frames(self) -> None:
         world = _VirtualTileWorld({(0, y): "path" for y in range(-10, 1)}, start_xy=(0.0, 0.0),
