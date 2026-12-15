@@ -32,6 +32,13 @@ class TaskStopped(NavigationError):
     pass
 
 
+class FocusLost(NavigationError):
+    """A position-dependent task cannot resume its previous actions."""
+
+    def __init__(self) -> None:
+        super().__init__("游戏失去焦点或会话已变化，请切回游戏并重新定位后再启动。")
+
+
 _ACTIVE: ContextVar[ForegroundSession | None] = ContextVar("foreground_task", default=None)
 REFOCUS_INTERVAL = 3
 DEFAULT_STOP_POLL_INTERVAL = 0.1
@@ -73,6 +80,13 @@ class _WindowAdapter(Protocol):
     def minimized(self) -> bool: ...
     def foreground_window_info(self) -> dict[str, object]: ...
     def foreground(self) -> bool: ...
+
+
+def _activate_adapter(active: _WindowAdapter) -> bool:
+    activate = getattr(active, "activate", None)
+    if callable(activate):
+        return bool(activate())
+    return bool(active.controller.post_key_up(18).wait().succeeded)
 
 
 def _format_hwnd(value: object) -> str:
@@ -163,6 +177,7 @@ class ForegroundSession:
         self._lifecycle: _SessionLifecycle = _SessionIdle()
         self._paused_seconds: float = 0.0
         self._generation: int = 0
+        self._required_generation: int | None = None
         self._stop_poll_interval: float = DEFAULT_STOP_POLL_INTERVAL
         self._stop_cache: _StopCache | None = None
         self._bg_observation: _BackgroundObservation | None = None
@@ -236,7 +251,8 @@ class ForegroundSession:
         # invalidating controllers already held by Runtime/input adapters.
         # All nested callbacks must use one proxy for the active root scope.
         if self._controller is None:
-            self._controller = self._require_context().tasker.controller
+            from maapetit.agent.navigation.controller import adapt_controller
+            self._controller = adapt_controller(self._require_context().tasker.controller)
         return self._controller
 
     def notify(self, message: str) -> None:
@@ -486,6 +502,33 @@ class ForegroundSession:
                 self._bg_observation.observed_foreground = None
             self._generation += 1
 
+    @contextmanager
+    def continuous_foreground(self):
+        """Abort position-dependent input on focus loss, including nested Runtime calls."""
+        previous = self._required_generation
+        if previous is None:
+            self._required_generation = self.generation
+        try:
+            yield
+        finally:
+            self._required_generation = previous
+
+    def note_focus_loss(self) -> None:
+        """Latch a failed drag or camera readiness probe without interrupting key-up."""
+        if self._required_generation == self.generation:
+            self._generation += 1
+
+    def check_continuous_focus(self, active: _WindowAdapter) -> None:
+        """Revalidate after nested window probes and before physical input."""
+        if self._required_generation is None:
+            return
+        if self.stopped():
+            raise TaskStopped("任务已停止。")
+        if self.waiting or self.generation != self._required_generation or not active.foreground():
+            self.note_focus_loss()
+            self.release_inputs()
+            raise FocusLost()
+
     def wait(
         self,
         adapter: _WindowAdapter | None = None,
@@ -493,18 +536,23 @@ class ForegroundSession:
         require_foreground: bool = False,
         allow_background: bool = False,
     ) -> None:
-        if self.waiting:
+        if self.waiting and self._required_generation is None:
             return
         active: _WindowAdapter | ForegroundInput
         if adapter is None:
             if self._adapter is None:
-                from maapetit.agent.navigation.controller import ForegroundInput
-                self._adapter = ForegroundInput(self.controller, self.stopped)
+                from maapetit.agent.navigation.controller import create_foreground_input
+                self._adapter = create_foreground_input(self.controller, self.stopped)
             active = self._adapter
         else:
             active = adapter
         if not active.window_alive():
             self.window_closed()
+        if self._required_generation is not None:
+            self.check_continuous_focus(active)
+            if not self.started:
+                self.mark_started()
+            return
         bg_capable = bool(
             (allow_background or self._allow_background)
             and not require_foreground
@@ -516,7 +564,7 @@ class ForegroundSession:
             self.mark_started()
             # Keep automatic startup focus for foreground tasks, never steal focus in background UI mode.
             if self._bg_observation is None and not bg_capable and not active.foreground():
-                if not active.controller.post_key_up(18).wait().succeeded:
+                if not _activate_adapter(active):
                     raise NavigationError("未能自动聚焦游戏，请检查窗口连接。")
                 # Give Unity ~180ms after WM_ACTIVATE so Raw Input re-binds and won't swallow the first key
                 # (matching the 0.15s foreground stability settle used on mid-task refocus recovery).
@@ -606,7 +654,7 @@ class ForegroundSession:
                     # Spaced out so a user alt-tabbing away can still reach the stop button.
                     if bring_back and (refocused_at is None or now-refocused_at >= REFOCUS_INTERVAL):
                         refocused_at = now
-                        active.controller.post_key_up(18).wait()
+                        _activate_adapter(active)
                 wall_time.sleep(.05)
             self._generation += 1
             self.notify("游戏已回到前台，任务继续。")

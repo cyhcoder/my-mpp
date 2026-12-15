@@ -30,7 +30,8 @@ CACHE = ROOT / ".build" / "downloads"
 SOURCE_DIRS = ("src", "ai", "client", "resource", "tasks", "options", "docs", "build", "scripts", "tests", "licenses", "changelog.d", ".github")
 SOURCE_FILES = ("interface.json", ".gitignore", ".gitattributes", ".node-version",
                 ".python-version", "rust-toolchain.toml", "pyproject.toml", "uv.lock",
-                "AGENTS.md", "README.md", "README.en.md", "CHANGELOG.md",
+                "AGENTS.md", "requirements.macos.txt", "requirements.macos.lock",
+                "README.md", "README.en.md", "CHANGELOG.md",
                 "THIRD_PARTY_NOTICES.md", "LICENSE", "LICENSE.md")
 RUNTIME_DIRS = ("ai", "resource", "tasks", "options")
 GENERATED_DIRS = {"node_modules", "target", "dist", "__pycache__", ".git", "schemas", ".cloudflare", ".wrangler"}
@@ -548,7 +549,7 @@ def validate_client_cache(cache_dir: Path) -> tuple[Path, Path]:
     exe_path = cache_dir / "mxu.exe"
     licenses_dir = cache_dir / "licenses/dependencies"
     meta_path = cache_dir / "meta.json"
-    for required in (exe_path, licenses_dir / "index.json", meta_path):
+    for required in (exe_path, cache_dir / "maapetitd.exe", licenses_dir / "index.json", meta_path):
         if not required.is_file():
             raise ValueError(f"Client cache missing {required.name}: {required}")
     meta = read_json(meta_path)
@@ -566,6 +567,7 @@ def save_client_cache(cache_dir: Path, executable: Path, licenses_dir: Path) -> 
         shutil.rmtree(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(executable, cache_dir / "mxu.exe")
+    shutil.copy2(executable.with_name("maapetitd.exe"), cache_dir / "maapetitd.exe")
     shutil.copytree(licenses_dir, cache_dir / "licenses/dependencies")
     meta = {
         "client_version": expected_client_version(),
@@ -709,6 +711,7 @@ def package(executable: Path, *, client_cache: Path | None = None, save_cache: P
     try:
         stage = prepare(stage, verify=False)
         shutil.copy2(executable, stage / "MaaPetit.exe")
+        shutil.copy2(executable.with_name("maapetitd.exe"), stage / "maapetitd.exe")
         if cached_licenses is not None:
             shutil.copytree(cached_licenses, stage / "licenses/dependencies", dirs_exist_ok=True)
             print(f"Reused verified prebuilt desktop client cache: {client_cache}", flush=True)

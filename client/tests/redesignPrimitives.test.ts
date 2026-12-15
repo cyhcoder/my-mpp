@@ -3,11 +3,13 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  buildAggregatorIconUrl,
   resolveExactItemIcon,
   STRUCTURED_ITEM_ALIASES,
   WIKI_ICON_BASE,
   WIKI_ICON_PATH,
 } from '../src/components/aggregator/aggregatorIcons';
+import wikiIconPaths from '../src/data/aggregatorWikiIcons.json';
 import { ItemIcon } from '../src/components/ui/ItemIcon';
 import { DialogFrame } from '../src/components/ui/DialogFrame';
 import { Segmented } from '../src/components/ui/Segmented';
@@ -48,7 +50,9 @@ describe('exact structured item icon resolution (no substring false hits)', () =
       const resolved = resolveExactItemIcon(alias);
       expect(resolved, alias).toBeDefined();
       expect(resolved?.label).toBe(target);
-      expect(resolved?.url).toBe(`/api/aggregator/icon?name=${encodeURIComponent(target)}`);
+      expect(resolved?.url).toBe(
+        buildAggregatorIconUrl('/api', target, wikiIconPaths[target as keyof typeof wikiIconPaths]),
+      );
       expect(resolved?.fallbackUrl.startsWith(WIKI_ICON_BASE)).toBe(true);
       expect(WIKI_ICON_PATH.test(resolved!.fallbackUrl.slice(WIKI_ICON_BASE.length))).toBe(true);
     }
@@ -310,7 +314,7 @@ describe('computeNextScheduleLabel', () => {
 });
 
 describe('verifyAndFinalizeResourceLoad', () => {
-  it('marks instance dirty on WebUI partial load (1/2 IDs) so subsequent package mixing is blocked', async () => {
+  it('clears partial resource state after the host confirms release', async () => {
     const id = 'test-webui-partial';
     clearResourceDirty(id);
     const destroy = vi.fn().mockResolvedValue(undefined);
@@ -319,12 +323,11 @@ describe('verifyAndFinalizeResourceLoad', () => {
       requestedPathCount: 2,
       resIds: [101],
       waitForResult: async () => 'succeeded',
-      isDesktopRuntime: false,
       destroyResource: destroy,
     });
-    expect(outcome).toEqual({ ok: false, dirty: true });
-    expect(isResourceDirty(id)).toBe(true);
-    expect(destroy).not.toHaveBeenCalled();
+    expect(outcome).toEqual({ ok: false, dirty: false });
+    expect(isResourceDirty(id)).toBe(false);
+    expect(destroy).toHaveBeenCalledWith(id);
     clearResourceDirty(id);
   });
 
@@ -336,7 +339,6 @@ describe('verifyAndFinalizeResourceLoad', () => {
       requestedPathCount: 2,
       resIds: [],
       waitForResult: async () => 'succeeded',
-      isDesktopRuntime: true,
       destroyResource: vi.fn(),
     });
     expect(zeroOutcome).toEqual({ ok: false, dirty: false });
@@ -348,7 +350,6 @@ describe('verifyAndFinalizeResourceLoad', () => {
       requestedPathCount: 2,
       resIds: [201],
       waitForResult: async () => 'succeeded',
-      isDesktopRuntime: true,
       destroyResource: vi.fn().mockRejectedValue(new Error('destroy failed')),
     });
     expect(failDestroyOutcome).toEqual({ ok: false, dirty: true });
@@ -363,7 +364,6 @@ describe('verifyAndFinalizeResourceLoad', () => {
       requestedPathCount: 2,
       resIds: [301, 302],
       waitForResult: async (rid) => (rid === 301 ? 'succeeded' : 'failed'),
-      isDesktopRuntime: true,
       destroyResource: cleanDestroy,
     });
     expect(cleanOutcome).toEqual({ ok: false, dirty: false });
@@ -375,7 +375,6 @@ describe('verifyAndFinalizeResourceLoad', () => {
       requestedPathCount: 2,
       resIds: [401, 402],
       waitForResult: async () => 'succeeded',
-      isDesktopRuntime: true,
       destroyResource: vi.fn(),
     });
     expect(okOutcome).toEqual({ ok: true, dirty: false });
@@ -399,8 +398,7 @@ describe('verifyAndFinalizeResourceLoad', () => {
         requestedPathCount: 2,
         resIds: [501],
         waitForResult: async () => 'succeeded',
-        isDesktopRuntime: false,
-        destroyResource: vi.fn(),
+        destroyResource: vi.fn().mockRejectedValue(new Error("busy")),
       });
       expect(isResourceDirty('inst-A')).toBe(true);
 

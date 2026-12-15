@@ -9,7 +9,7 @@ import os
 import random
 import re
 import time as wall_time
-from typing import Protocol, TypedDict
+from typing import Protocol, TypedDict, TypeVar, cast
 from maapetit.agent.task_control import task_time as time
 
 from .models import GameWindowClosed, NavigationError
@@ -117,6 +117,16 @@ def is_win32_controller_info(info: object) -> bool:
     return _parse_win32_controller_info(info) is not None
 
 
+def is_macos_controller_info(info: object) -> bool:
+    """Return True if `controller.info` points to a valid macOS window (native or SCStream proxy)."""
+    if not isinstance(info, dict):
+        return False
+    window_id = info.get("window_id")
+    if type(window_id) is not int or window_id <= 0:
+        return False
+    return info.get("type") in ("macos", "custom")
+
+
 def is_linux_controller_info(info: object) -> bool:
     """Return True if `controller.info` describes a Maa Linux/WlRoots controller."""
     if not isinstance(info, dict):
@@ -165,6 +175,22 @@ class ForegroundInput:
         if session is not None:
             session.register(self)
 
+    def check_continuous_focus(self) -> None:
+        from maapetit.agent.task_control import active_session
+        session = active_session()
+        if session is not None:
+            session.check_continuous_focus(self)
+
+    def poll_input_focus(self) -> bool:
+        """Latch loss during a gesture without interrupting its mandatory release."""
+        if self.foreground():
+            return True
+        from maapetit.agent.task_control import active_session
+        session = active_session()
+        if session is not None:
+            session.note_focus_loss()
+        return False
+
     def window_alive(self) -> bool:
         raise NotImplementedError
 
@@ -173,6 +199,9 @@ class ForegroundInput:
 
     def foreground(self) -> bool:
         raise NotImplementedError
+
+    def activate(self) -> bool:
+        return bool(self.controller.post_key_up(18).wait().succeeded)
 
     def foreground_window_info(self) -> dict[str, object]:
         raise NotImplementedError
@@ -298,6 +327,23 @@ class ForegroundInput:
             self.wait(seconds)
         finally:
             self._up(binding)
+
+    @contextmanager
+    def pressed(self, action: str) -> Generator[None, None, None]:
+        """Release only the input acquired here, even if a stop interrupts the press."""
+        binding = self.bindings.get(action)
+        if binding.code in (self.buttons if binding.kind == "mouse" else self.held):
+            self.check()
+            yield
+            return
+        try:
+            self._down(binding)
+            yield
+        finally:
+            if binding.kind == "mouse":
+                self.release_mouse(binding.code)
+            else:
+                self.release_key(binding.code)
 
     def _down(self, binding):
         self.check()
@@ -721,6 +767,9 @@ class Win32ForegroundInput(ForegroundInput):
     def window_alive(self) -> bool:
         return bool(self.user32.IsWindow(self.hwnd))
 
+    def activate(self) -> bool:
+        return bool(self.controller.post_key_up(18).wait().succeeded)
+
     def minimized(self) -> bool:
         return bool(self.user32.IsIconic(self.hwnd))
 
@@ -898,7 +947,7 @@ class Win32ForegroundInput(ForegroundInput):
                 and c_top <= int(mon.top)
                 and c_right >= int(mon.right)
                 and c_bottom >= int(mon.bottom)
-                and int(self.user32.GetForegroundWindow() or 0) == int(self.hwnd)
+                and self.poll_input_focus()
             )
             if is_fullscreen_fg:
                 return left, top, right, bottom
@@ -937,6 +986,7 @@ class Win32ForegroundInput(ForegroundInput):
         if self.user32 is None:
             return None
         bounds = self._clickable_screen_bounds(margin_px=margin_px, check_work_area=True)
+        self.check_continuous_focus()
         if bounds is None:
             return None
         left, top, right, bottom = bounds
@@ -1032,7 +1082,7 @@ class Win32ForegroundInput(ForegroundInput):
             yield
         finally:
             try:
-                if not clipped:
+                if not clipped and self.poll_input_focus():
                     self._ensure_cursor_in_bounds(bounds)
             finally:
                 if clipped:
@@ -1539,7 +1589,7 @@ class Win32ForegroundInput(ForegroundInput):
         if key not in self.held:
             return
         try:
-            if self.foreground():
+            if self.poll_input_focus():
                 try:
                     released = self.controller.post_key_up(key).wait().succeeded
                 except (OSError, RuntimeError, ValueError):
@@ -1555,7 +1605,7 @@ class Win32ForegroundInput(ForegroundInput):
         if button not in self.buttons:
             return
         try:
-            if self.foreground():
+            if self.poll_input_focus():
                 try:
                     released = self.controller.post_touch_up(button).wait().succeeded
                 except (OSError, RuntimeError, ValueError):
@@ -1606,6 +1656,7 @@ class Win32ForegroundInput(ForegroundInput):
             raise NavigationError("游戏窗口当前无安全可点击区域，已取消鼠标按下以防误触外部窗口。")
         if verify_position is not None:
             verify_position()
+        self.check_continuous_focus()
         self.buttons.add(button)
         flags = {0: 0x0002, 1: 0x0008, 2: 0x0020, 3: 0x0080, 4: 0x0080}[button]
         if not send_mouse(self.user32, flags, data=button-2 if button >= 3 else 0):
@@ -1721,11 +1772,42 @@ def _send_relative_move_once(controller: ControllerProtocol, adapter: Foreground
     if dx == 0 and dy == 0:
         return True
     with adapter._confined_cursor_to_game(dx=dx, dy=dy):
+        adapter.check_continuous_focus()
         if controller.post_relative_move(dx, dy).wait().succeeded:
             return True
-        if not adapter.foreground():
+        if not adapter.poll_input_focus():
             return False
         return adapter._relative_move_fallback(dx, dy)
+
+
+_ControllerT = TypeVar("_ControllerT")
+
+
+def adapt_controller(controller: _ControllerT) -> _ControllerT:
+    """Keep native adaptation at the boundary; ADB/custom controllers pass through."""
+    import sys
+    if sys.platform == "darwin":
+        from maapetit.agent.mac.controller import MacController
+        if isinstance(controller, MacController):
+            return controller
+        info = getattr(controller, "info", None)
+        if is_macos_controller_info(info):
+            return cast(_ControllerT, MacController(controller))
+    return controller
+
+
+def create_foreground_input(
+    controller: ControllerProtocol,
+    stopped: Callable[[], bool],
+    ready: Callable[[], bool] = lambda: True,
+    bindings: GameKeys | None = None,
+) -> ForegroundInput:
+    controller = adapt_controller(controller)
+    from maapetit.agent.mac.controller import MacController
+    if isinstance(controller, MacController):
+        from maapetit.agent.mac.input import MacForegroundInput
+        return MacForegroundInput(controller, stopped, ready, bindings)
+    return ForegroundInput(controller, stopped, ready, bindings)
 
 
 def relative_camera(
@@ -1748,14 +1830,16 @@ def relative_camera(
     if (type(dx) is not int or type(dy) is not int
             or abs(dx) > MAX_CAMERA_PIXELS or abs(dy) > 300):
         return False
-    adapter = ForegroundInput(controller, lambda: False)
+    controller = adapt_controller(controller)
     from maapetit.agent.task_control import active_session
     session = active_session()
+    stopped = session.stopped if session is not None else getattr(controller, "stopped", lambda: False)
+    adapter = create_foreground_input(controller, stopped)
     if session is not None:
         adapter.check()
         if expected_generation is not None and session.generation != expected_generation:
             return False
-    if not adapter.foreground():
+    if not adapter.poll_input_focus():
         return False
     profile = _resolve_motion_profile(humanize, session)
     if profile is None:
@@ -1769,7 +1853,7 @@ def relative_camera(
                 # sub-steps no longer reflect a continuous motion, so stop rather than
                 # dump the remaining stale delta onto whatever the camera is now at.
                 return False
-        if not adapter.foreground():
+        if not adapter.poll_input_focus():
             return False
         if not _send_relative_move_once(controller, adapter, step_dx, step_dy):
             return False

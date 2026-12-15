@@ -71,6 +71,7 @@ import { useIsMobile } from '@/hooks/useIsMobile';
 import { useShell } from './ShellContext';
 import { MobileNavTrigger } from './MobileNavTrigger';
 import { MobileSheet } from './MobileSheet';
+import { SelectionIndicator } from '@/components/ui/SelectionIndicator';
 
 const LazyRecentlyClosedPanel = lazy(async () => {
   const module = await import('@/components/RecentlyClosedPanel');
@@ -257,31 +258,6 @@ export function FlowQuickPickMenu({
     </>
   );
 }
-
-/** Persist per-instance run start timestamps globally across route switches and unmounted periods. */
-const instanceRunStartedAt = new Map<string, number>();
-
-function syncInstanceRunTimestamps(instances: Array<{ id: string; isRunning: boolean }>) {
-  const runningIds = new Set<string>();
-  for (const inst of instances) {
-    if (inst.isRunning) {
-      runningIds.add(inst.id);
-      if (!instanceRunStartedAt.has(inst.id)) {
-        instanceRunStartedAt.set(inst.id, Date.now());
-      }
-    } else {
-      instanceRunStartedAt.delete(inst.id);
-    }
-  }
-  for (const id of Array.from(instanceRunStartedAt.keys())) {
-    if (!runningIds.has(id)) {
-      instanceRunStartedAt.delete(id);
-    }
-  }
-}
-
-syncInstanceRunTimestamps(useAppStore.getState().instances);
-useAppStore.subscribe((state) => state.instances, syncInstanceRunTimestamps);
 
 type CloseConfirmData = { ids: string[]; name?: string } | null;
 
@@ -1010,31 +986,9 @@ export function DesktopMainWorkspace() {
 
   const isRunning = Boolean(activeInstance?.isRunning);
   const prevRunningRef = useRef(isRunning);
-  const activeId = activeInstance?.id;
-  const [runElapsedSec, setRunElapsedSec] = useState(() => {
-    if (!activeId || !isRunning) return 0;
-    const started = instanceRunStartedAt.get(activeId);
-    return started ? Math.max(0, Math.floor((Date.now() - started) / 1000)) : 0;
-  });
-
-  useEffect(() => {
-    const runningIds = new Set<string>();
-    for (const inst of instances) {
-      if (inst.isRunning) {
-        runningIds.add(inst.id);
-        if (!instanceRunStartedAt.has(inst.id)) {
-          instanceRunStartedAt.set(inst.id, Date.now());
-        }
-      } else {
-        instanceRunStartedAt.delete(inst.id);
-      }
-    }
-    for (const id of Array.from(instanceRunStartedAt.keys())) {
-      if (!runningIds.has(id)) {
-        instanceRunStartedAt.delete(id);
-      }
-    }
-  }, [instances]);
+  const startedAt = isRunning ? activeInstance?.activeRunStartedAt : undefined;
+  const [now, setNow] = useState(Date.now);
+  const runElapsedSec = startedAt === undefined ? 0 : Math.max(0, Math.floor((now - startedAt) / 1000));
 
   // Auto-open log drawer when starting execution
   useEffect(() => {
@@ -1045,21 +999,12 @@ export function DesktopMainWorkspace() {
   }, [isRunning, setLogsOpen]);
 
   useEffect(() => {
-    if (!isRunning || !activeId) {
-      setRunElapsedSec(0);
-      return;
-    }
-    if (!instanceRunStartedAt.has(activeId)) {
-      instanceRunStartedAt.set(activeId, Date.now());
-    }
-    const updateElapsed = () => {
-      const startedAt = instanceRunStartedAt.get(activeId);
-      setRunElapsedSec(startedAt ? Math.max(0, Math.floor((Date.now() - startedAt) / 1000)) : 0);
-    };
-    updateElapsed();
-    const timer = window.setInterval(updateElapsed, 1000);
+    if (startedAt === undefined) return;
+    const tick = () => setNow(Date.now());
+    tick();
+    const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
-  }, [isRunning, activeId]);
+  }, [startedAt]);
 
   const enabledCount = useMemo(
     () => tasks.filter((task) => task.enabled || task.runOnce).length,
@@ -1106,9 +1051,13 @@ export function DesktopMainWorkspace() {
 
   const presets = projectInterface?.preset ?? [];
   const hasFlows = instances.length > 0;
+  const flowTabLayoutKey = useMemo(
+    () => instances.map((instance) => `${instance.id}:${instance.name}`).join('|'),
+    [instances],
+  );
 
   return (
-    <div key="main-view" className="flex-1 min-h-0 flex flex-col overflow-hidden bg-bg-canvas">
+    <div key="main-view" className="mp-motion-scope flex-1 min-h-0 flex flex-col overflow-hidden bg-bg-canvas">
       {/* Chapter 8 Scheme A 56px Page Header (Mobile: compact 52px header with ☰ + flow picker + ⋯ + Start/Stop) */}
       <header className={clsx('mp-page-header', !isMobile && '!px-5')}>
         <div
@@ -1145,8 +1094,14 @@ export function DesktopMainWorkspace() {
                   onScroll={updateRailFade}
                   role="tablist"
                   aria-label={t('redesign.nav.instances', '自动流')}
-                  className="mp-rail-scroll mp-flow-rail-scroll"
+                  className="relative mp-rail-scroll mp-flow-rail-scroll mp-has-selection-indicator"
                 >
+                  <SelectionIndicator
+                    containerRef={tabRailRef}
+                    activeKey={activeInstance?.id ?? ''}
+                    variant="segmented"
+                    layoutKey={flowTabLayoutKey}
+                  />
                   {instances.map((inst) => {
                     const isActive = inst.id === activeInstance?.id;
                     const isEditing = editingId === inst.id;
@@ -1175,6 +1130,7 @@ export function DesktopMainWorkspace() {
                           }
                         }}
                         data-instance-id={inst.id}
+                        data-selection-key={inst.id}
                         role="tab"
                         aria-selected={isActive}
                         onMouseDown={(e) => {
@@ -1214,7 +1170,7 @@ export function DesktopMainWorkspace() {
                           openInstanceContextMenu(e, inst.id);
                         }}
                         className={clsx(
-                          'group mp-rail-tab max-w-[168px]',
+                          'relative z-[1] group mp-rail-tab max-w-[168px]',
                           isActive && 'active',
                           !isEditing && (canClose || isClosing) && 'mp-rail-tab-closable',
                           isCloseVisible && 'is-close-visible',

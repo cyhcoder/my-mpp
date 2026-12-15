@@ -1,3 +1,4 @@
+import { ConfigTransfer } from './ConfigTransfer';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertCircle, Eye, EyeOff } from 'lucide-react';
@@ -20,6 +21,8 @@ export function GeneralSection() {
     setShowOptionPreview,
     confirmBeforeDelete,
     setConfirmBeforeDelete,
+    interfaceMotionEnabled,
+    setInterfaceMotionEnabled,
     minimizeToTray,
     setMinimizeToTray,
     releaseWindowWhenIdle,
@@ -62,6 +65,8 @@ export function GeneralSection() {
       setShowOptionPreview: state.setShowOptionPreview,
       confirmBeforeDelete: state.confirmBeforeDelete,
       setConfirmBeforeDelete: state.setConfirmBeforeDelete,
+      interfaceMotionEnabled: state.interfaceMotionEnabled,
+      setInterfaceMotionEnabled: state.setInterfaceMotionEnabled,
       minimizeToTray: state.minimizeToTray,
       setMinimizeToTray: state.setMinimizeToTray,
       releaseWindowWhenIdle: state.releaseWindowWhenIdle,
@@ -202,9 +207,10 @@ export function GeneralSection() {
     <section id="section-general" className="space-y-4">
       <h2 className="text-base font-bold text-text-primary">{t('settings.general')}</h2>
 
+      <ConfigTransfer />
       {/* 启动、托盘与交互 */}
       <div className="mp-card">
-        <DesktopOnlyWrapper embedded>
+
           <div>
             {isTauri() && (
               <div className="mp-set-row">
@@ -275,7 +281,7 @@ export function GeneralSection() {
               </div>
             </div>
 
-            <div className="mp-set-row">
+            {isTauri() && (<div className="mp-set-row">
               <div className="mp-set-row-left">
                 <div className="mp-set-row-label">
                   <span>{t('settings.minimizeToTray')}</span>
@@ -285,7 +291,7 @@ export function GeneralSection() {
               <div className="mp-set-row-right">
                 <SwitchButton value={minimizeToTray} onChange={(v) => setMinimizeToTray(v)} />
               </div>
-            </div>
+            </div>)}
 
             {/* 截图捕获导致掉帧的问题只在 Windows 上出现 */}
             {isWindowsOS(backendOS) && (
@@ -305,7 +311,7 @@ export function GeneralSection() {
               </div>
             )}
           </div>
-        </DesktopOnlyWrapper>
+
 
         <div className="mp-set-row border-t border-border">
           <div className="mp-set-row-left">
@@ -316,6 +322,22 @@ export function GeneralSection() {
           </div>
           <div className="mp-set-row-right">
             <SwitchButton value={showOptionPreview} onChange={(v) => setShowOptionPreview(v)} />
+          </div>
+        </div>
+
+        <div className="mp-set-row">
+          <div className="mp-set-row-left">
+            <div className="mp-set-row-label">
+              <span>{t('settings.interfaceMotionEnabled')}</span>
+              <HelpTip alwaysVisible content={t('settings.interfaceMotionEnabledHint')} />
+            </div>
+          </div>
+          <div className="mp-set-row-right">
+            <SwitchButton
+              value={interfaceMotionEnabled}
+              onChange={setInterfaceMotionEnabled}
+              ariaLabel={t('settings.interfaceMotionEnabled')}
+            />
           </div>
         </div>
 
@@ -440,10 +462,9 @@ export function GeneralSection() {
       {/* Windows HDR、钓鱼数据悬浮窗与窗口布局 */}
       {(isTauri() || isWindowsOS(backendOS)) && (
       <div className="mp-card">
-        <DesktopOnlyWrapper embedded>
           {/* HDR 截取与色调映射只在 Windows WGC 采集链路上存在，
               非 Windows 平台显示这两个开关只会让人以为打开了什么。 */}
-          {isTauri() && isWindowsOS(backendOS) && (
+          {isWindowsOS(backendOS) && (
             <>
               <div className="mp-set-row">
                 <div className="mp-set-row-left">
@@ -519,6 +540,7 @@ export function GeneralSection() {
             </>
           )}
 
+        <DesktopOnlyWrapper embedded>
           {/* 钓鱼数据悬浮窗（#183 Windows 桌面端专属，与调试悬浮窗保持一致平台边界） */}
           {isWindowsOS(backendOS) && (
             <>

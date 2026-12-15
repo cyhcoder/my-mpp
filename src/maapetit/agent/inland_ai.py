@@ -27,8 +27,17 @@ from maapetit.agent.ort_ctypes import OrtCtypesSession
 from maapetit.agent.tree_chopping_vision import PLAYER_TILE_CENTER_XY, build_player_sprite_mask
 
 INLAND_SEG_MODEL_PATH = RESOURCE / "model" / "inland" / "inland_seg.onnx"
+INLAND_SEG_V4_MODEL_PATH = RESOURCE / "model" / "inland" / "inland_seg_v4.onnx"
 _INLAND_SEG_INPUT_W = 480
 _INLAND_SEG_INPUT_H = 288
+_INLAND_SEG_V4_INPUT_W = 320
+_INLAND_SEG_V4_INPUT_H = 192
+DEFAULT_INLAND_LINE_MODEL = "v6"
+INLAND_LINE_MODEL_KEYS: tuple[str, ...] = ("v6", "v4")
+_INLAND_LINE_MODEL_SPECS: dict[str, tuple[Path, int, int]] = {
+    "v6": (INLAND_SEG_MODEL_PATH, _INLAND_SEG_INPUT_W, _INLAND_SEG_INPUT_H),
+    "v4": (INLAND_SEG_V4_MODEL_PATH, _INLAND_SEG_V4_INPUT_W, _INLAND_SEG_V4_INPUT_H),
+}
 _SOIL_CV_W = 480
 _SOIL_CV_H = 270
 
@@ -42,6 +51,12 @@ def intensity_percentile(pixels: Frame, pct: int) -> float:
     lower = int(rank)
     lo, hi = counts.searchsorted([lower, min(lower + 1, pixels.size - 1)], side="right")
     return float(lo + (hi - lo) * (rank - lower))
+
+
+def normalize_inland_line_model(raw: object) -> str:
+    """Normalize an inland white-line model selector (`'v6'` or `'v4'`)."""
+    val = str(raw or DEFAULT_INLAND_LINE_MODEL).strip().lower()
+    return val if val in _INLAND_LINE_MODEL_SPECS else DEFAULT_INLAND_LINE_MODEL
 
 
 def _shift_bool(mask: MaskBool, dx: int, dy: int) -> MaskBool:
@@ -402,6 +417,13 @@ class InlandSegResult:
 class InlandSegmenterAI:
     """Thread-safe MobileNetV2-FPN unified route & water segmenter (`bg / white_line / inland_water / tilled_soil`)."""
 
+    @classmethod
+    def for_model(
+        cls, model: str, *, prefer_ort: bool = True, use_dml: bool | None = None,
+    ) -> InlandSegmenterAI:
+        path, width, height = _INLAND_LINE_MODEL_SPECS[normalize_inland_line_model(model)]
+        return cls(path, input_w=width, input_h=height, prefer_ort=prefer_ort, use_dml=use_dml)
+
     def __init__(
         self,
         model_path: Path = INLAND_SEG_MODEL_PATH,
@@ -518,8 +540,15 @@ class InlandSegmenterAI:
         )
 
 
-_INLAND_SEGMENTERS: dict[bool, InlandSegmenterAI | None] = {}
+_INLAND_SEGMENTERS: dict[str, dict[bool, InlandSegmenterAI | None]] = {}
 
 
-def get_inland_segmenter(*, use_dml: bool | None = None) -> InlandSegmenterAI | None:
-    return _get_model(_INLAND_SEGMENTERS, lambda dml: InlandSegmenterAI(use_dml=dml), use_dml=use_dml)
+def get_inland_segmenter(
+    model: str = DEFAULT_INLAND_LINE_MODEL, *, use_dml: bool | None = None,
+) -> InlandSegmenterAI | None:
+    key = normalize_inland_line_model(model)
+    return _get_model(
+        _INLAND_SEGMENTERS.setdefault(key, {}),
+        lambda dml: InlandSegmenterAI.for_model(key, use_dml=dml),
+        use_dml=use_dml,
+    )

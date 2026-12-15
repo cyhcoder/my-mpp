@@ -25,6 +25,7 @@ import threading
 
 import numpy as np
 from maapetit.agent.img_types import F32Array, Frame
+from maapetit.agent.model_metrics import ColdOnce, run_with_metrics
 
 
 _LOG = logging.getLogger(__name__)
@@ -127,6 +128,10 @@ def find_onnxruntime_dll(explicit_path: str | Path | None = None) -> Path | None
         for directory in directories:
             candidates.extend(directory / name for name in names)
 
+    if sys.platform == "darwin" and explicit_path is None:
+        # MaaFramework v5.14.2 ships libonnxruntime.1.19.2.dylib.
+        for directory in dict.fromkeys(path.parent for path in candidates):
+            candidates.extend(sorted(directory.glob("libonnxruntime.*.dylib")))
     seen: set[str] = set()
     for path in candidates:
         # Windows 路径大小写不敏感；Linux/macOS 必须保持区分大小写的真实文件名。
@@ -308,6 +313,13 @@ class _OrtRuntime:
                 ctypes.c_char_p,
                 ctypes.c_char_p,
             )
+            self.AppendExecutionProvider_CoreML = None
+            if sys.platform == "darwin":
+                coreml_fn = getattr(self._lib, "OrtSessionOptionsAppendExecutionProvider_CoreML", None)
+                if coreml_fn is not None:
+                    coreml_fn.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+                    coreml_fn.restype = ctypes.c_void_p
+                    self.AppendExecutionProvider_CoreML = coreml_fn
 
             # Create process-wide OrtEnv, default allocator, and CPU memory info.
             env_ptr = ctypes.c_void_p(0)
@@ -375,19 +387,29 @@ class OrtCtypesSession:
         allow_spinning: bool = False,
         warmup_shape: tuple[int, ...] | None = None,
         use_dml: bool | None = None,
+        use_coreml: bool = False,
+        model_id: str = "unattributed",
     ) -> None:
         if not model_bytes:
             raise ValueError("model_bytes must be non-empty")
+        self.model_id = model_id
+        self._cold = ColdOnce()
         self._rt = runtime
         self._lock = threading.Lock()
         self._session = ctypes.c_void_p(0)
         self._closed = False
+        self.execution_provider = "CPUExecutionProvider"
 
-        self.backend_device: str = "cpu"  # [gpu patch] "cpu" 或 "dml:<设备号>"
-        # [gpu patch] 候选顺序：DirectML（按设备号逐个探测）→ CPU（最后兜底）
+        self.backend_device: str = "cpu"  # [gpu patch] "cpu", "coreml", 或 "dml:<设备号>"
+        # 候选顺序：macOS CoreML（如启用）→ Windows DirectML（按设备号逐个探测）→ CPU（最后兜底）
+        coreml_requested = bool(use_coreml and runtime.AppendExecutionProvider_CoreML is not None)
         dml_requested = use_dml is not False and _dml_enabled()
         dml_devices = _dml_device_candidates() if dml_requested else []
-        attempts: list[int | None] = [*dml_devices, None]
+        attempts: list[int | str | None] = []
+        if coreml_requested:
+            attempts.append("coreml")
+        attempts.extend(dml_devices)
+        attempts.append(None)
         buf = (ctypes.c_ubyte * len(model_bytes)).from_buffer_copy(model_bytes)
         tried_dml: list[int] = []
         created = False
@@ -404,7 +426,14 @@ class OrtCtypesSession:
                 spin_val = b"1" if allow_spinning else b"0"
                 runtime.check_status(runtime.AddSessionConfigEntry(opts, b"session.intra_op.allow_spinning", spin_val))
                 runtime.check_status(runtime.AddSessionConfigEntry(opts, b"session.inter_op.allow_spinning", spin_val))
-                if dev is not None:
+                if dev == "coreml":
+                    assert runtime.AppendExecutionProvider_CoreML is not None
+                    try:
+                        runtime.check_status(runtime.AppendExecutionProvider_CoreML(opts, 0))
+                    except Exception as exc:
+                        last_error = exc
+                        continue
+                elif isinstance(dev, int):
                     tried_dml.append(int(dev))
                     if not _append_dml(runtime, opts, int(dev)):
                         continue
@@ -429,7 +458,15 @@ class OrtCtypesSession:
                 if not sess_ptr.value:
                     continue
                 self._session = sess_ptr
-                self.backend_device = f"dml:{int(dev)}" if dev is not None else "cpu"
+                if dev == "coreml":
+                    self.backend_device = "coreml"
+                    self.execution_provider = "CoreMLExecutionProvider"
+                elif isinstance(dev, int):
+                    self.backend_device = f"dml:{int(dev)}"
+                    self.execution_provider = "DmlExecutionProvider"
+                else:
+                    self.backend_device = "cpu"
+                    self.execution_provider = "CPUExecutionProvider"
                 created = True
                 break
             finally:
@@ -464,7 +501,7 @@ class OrtCtypesSession:
             try:
                 import numpy as _np
 
-                self.run(_np.zeros(tuple(int(v) for v in warmup_shape), dtype=_np.float32))
+                self.run(_np.zeros(tuple(int(v) for v in warmup_shape), dtype=_np.float32), record=False)
             except Exception as exc:
                 _LOG.warning("DirectML 首次推理失败，释放会话并回退 CPU: %s", exc)
                 try:
@@ -474,6 +511,7 @@ class OrtCtypesSession:
                 self._session = ctypes.c_void_p(0)
                 self._closed = False
                 self.backend_device = "cpu"
+                self._cold.reset()
                 opts = ctypes.c_void_p(0)
                 try:
                     runtime.check_status(runtime.CreateSessionOptions(ctypes.byref(opts)))
@@ -547,7 +585,15 @@ class OrtCtypesSession:
             if name_ptr.value:
                 self._rt.check_status(self._rt.AllocatorFree(self._rt.allocator, name_ptr))
 
-    def run(self, blob: Frame) -> F32Array:
+    def run(self, blob: Frame, *, record: bool = True) -> F32Array:
+        """Run inference, optionally recording one bounded timing attempt."""
+        cold = self._cold.consume()
+        if not record:
+            return self._run_impl(blob)
+        backend = f"ort:{self.backend_device}"
+        return run_with_metrics(self.model_id, backend, lambda: self._run_impl(blob), cold=cold)
+
+    def _run_impl(self, blob: Frame) -> F32Array:
         """Execute float32 inference on a contiguous NCHW blob and return a float32 ndarray."""
         arr = np.ascontiguousarray(blob, dtype=np.float32)
         dims = (ctypes.c_int64 * arr.ndim)(*arr.shape)
@@ -687,6 +733,21 @@ def get_ort_runtime(dll_path: str | Path | None = None) -> _OrtRuntime | None:
     return _RUNTIME_INSTANCE
 
 
+def _default_intra_op_threads() -> int:
+    """Choose a balanced default intra-op thread count without E-core contention on macOS."""
+    if sys.platform == "darwin":
+        cpus = os.cpu_count() or 4
+        return min(6, max(4, cpus - 2))
+    return 0
+
+
+def _default_use_coreml() -> bool:
+    """Use Apple CoreML EP on macOS by default so ONNX vision runs on ANE/GPU without starving Wine CPU."""
+    if sys.platform != "darwin":
+        return False
+    return os.environ.get("MAAPETIT_ORT_DISABLE_COREML", "").strip().lower() not in ("1", "true", "yes")
+
+
 def create_ort_session(
     model_bytes: bytes,
     *,
@@ -696,20 +757,26 @@ def create_ort_session(
     allow_spinning: bool = False,
     warmup_shape: tuple[int, ...] | None = None,
     use_dml: bool | None = None,
+    use_coreml: bool | None = None,
+    model_id: str = "unattributed",
 ) -> OrtCtypesSession | None:
     """Create an `OrtCtypesSession` from in-memory ONNX bytes, returning `None` on any failure."""
     rt = get_ort_runtime(dll_path=dll_path)
     if rt is None:
         return None
+    effective_threads = intra_op_threads if intra_op_threads > 0 else _default_intra_op_threads()
+    want_coreml = _default_use_coreml() if use_coreml is None else bool(use_coreml)
     try:
         return OrtCtypesSession(
             rt,
             model_bytes,
-            intra_op_threads=intra_op_threads,
+            intra_op_threads=effective_threads,
             inter_op_threads=inter_op_threads,
             allow_spinning=allow_spinning,
             warmup_shape=warmup_shape,
             use_dml=use_dml,
+            use_coreml=want_coreml,
+            model_id=model_id,
         )
     except Exception as exc:
         _LOG.debug("Failed to create ONNX Runtime session (falling back to cv2.dnn): %s", exc)

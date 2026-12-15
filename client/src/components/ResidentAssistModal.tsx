@@ -164,7 +164,9 @@ export function ResidentAssistModal({
     }
     const store = useAppStore.getState();
     const hasAny = explorationFeatures.some(({ key }) => !!store.explorationSettings[key]);
-    if (!hasAny) return;
+    if (!hasAny) {
+      handleResetDefaults();
+    }
     setExplorationEnabled(true);
   };
 
@@ -255,18 +257,15 @@ export function ResidentAssistModal({
           <kbd className="mp-kbd">{hotkeyLabel}</kbd>
         </span>
         <label
-          className={clsx(
-            'relative flex cursor-pointer items-center gap-2 text-[13px] font-medium text-text-primary whitespace-nowrap',
-            selectedCount === 0 && !assistEnabled && 'opacity-50 cursor-not-allowed',
-          )}
+          className="relative flex cursor-pointer items-center gap-2 text-[13px] font-medium text-text-primary whitespace-nowrap"
           title={t('residentAssist.masterTooltip')}
         >
           <span>{t('residentAssist.masterSwitchLabel')}</span>
           <input
             type="checkbox"
             role="switch"
+            data-testid="resident-assist-master-input"
             className="peer sr-only"
-            disabled={selectedCount === 0 && !assistEnabled}
             checked={assistEnabled}
             onChange={(event) => handleToggleMaster(event.target.checked)}
           />

@@ -288,6 +288,7 @@
       "auto_eat": true,
       "target_quality": "all",
       "cast_strategy": "center_recheck",
+      "line_model": "v6",
       "route_end_mode": "turnaround",
       "enable_sprint": true,
       "sunrise": "07:00",
@@ -403,5 +404,15 @@
       "laps": 1
     },
     "timeout": 1200000
+  },
+  "MaaPetit_MacOSHost": {
+    "recognition": "DirectHit",
+    "action": "DoNothing",
+    "custom_action_param": {
+      "provider": "macgacha",
+      "app": "",
+      "game_id": "",
+      "data_dir": ""
+    }
   }
 }

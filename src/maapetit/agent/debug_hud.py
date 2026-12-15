@@ -26,6 +26,7 @@ from threading import Lock
 import time
 from typing import Any
 
+from maapetit.agent.runtime_paths import data_directory
 from maapetit.paths import app_root
 
 SCHEMA_VERSION = 1
@@ -33,6 +34,7 @@ ENDPOINT_FILENAME = "debug_hud_endpoint.json"
 _ENDPOINT_RECHECK_S = 1.0
 _DEFAULT_MIN_INTERVAL_S = 0.07
 _MAX_UDP_BYTES = 7500
+MAX_LOG_MESSAGE_CHARS = 1200
 
 _LOCK = Lock()
 _SOCK: socket.socket | None = None
@@ -43,7 +45,7 @@ _SEQ = 0
 
 
 def endpoint_path(root: Path | None = None) -> Path:
-    base = Path(root) if root is not None else app_root()
+    base = Path(root) if root is not None else data_directory(app_root())
     return base / "debug" / ENDPOINT_FILENAME
 
 
@@ -412,7 +414,7 @@ def emit_log(
             "action": str(action or (session.action if session is not None else "") or ""),
             "level": str(level or ("detail" if detail else "agent")),
             "detail": bool(detail),
-            "message": clean[:600],
+            "message": clean[:MAX_LOG_MESSAGE_CHARS],
         }
         return _send_packet(payload, root=eff_root)
     except Exception:

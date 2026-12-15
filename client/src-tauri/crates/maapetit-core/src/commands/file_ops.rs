@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use super::utils::{get_app_data_dir, get_exe_directory, maa_library_filename, normalize_path};
+use maapetit_storage::{get_app_data_dir, get_exe_directory, normalize_path};
+use maapetit_maa::maa_library_filename;
+
+pub mod feedback;
 
 /// 导出 zip 的大小上限（字节）。GitHub issue 附件上限为 25 MB，余量用于导出时仍在增长的日志。
 const MAX_ARCHIVE_BYTES: u64 = 24_500_000;
@@ -383,7 +386,7 @@ impl<W: Write + Seek> BudgetedZip<W> {
             if has_extension(path, &["png"]) {
                 let sanitized = std::fs::read(path)
                     .map_err(|error| error.to_string())
-                    .and_then(|bytes| super::diagnostic_images::sanitize_png(&bytes));
+                    .and_then(|bytes| maapetit_telemetry::sanitize_png(&bytes));
                 match sanitized {
                     Ok(bytes) if bytes.len() as u64 > available => {
                         return AddOutcome::TooLarge {
@@ -751,9 +754,14 @@ fn clear_dir_contents(dir: &Path) -> u64 {
 }
 
 /// 递归删除 `dir` 及其所有子目录下的 .log 文件，返回删除数量。
-/// `exclude_file_name` 匹配的文件名会被跳过（当前会话正在写入的日志）。
+/// `exclude_file_name` 匹配的文件名会被跳过（当前会话正在写入的日志）；
+/// `preserve_root_maafw_log` 为 true 时额外保留根目录刚重新打开的 `maafw.log`（仅删除轮转出的 `maafw.bak.*.log` 等）。
 /// 只删文件不回收空目录，避免改动既有目录结构。
-fn remove_log_files_recursively(dir: &Path, exclude_file_name: Option<&str>) -> u64 {
+fn remove_log_files_recursively(
+    dir: &Path,
+    exclude_file_name: Option<&str>,
+    preserve_root_maafw_log: bool,
+) -> u64 {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
@@ -767,8 +775,11 @@ fn remove_log_files_recursively(dir: &Path, exclude_file_name: Option<&str>) -> 
         let path = entry.path();
 
         if path.is_dir() {
-            deleted =
-                deleted.saturating_add(remove_log_files_recursively(&path, exclude_file_name));
+            deleted = deleted.saturating_add(remove_log_files_recursively(
+                &path,
+                exclude_file_name,
+                false,
+            ));
             continue;
         }
 
@@ -783,6 +794,7 @@ fn remove_log_files_recursively(dir: &Path, exclude_file_name: Option<&str>) -> 
         let lower = name.to_ascii_lowercase();
         if (!lower.ends_with(".log") && !lower.ends_with(".dmp"))
             || exclude_file_name == Some(name)
+            || (preserve_root_maafw_log && lower == "maafw.log")
         {
             continue;
         }
@@ -796,10 +808,8 @@ fn remove_log_files_recursively(dir: &Path, exclude_file_name: Option<&str>) -> 
     deleted
 }
 
-/// `clear_log_files` 的可测核心，接收具体目录而不依赖应用数据目录。
-fn clear_log_dirs(debug_dir: &Path, exports_dir: &Path, exclude_file_name: Option<&str>) -> u64 {
-    let mut deleted = remove_log_files_recursively(debug_dir, exclude_file_name);
-
+fn clear_debug_artifact_subdirs(debug_dir: &Path) -> u64 {
+    let mut deleted = 0_u64;
     for dir_name in DEBUG_ARTIFACT_DIRS {
         let artifact_dir = debug_dir.join(dir_name);
         if !artifact_dir.is_dir() {
@@ -807,14 +817,6 @@ fn clear_log_dirs(debug_dir: &Path, exports_dir: &Path, exclude_file_name: Optio
         }
         deleted = deleted.saturating_add(clear_dir_contents(&artifact_dir));
     }
-
-    if exports_dir.is_dir() {
-        deleted = deleted.saturating_add(clear_dir_contents(exports_dir));
-    }
-
-    super::storage_cleanup::remove_empty_subdirs(debug_dir);
-    super::storage_cleanup::remove_empty_subdirs(exports_dir);
-
     deleted
 }
 
@@ -823,7 +825,7 @@ fn clear_log_dirs(debug_dir: &Path, exports_dir: &Path, exclude_file_name: Optio
 /// 日志导出产物（保留目录本身）。
 /// 可选择排除一个当前正在使用的日志文件。返回删除的文件与产物总数。
 pub fn clear_log_files(
-    state: &super::types::MaaState,
+    state: &maapetit_maa::MaaState,
     exclude_file_name: Option<String>,
     confirmed: bool,
 ) -> Result<u64, String> {
@@ -832,15 +834,27 @@ pub fn clear_log_files(
     }
     let data_dir = get_app_data_dir()?;
     let debug_dir = data_dir.join(DEBUG_DIR);
-    // 先将主进程当前打开的 debug/maafw.log 轮转为 .bak 以释放 Windows 文件句柄，确保手动清空后能真正释放空间。
-    super::storage_cleanup::rotate_active_maafw_log_if_oversized(state, &debug_dir, 1);
+    let exports_dir = data_dir.join(DEBUG_EXPORTS_DIR);
 
     let _cleanup_guard = super::storage_cleanup::lock_log_cleanup();
-    let mut deleted = clear_log_dirs(
+    // 1. 先清理 debug/ 下的产物子目录与空目录，避免后续 configure_logging(debug_dir)
+    //    在 MaaFramework 后台 detached 线程遍历 debug/ 时因目录消失而触发 SIGABRT。
+    let mut deleted = clear_debug_artifact_subdirs(&debug_dir);
+    super::storage_cleanup::remove_empty_subdirs(&debug_dir);
+
+    // 2. 轮转主进程当前打开的 debug/maafw.log -> maafw.bak.*.log 并重新打开新文件，
+    //    随后仅删除常规 .log/.dmp 文件（不再删除 debug/ 下的子目录）。
+    let rotated = super::storage_cleanup::rotate_active_maafw_log_if_oversized(state, &debug_dir, 1);
+    deleted = deleted.saturating_add(remove_log_files_recursively(
         &debug_dir,
-        &data_dir.join(DEBUG_EXPORTS_DIR),
         exclude_file_name.as_deref(),
-    );
+        rotated,
+    ));
+
+    if exports_dir.is_dir() {
+        deleted = deleted.saturating_add(clear_dir_contents(&exports_dir));
+        super::storage_cleanup::remove_empty_subdirs(&exports_dir);
+    }
     let task_logs = data_dir.join("logs");
     if task_logs.is_dir() && !task_logs.is_symlink() {
         deleted = deleted.saturating_add(clear_dir_contents(&task_logs));
@@ -852,7 +866,7 @@ pub fn clear_log_files(
 /// Retention applies to individual files; directory timestamps do not expire newer reports.
 /// `retention_days == 0` skips age-based expiry while still enforcing per-directory size budgets.
 pub async fn cleanup_expired_logs(
-    state: Arc<super::types::MaaState>,
+    state: Arc<maapetit_maa::MaaState>,
     retention_days: u32,
     exclude_file_name: Option<String>,
 ) -> Result<u64, String> {
@@ -862,16 +876,17 @@ pub async fn cleanup_expired_logs(
     let data_dir = get_app_data_dir()?;
     tokio::task::spawn_blocking(move || {
         let debug_dir = data_dir.join(DEBUG_DIR);
-        super::storage_cleanup::rotate_active_maafw_log_if_oversized(
+        let rotated = super::storage_cleanup::rotate_active_maafw_log_if_oversized(
             &state,
             &debug_dir,
             super::storage_cleanup::ACTIVE_MAAFW_LOG_ROTATE_BYTES,
         );
-        super::storage_cleanup::cleanup_logs_with_policy_at(
+        super::storage_cleanup::cleanup_logs_with_policy_with_options(
             &data_dir,
             retention_days,
             exclude_file_name.as_deref(),
             std::time::SystemTime::now(),
+            !rotated,
         )
         .deleted_files
     })

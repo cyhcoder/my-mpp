@@ -110,6 +110,7 @@ class TestPondModelDevices(unittest.TestCase):
     def setUp(self):
         self.session = SimpleNamespace(directml_enabled=True)
         self.enterContext(patch.object(task_control, "active_session", return_value=self.session))
+        self.enterContext(patch.object(ort_ctypes, "sys", SimpleNamespace(platform="win32")))
         self.enterContext(patch.object(ort_ctypes, "os", SimpleNamespace(environ={})))
         self.enterContext(patch.object(ort_ctypes, "_BACKEND_LOGGED", set()))
         self.enterContext(patch.object(ort_ctypes, "_DML_FATAL", {"reason": None}))
@@ -156,6 +157,17 @@ class TestPondModelDevices(unittest.TestCase):
         self.assertIs(fish(use_dml=True), gpu_fish)
         self.assertIs(water(), gpu_water)
         self.assertEqual(self.runtime.CreateSessionFromArray.call_count, 4)
+
+    def test_line_model_and_device_are_independent_cache_keys(self):
+        get = inland_ai.get_inland_segmenter
+        v4, v6 = get("v4"), get("v6")
+        self.assertIsNot(v4, v6)
+        self.assertIs(get("V4"), v4)
+        self.assertEqual((v4.input_w, v4.input_h), (320, 192))
+        self.assertEqual((v6.input_w, v6.input_h), (480, 288))
+        cpu = get("v4", use_dml=False)
+        self.assertEqual((cpu.model_path, cpu.device), (v4.model_path, "cpu"))
+        self.assertEqual(v4.device, "dml:2")
 
     def test_concurrent_requests_only_load_each_backend_once(self):
         with ThreadPoolExecutor(max_workers=4) as pool:

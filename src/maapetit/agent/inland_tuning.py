@@ -16,7 +16,7 @@ import cv2
 from maapetit.agent import ort_ctypes
 from maapetit.agent.coastal_ai import FishDetectorAI, get_fish_detector
 from maapetit.agent.img_types import Frame
-from maapetit.agent.inland_ai import InlandSegmenterAI, get_inland_segmenter
+from maapetit.agent.inland_ai import INLAND_SEG_V4_MODEL_PATH, InlandSegmenterAI, get_inland_segmenter
 from maapetit.agent.inland_inference import PondInference
 from maapetit.agent.inland_store import PondStore
 from maapetit.agent.navigation.models import NavigationError
@@ -136,7 +136,10 @@ def choose_pond_plan(
         if water.device.startswith("dml:") and (not saved or saved["water_cpu"]):
             if interrupted():
                 return default
-            cpu_water = get_inland_segmenter(use_dml=False)
+            if getattr(water, "model_path", None) == INLAND_SEG_V4_MODEL_PATH:
+                cpu_water = get_inland_segmenter("v4", use_dml=False)
+            else:
+                cpu_water = get_inland_segmenter(use_dml=False)
             if cpu_water is None or cpu_water.device != "cpu":
                 return default
             water = cpu_water
