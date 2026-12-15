@@ -32,6 +32,7 @@ class Observation:
     offset: float
     reach: float
     bank: Bank | None
+    rear: int = 0
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,7 @@ class PatrolGuide:
         self._strategy_since = 0.0
         self.phase = Phase.LOCALIZING
         self.route: RouteMemory | None = None
+        self._recovering_loop = False
         self.anticipating = False
         self.history: deque[Observation] = deque(maxlen=48)
         self.events: deque[float] = deque(maxlen=8)
@@ -65,8 +67,9 @@ class PatrolGuide:
         self.stable_since: float | None = None
         self.stable_s = 0.0
         self.end_votes = 0
+        self._last_end_vote = float("-inf")
         self.near_end = False
-        self.return_trial = False
+        self.return_trial: Observation | None = None
         self.streak = self.losses = self.successes = 0
         self.recovery_s = 0.0
         self.turn_sign = 0
@@ -84,16 +87,22 @@ class PatrolGuide:
     def searching(self) -> bool:
         return self.started is not None
 
-    def interrupt(self) -> None:
-        # A changed input generation invalidates screen geometry, not the budget.
+    def _interrupt_route(self) -> None:
         if self.route:
+            # Keep the loop veto through re-localisation, never the old heading or bank.
+            self._recovering_loop |= self.route.matched
             self.route.interrupt()
+
+    def interrupt(self) -> None:
+        # Focus changes and successful U-turns invalidate screen geometry, not the budget.
+        self._interrupt_route()
         self.anticipating = False
         self.scene = self.preferred = ""
         self.history.clear()
         self.reference = self.checkpoint = self.last_bank = None
         self.approach = ()
-        self.return_trial = self.near_end = False
+        self.return_trial = None
+        self.near_end = False
         self.end_votes = 0
         self.arm = 0
         self.candidate = None
@@ -119,6 +128,9 @@ class PatrolGuide:
             return 1 if last.bearing > 0 else -1
         return 0
 
+    def note_catch(self) -> None:
+        self.streak = 0
+
     def leave_line(self) -> None:
         self.checkpoint = self.history[-1] if self.history else None
         self.stable_since = None
@@ -129,7 +141,7 @@ class PatrolGuide:
     def return_to_line(self, keys: tuple[str, ...]) -> None:
         self.phase = Phase.RETURN
         self.approach = keys
-        self.return_trial = False
+        self.return_trial = None
         self.returns += 1
 
     def begin(self, now: float, reason: str) -> None:
@@ -143,7 +155,7 @@ class PatrolGuide:
         self.reference = None
         if len(banks) >= 2 and abs(sum(b.side for b in banks)) == len(banks):
             self.reference = Bank(banks[-1].side, median(b.gap for b in banks), 0.0)
-        if self.approach and self.checkpoint:
+        if self.checkpoint and (self.approach or reason == "return"):
             self.reference = self.checkpoint.bank
         self.end_votes = 0
         self.near_end = bool(reason == "missing" and last and last.reach < 220 and last.offset <= 65
@@ -162,7 +174,9 @@ class PatrolGuide:
             self.preferred = self.route.preference(self.scene)
             if not self.reference and self.route.matched and self.route.direction:
                 self.reference = Bank(self.route.direction, self.route.gap, 0.0)
-            self.route.interrupt()
+        self._interrupt_route()
+        if self._recovering_loop:
+            self.near_end = False
         self.anticipating = False
         self.started = self._strategy_since = now
         self.reason = reason
@@ -201,6 +215,8 @@ class PatrolGuide:
         self, plan: LineContour2DPlan, now: float, *, walking: bool, bank: Bank | None = None,
     ) -> Decision:
         last = self.recent(now)
+        obs = Observation(now, plan.bearing_deg, plan.preview_bearing_deg, plan.dist_to_line_px,
+                          plan.reach_px, bank, plan.rear_px)
         parallel = (
             plan.found and plan.dist_to_line_px > 110
             and plan.seed_xy[1] - plan.preview_xy[1] > 3 * abs(plan.preview_xy[0] - plan.seed_xy[0])
@@ -214,11 +230,12 @@ class PatrolGuide:
                         or (origin and abs(plan.bearing_deg - origin.bearing) > 42)):
                     self.begin(now, "return")
                 elif not self.return_trial or not walking:
-                    self.return_trial = True
+                    self.return_trial = obs
                     self.phase = Phase.RETURN
                     return Decision()  # Centered live line: one walking check before new fish.
                 else:
                     self.return_successes += 1
+                    self.return_trial = None
                     self.approach = ()
                     self.checkpoint = None
             elif not plan.found and not plan.at_dead_end:
@@ -227,12 +244,11 @@ class PatrolGuide:
                 self.begin(now, "parallel")
             elif plan.found and not plan.at_dead_end and 0 < plan.mask_px < 600 and plan.reach_px < 130:
                 self.begin(now, "fragment")
-            elif plan.at_dead_end and last and walking and now - last.time < 0.45:
-                # A whole straight or an inside bend cannot end within one normal scan.
-                expected_bend = self.route and self.route.matched and last.preview * self.route.direction >= 18
-                if last.reach > 300 or expected_bend:
-                    self.begin(now, "abrupt_end")
-        obs = Observation(now, plan.bearing_deg, plan.preview_bearing_deg, plan.dist_to_line_px, plan.reach_px, bank)
+            elif plan.at_dead_end and (
+                self._recovering_loop or (self.route and self.route.matched)
+                or (last and walking and now - last.time < 0.45 and last.reach > 300)
+            ):
+                self.begin(now, "abrupt_end")
         if self.searching:
             result = self._recover(plan, obs, parallel, walking=walking)
             if self.searching:
@@ -245,6 +261,7 @@ class PatrolGuide:
             self.stable_since = now
             if self.stable_s >= 10:
                 self.streak = 0
+                self._recovering_loop = False
         else:
             self.stable_since = None
         if plan.found and not plan.at_dead_end and plan.mask_px >= 600 and obs.offset <= 100 and obs.reach >= 130:
@@ -256,6 +273,7 @@ class PatrolGuide:
         assert self.started is not None
         if self.approach:
             self.return_successes += 1
+            self.return_trial = None
             self.approach = ()
             self.checkpoint = None
         self._record(now, True)
@@ -292,12 +310,30 @@ class PatrolGuide:
         )
         # On a short open leg the second trial step can reach the actual end.
         # Hand a shrinking, centered ribbon back to the normal multi-frame end guard.
-        reached_end = (self.trial >= 2 and self.candidate is not None and self.candidate.reach < 200
+        reached_end = (not self._recovering_loop and self.trial >= 2
+                       and self.candidate is not None and self.candidate.reach < 200
                        and self.candidate.offset <= 65 and plan.at_dead_end and plan.rear_px >= 900
                        and same_side and not self.turn_sign)
+        # A quick return may walk off a short straight in one step. Only that
+        # walking frame can start a rear-only vote; recheck from rest without steering.
+        step = self.return_trial
+        rear_only = (
+            step is not None and self.near_end and self.checkpoint is not None
+            and max(abs(self.checkpoint.bearing), abs(step.bearing)) < 25
+            and max(abs(self.checkpoint.preview), abs(step.preview)) < 18
+            and step.reach < 200 and step.offset <= 65 and step.rear >= 900
+            and (self._last_end_vote < obs.time <= self._last_end_vote + 0.6 if self.end_votes
+                 else walking and step.time < obs.time <= step.time + 0.6)
+            and not plan.found and plan.at_dead_end and plan.mask_px >= 600
+            and plan.rear_px >= 0.75 * max(plan.mask_px, step.rear)
+            and (not bank or all(not b or bank.side == b.side for b in (step.bank, self.last_bank)))
+        )
+        if not rear_only:
+            self.return_trial = None
         if (self.near_end and plan.at_dead_end and plan.rear_px >= 900 and same_side and not self.yaw_cost
-                and (not self.approach or (plan.found and obs.offset <= 65 and abs(obs.bearing) < 30))):
+                and (not self.approach or rear_only or (plan.found and obs.offset <= 65 and abs(obs.bearing) < 30))):
             self.end_votes += 1
+            self._last_end_vote = obs.time
             if self.end_votes >= 3:
                 return self._verified(obs.time)
         else:

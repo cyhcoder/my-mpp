@@ -1568,6 +1568,33 @@ class InlandControlTests(unittest.TestCase):
                 self.assertFalse(hold.call_args.args[1])
                 self.assertEqual(result.status, "cancelled")
 
+    def test_pond_flick_discards_remaining_chunks_after_focus_change(self) -> None:
+        self.world.generation = 0
+        fish = _shadow(875, 405)
+        ring = CastReticle("miss", 575, 405, 0.9, 0.4, 8, 50)
+
+        def pause_after_first_move(seconds):
+            clock.sleep(seconds)
+            if move.called:
+                self.world.generation = 1
+
+        with (
+            _patrol_clock(self.world) as clock,
+            patch.object(self.world, "sleep", side_effect=pause_after_first_move),
+            patch.object(self.world, "capture", return_value=self.frame),
+            patch("maapetit.agent.fishing_vision.set_left_hold", return_value=True) as hold,
+            patch("maapetit.agent.navigation.controller.relative_camera", return_value=True) as move,
+            patch("maapetit.agent.coastal_vision.detect_runtime_reticle", return_value=ring),
+        ):
+            result = aim_and_cast_reticle(
+                self.world, self.world, _DummyCoastalVision(), _DummyFishingVision(),
+                initial_target=fish, fish_detector=lambda _: [fish], direct_first_move=True,
+                verify_fish_before_release=True, approach_tuning=ilf._INLAND_AIM_TUNING,
+            )
+        self.assertEqual(result.cancel_reason, "input_interrupted")
+        self.assertEqual(move.call_count, 1)
+        self.assertFalse(hold.call_args.args[1])
+
     def test_pond_steering_brakes_on_reversal_and_preserves_near_and_vertical_limits(self) -> None:
         from maapetit.agent.coastal_vision import _ReticleServo, _split_reticle_move
 
@@ -1607,6 +1634,70 @@ class InlandControlTests(unittest.TestCase):
                 save.assert_called_once()
             self.assertEqual(tracker.reticle_gain, (4.0, 4.0))
             self.assertIsNone(profile.x)
+
+    def _capture_reused_frame(self) -> np.ndarray:
+        self.frame[0, 0, 0] += 1
+        return self.frame
+
+    def test_pond_aim_keeps_live_target_frame_when_capture_reuses_buffer(self) -> None:
+        start = CastReticle("miss", 640, 400, 0.9, 0.4, 8, 50)
+        hit = CastReticle("hit", 850, 400, 0.95, 0.97, 0, 195)
+        for direct in (False, True):
+            rings = iter([start])
+            self.frame[0, 0, 0] = 0
+
+            def detect(frame):
+                return [_shadow(850 + 3 * int(frame[0, 0, 0]), 400)]
+
+            with (
+                self.subTest(direct=direct), _patrol_clock(self.world) as clock,
+                patch.object(self.world, "sleep", side_effect=clock.sleep),
+                patch.object(self.world, "capture", side_effect=self._capture_reused_frame),
+                patch("maapetit.agent.fishing_vision.set_left_hold", return_value=True),
+                patch("maapetit.agent.navigation.controller.relative_camera", return_value=True),
+                patch("maapetit.agent.coastal_vision.detect_runtime_reticle",
+                      side_effect=lambda *_a, **_kw: next(rings, hit)),
+            ):
+                result = aim_and_cast_reticle(
+                    self.world, self.world, _DummyCoastalVision(), _DummyFishingVision(),
+                    initial_target=_shadow(850, 400), fish_detector=detect, direct_first_move=direct,
+                    verify_fish_before_release=True, approach_tuning=ilf._INLAND_AIM_TUNING,
+                    initial_evidence_frame=self.frame,
+                )
+                self.assertEqual(result.status, "hit_cast")
+                self.assertTrue(result.target_live_synced)
+                expected = 4 if direct else 3
+                self.assertEqual(result.target_box, _shadow(850 + 3 * expected, 400).box)
+                self.world.capture()
+                self.assertEqual(result.aim_frame[0, 0, 0], expected)
+
+    def test_pond_pull_keeps_live_target_frame_when_capture_reuses_buffer(self) -> None:
+        moved = _shadow(870, 400)
+        start = CastReticle("miss", 640, 400, 0.9, 0.4, 8, 50)
+        hit = CastReticle("hit", 870, 400, 0.95, 0.97, 0, 195)
+        red = CastReticle("red", 640, 440, 0.9, 0.4, 8, 50)
+        for verify in (True, False):
+            self.frame[0, 0, 0] = 0
+            with (
+                self.subTest(verify=verify), _patrol_clock(self.world) as clock,
+                patch.object(self.world, "sleep", side_effect=clock.sleep),
+                patch.object(self.world, "capture", side_effect=self._capture_reused_frame),
+                patch("maapetit.agent.fishing_vision.set_left_hold", return_value=True),
+                patch("maapetit.agent.navigation.controller.relative_camera", return_value=True),
+                patch("maapetit.agent.coastal_vision.detect_runtime_reticle", side_effect=[start, hit, red]),
+            ):
+                # Time out after the first scan. Pull and settle captures no longer track the fish.
+                result = aim_and_cast_reticle(
+                    self.world, self.world, _DummyCoastalVision(), _DummyFishingVision(),
+                    initial_target=_shadow(850, 400), fish_detector=lambda _: [moved],
+                    timeout_s=0.01, cancel_direction="down", verify_fish_before_release=verify,
+                    approach_tuning=ilf._INLAND_AIM_TUNING, initial_evidence_frame=self.frame,
+                )
+                self.assertEqual(result.status, "cancelled" if verify else "hit_cast")
+                self.assertTrue(result.target_live_synced)
+                self.assertEqual(result.target_box, moved.box)
+                self.assertGreater(result.frame[0, 0, 0], 1)
+                self.assertEqual(result.aim_frame[0, 0, 0], 1)
 
     def test_pond_solid_ring_on_target_stops_steering(self) -> None:
         target = _shadow(850, 400)
@@ -2987,10 +3078,14 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             self.assertLessEqual(attempts, 3, "unbounded failed inputs")
             return AimResult("cancelled", world.capture(), cancel_reason="input_interrupted")
 
+        vision = FakeFishingVision(tool_tab_ready=True, rod_action_ready=True,
+                                   tool_visible_fn=lambda _: True, rod_equipped_fn=lambda _: True)
         result = self._run_world(
             world, params={"no_catch_stop_minutes": 0, "max_grid_steps": 2, "approach_shore": False},
-            fish_detector_fn=lambda _: [_shadow(875, 405)], aim_side_effect=interrupted,
+            fish_detector_fn=lambda _: [_shadow(875, 405)], aim_side_effect=interrupted, fishing_vision=vision,
         )
+        self.assertEqual(attempts, 3)
+        self.assertFalse(world.forward_yaws)
         self.assertFalse(result.succeeded)
         self.assertFalse(world._active_key_codes)
         self.assertEqual(result.casts, 0)

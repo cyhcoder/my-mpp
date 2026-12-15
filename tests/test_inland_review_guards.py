@@ -16,6 +16,250 @@ from .test_inland_early_reel import FLOAT, Water
 from .test_inland_recovery import run_world, straight
 
 
+@pytest.mark.parametrize("persistent", [True, False])
+def test_conflicting_map_cue_stops_selection_until_safe_even_without_no_catch_timer(persistent):
+    world = straight()
+    raw = world.capture
+    scans = 0
+    obstructed = 0
+
+    def capture():
+        nonlocal obstructed
+        frame = raw()
+        if scans and (persistent or obstructed < 2):
+            obstructed += 1
+            frame[655:706, 102:1088] = (59, 64, 65)  # Map bar, but tool templates still say idle.
+        return frame
+
+    def fish(_):
+        nonlocal scans
+        scans += 1
+        assert scans <= 16, "same blocked target selected forever"
+        return [lake._shadow(875, 405)]
+
+    def aim(*args, **kwargs):
+        assert not persistent and obstructed >= 2
+        return lake.AimResult("hit_cast", world.capture())
+
+    with (lake._patrol_clock(world) as clock, patch.object(world, "sleep", side_effect=clock.sleep),
+          patch.object(world, "capture", side_effect=capture)):
+        result = run_world(world, idle_rod(), fish_detector_fn=fish, aim_side_effect=aim,
+                           reel_side_effect=lambda *a, **kw: lake.CastCaught(name="草鱼"),
+                           params={"no_catch_stop_minutes": 0, "max_grid_steps": 2, "max_catches": 1})
+    assert not world.forward_yaws and not world._active_key_codes and not world.swings
+    if persistent:
+        assert not result.succeeded and result.stop_reason == "overlay_blocked"
+        assert obstructed < 24 and not result.casts
+    else:
+        assert result.succeeded and result.catches == 1
+
+
+@pytest.mark.parametrize("stalled", [False, True])
+def test_failed_school_must_make_visual_progress_before_retry_even_after_cooldown(stalled):
+    world = straight()
+    raw, walk = world.capture, world.wait
+    scene = raw()
+    attempts = []
+    ordinary = lake._shadow(875, 405)
+
+    def advance(seconds, **kw):
+        clock.sleep(seconds)
+        if not stalled:
+            walk(seconds, **kw)
+
+    def capture():
+        if not stalled:
+            return raw()
+        # Animate the HUD over frozen ground; issuing W is not evidence of movement.
+        img = scene.copy()
+        img[0, 0, 0] = int(clock.perf_counter() * 100) % 255
+        return img
+
+    def aim(*args, **kwargs):
+        attempts.append(world.wy)
+        if len(attempts) > 2:
+            assert not stalled and world.wy < -0.1, "a key press alone must not unlock fishing"
+            return lake.AimResult("hit_cast", world.capture())
+        clock.sleep(0.4)
+        img = world.capture()
+        # A bad projection leaves the failed shadow outside the local cooldown.
+        return lake.AimResult("cancelled", img, cancel_reason="on_target_miss", aim_frame=img,
+                              target_box=lake._shadow(955, 405).box, target_live_synced=True)
+
+    with (lake._patrol_clock(world) as clock, patch.object(world, "sleep", side_effect=clock.sleep),
+          patch.object(world, "capture", side_effect=capture)):
+        world.wait.side_effect = advance
+        result = run_world(world, idle_rod(), params={"max_grid_steps": 45, "max_catches": 1,
+                                                     "no_catch_stop_minutes": 0}, fish_detector_fn=lambda _: [ordinary],
+                           inland_segmenter=SimpleNamespace(backend="test", segment=lambda *a, **kw: lake._right_bank(755)),
+                           aim_side_effect=aim, reel_side_effect=lambda *a, **kw: lake.CastCaught(name="草鱼"))
+    assert attempts[:2] == [0, 0] and not world._active_key_codes
+    if stalled:
+        assert not result.succeeded and result.stop_reason == "no_progress" and len(attempts) == 2
+    else:
+        assert result.succeeded and result.catches == 1 and len(attempts) == 3
+
+
+def test_interrupted_trim_requires_live_return_before_any_new_shore_pulse():
+    world = straight()
+    pulses = []
+    waiting_for_trim = False
+
+    def press(_world, keys, _duration):
+        nonlocal waiting_for_trim
+        pulses.append(keys)
+        assert len(pulses) == 1, "reselected the bank before returning to the line"
+        waiting_for_trim = True
+
+    def safe(_frame):
+        nonlocal waiting_for_trim
+        if waiting_for_trim:
+            waiting_for_trim = False
+            return False  # A one-frame overlay cancels the optional second step.
+        return True
+
+    def fish(_):
+        return [] if world.forward_yaws else [lake._shadow(965 if waiting_for_trim else 985, 405)]
+
+    model = SimpleNamespace(backend="test", segment=lambda *a, **kw: lake._right_bank(770 if waiting_for_trim else 790))
+    plan = pond.LineContour2DPlan(True, False, reach_px=360, dist_to_line_px=20, mask_px=2000)
+    with (lake._patrol_clock(world) as clock, patch.object(world, "sleep", side_effect=clock.sleep),
+          patch.object(pond, "_measure_ground_shift_px", return_value=(-20, 0)),
+          patch.object(pond, "_hold_keys_pulse", side_effect=press),
+          patch.object(pond, "make_pre_eat_ready_fn", return_value=safe),
+          patch.object(pond, "_plan_pond_line", return_value=plan)):
+        result = run_world(world, idle_rod(), params={"max_grid_steps": 2, "no_catch_stop_minutes": 0},
+                           fish_detector_fn=fish, inland_segmenter=model)
+    assert result.succeeded and world.forward_yaws and pulses == [("right",)]
+    assert not world._active_key_codes
+
+
+@pytest.mark.parametrize("fault_during_pause", [True, False])
+def test_resume_then_fault_must_not_restore_previous_bank(fault_during_pause):
+    from maapetit.agent.inland_motion import Bank
+
+    world = straight()
+    faulted = False
+
+    def fail():
+        nonlocal faulted
+        faulted = True
+        raise pond.PondFault("vision", "lost the old view")
+
+    def fish(_):
+        if not world.generation:
+            return [lake._shadow(875, 405)]
+        if not faulted:
+            fail()
+        return []
+
+    def aim(*a, **kw):
+        world.release()
+        world.generation += 1
+        if fault_during_pause:
+            fail()
+        return lake.AimResult("cancelled", world.capture(), cancel_reason="input_interrupted")
+
+    def shore(_):
+        return Bank(-1 if world.generation else 1, 130, 0)
+
+    with (lake._patrol_clock(world) as clock, patch.object(world, "sleep", side_effect=clock.sleep),
+          patch.object(pond, "shoreline", side_effect=shore)):
+        result = run_world(world, idle_rod(), params={"max_grid_steps": 3, "approach_shore": False},
+                           fish_detector_fn=fish, aim_side_effect=aim)
+    assert faulted and result.succeeded and world.forward_yaws
+    assert not world._active_key_codes
+
+
+def test_motion_budget_starts_after_second_failure_not_during_ordinary_scanning():
+    world = straight()
+    raw, walk = world.capture, world.wait
+    frozen = raw()
+    aims = 0
+    scans = 0
+
+    def capture():
+        if aims >= 2:
+            return raw()
+        img = frozen.copy()
+        img[0, 0, 0] = int(clock.perf_counter() * 100) % 255
+        return img
+
+    def advance(seconds, **kw):
+        clock.sleep(seconds)
+        if aims >= 2:
+            walk(seconds, **kw)
+
+    def fish(_):
+        nonlocal scans
+        scans += 1
+        if aims == 1 and scans < 50:
+            return []  # No usable ground features for a while after the first failure.
+        return [lake._shadow(875, 405)]
+
+    def aim(*args, **kwargs):
+        nonlocal aims
+        aims += 1
+        if aims <= 2:
+            return lake.AimResult("cancelled", world.capture(), cancel_reason="target_lost")
+        assert world.wy < -0.1
+        return lake.AimResult("hit_cast", world.capture())
+
+    with (lake._patrol_clock(world) as clock, patch.object(world, "sleep", side_effect=clock.sleep),
+          patch.object(world, "capture", side_effect=capture)):
+        world.wait.side_effect = advance
+        result = run_world(world, idle_rod(), params={"max_grid_steps": 40, "max_catches": 1},
+                           fish_detector_fn=fish, aim_side_effect=aim,
+                           reel_side_effect=lambda *a, **kw: lake.CastCaught(name="草鱼"))
+    assert result.succeeded and result.catches == 1 and aims == 3
+
+
+def test_range_retry_expiry_cannot_renew_failed_casts_on_frozen_ground():
+    world = straight()
+    scene = world.capture()
+    attempts = 0
+
+    def capture():
+        img = scene.copy()
+        img[0, 0, 0] = int(clock.perf_counter() * 100) % 255
+        return img
+
+    def aim(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        assert attempts <= 2, "route timeout made a failed target new again"
+        return lake.AimResult("cancelled", world.capture(), cancel_reason="out_of_range")
+
+    with (lake._patrol_clock(world) as clock, patch.object(world, "sleep", side_effect=clock.sleep),
+          patch.object(world, "capture", side_effect=capture)):
+        result = run_world(world, idle_rod(), params={"max_grid_steps": 70, "no_catch_stop_minutes": 0,
+                                                      "approach_shore": False}, aim_side_effect=aim,
+                           fish_detector_fn=lambda _: [lake._shadow(875, 405)])
+    assert result.stop_reason == "no_progress" and attempts == 2
+    assert not world._active_key_codes
+
+
+def test_focus_loss_during_first_shore_hold_does_not_repeat_departure():
+    world = straight()
+    banks = []
+
+    def pause(seconds, **kw):
+        clock.sleep(seconds)
+        if ord("D") in world._active_key_codes:
+            banks.append(world.generation)
+            assert len(banks) == 1, "bank movement repeated before verifying route progress"
+            world.release()
+            world.generation += 1
+
+    with lake._patrol_clock(world) as clock, patch.object(world, "sleep", side_effect=clock.sleep):
+        world.wait.side_effect = pause
+        result = run_world(world, idle_rod(), params={"max_grid_steps": 2, "no_catch_stop_minutes": 0},
+                           fish_detector_fn=lambda _: [] if world.forward_yaws else [lake._shadow(965, 405)],
+                           inland_segmenter=SimpleNamespace(backend="test", segment=lambda *a, **kw: lake._right_bank(755)))
+    assert result.succeeded and banks == [0] and world.forward_yaws
+    assert not world._active_key_codes
+
+
 @pytest.mark.parametrize("row", [451, 452])
 def test_grazing_shore_is_skipped_without_movement_or_reselecting_forever(row):
     world = straight()

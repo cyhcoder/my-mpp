@@ -897,17 +897,25 @@ def wait_for_catch_dialogue_settle(
     *,
     max_polls: int = 12,
     poll_s: float = 0.18,
+    guard_pages: bool = False,
 ) -> tuple[Frame, DialogueHit | None]:
     """Wait until a catch/radiant dialogue finishes typewriter animation before OCRing it."""
     if hit is None:
         hit = detect_dialogue(frame)
     v_scale = runtime.capture_vertical_scale
+    generation = getattr(runtime, "_viewport_generation", None) if guard_pages else None
     stable_streak = 0
     for poll_idx in range(max_polls):
         if hit is None or hit.kind != "typing" or runtime.stopped:
             break
         runtime.sleep(poll_s)
+        if guard_pages:
+            if runtime.stopped:
+                break
+            frame = frame.copy()  # capture() may write the next typing step into the same buffer.
         newer = runtime.capture()
+        if guard_pages and (newer is None or generation != getattr(runtime, "_viewport_generation", None)):
+            return frame, None
         newer_hit = detect_dialogue(newer)
         if newer_hit is None:
             # Dialogue vanished while waiting (e.g. user dismissed it); keep the last bubble frame.
@@ -951,25 +959,64 @@ def _catch_page_unsafe(hits: Sequence[OCRHit], vertical_scale: float = 1.0) -> b
     ))
 
 
-def _catch_page_action(
+def _pond_dialogue_ui_changed(checked: Frame, live: Frame, vertical_scale: float) -> bool:
+    from maapetit.agent.daily.exploration import CHOICE_ROI
+
+    if _dialogue_text_changed(checked, live, vertical_scale) is not False:
+        return True
+    # A single changed 16px tile matters in the modal or choice controls, not
+    # in the scenery. Never mask a region just because it was moving earlier.
+    blocks = cv2.resize(cv2.absdiff(checked, live), (80, 45), interpolation=cv2.INTER_AREA)
+    changed = blocks.max(axis=2) >= 12
+    for x, y, w, h in (BLOCKING_MODAL_ROI, CHOICE_ROI, GUIDE_CONFIRM_ROI):
+        if changed[y // 16:(y + h + 15) // 16, x // 16:(x + w + 15) // 16].any():
+            return True
+    # Independent action pills can span the lower screen outside the modal
+    # (same band as _unknown_overlay_button_xy). A lone animated strip is not a pill.
+    lower = changed[380 // 16:]
+    tall = lower[:-1] & lower[1:]
+    return bool((tall[:, :-2] & tall[:, 1:-1] & tall[:, 2:]).any())
+
+
+def pond_dialogue_action(
     runtime: _FinishCatchDialogueRuntime, detect_dialogue: Callable[[Frame], DialogueHit | None],
+    *, initial_frame: Frame | None = None, opening_name: str | None = None,
 ) -> Literal["skip", "closed", "blocked"]:
-    # Check once more after slow OCR. If the text changed, allow one bounded re-read.
+    # A button can appear outside the bubble while OCR is running. Never reuse
+    # that verdict for a different screen, including a reused capture buffer.
+    generation = getattr(runtime, "_viewport_generation", None)
     checked = None
     for scan in range(3):
         if runtime.stopped:
             return "closed"
-        live = runtime.capture()
+        live = initial_frame if not scan and initial_frame is not None else runtime.capture()
+        if generation != getattr(runtime, "_viewport_generation", None):
+            return "closed"
+        if live is None:
+            return "blocked"
         hit = detect_dialogue(live)
+        # Patrol enters here directly, without the catch settlement's typing wait.
+        if not scan and initial_frame is not None and hit is not None and hit.kind == "typing":
+            live, hit = wait_for_catch_dialogue_settle(runtime, detect_dialogue, live, hit, guard_pages=True)
         if hit is None or runtime.stopped:
             return "closed"
-        if hit.kind == "choice":
+        if hit.kind not in ("typing", "waiting", "teardrop"):
             return "blocked"
-        if checked is not None and _dialogue_text_changed(checked, live, runtime.capture_vertical_scale) is False:
-            return "skip"
+        if checked is not None:
+            if checked.shape != live.shape:
+                return "blocked"
+            if np.array_equal(checked, live):
+                return "skip"
+            # Any change gets a second full scan. Only tolerate unrelated motion
+            # after that scan and a fresh dialogue/choice check.
+            if scan == 2 and not _pond_dialogue_ui_changed(checked, live, runtime.capture_vertical_scale):
+                return "skip"
         if scan == 2:
             break
         checked = live.copy()
+        # Only inherit the verdict if the fresh screen still shows the same catch.
+        if opening_name is not None and _read_catch_dialogue(runtime, live).name != opening_name:
+            return "blocked"
         if _catch_page_unsafe(runtime.ocr(roi=FULL_ROI, frame=live), runtime.capture_vertical_scale):
             return "blocked"
     return "blocked"
@@ -987,49 +1034,61 @@ def finish_catch_dialogue(
     screenshot_dir: Path | None = None,
     mask_screenshot_uid: bool = True,
     guard_pages: bool = False,
+    verify_dialogue: Callable[[Frame], bool] | None = None,
 ) -> CatchOcrResult:
     """Read every catch page before dismissing it and return a single catch result without mutating external counters."""
     frame = dialogue_frame if dialogue_frame is not None else runtime.capture()
+    generation = getattr(runtime, "_viewport_generation", None) if guard_pages else None
     hit = detect_dialogue(frame)
     name: str | None = None
     radiant = False
 
+    def interrupted() -> bool:
+        # A fresh capture replaces Runtime's viewport generation before the key guard runs.
+        return guard_pages and bool(generation != getattr(runtime, "_viewport_generation", None))
+
     def result(*, blocked: bool = False) -> CatchOcrResult:
         return CatchOcrResult(name if recognize_name else None, radiant, dialogue_blocked=blocked)
 
-    def read_page(image: Frame) -> None:
+    def read_page(image: Frame, *, opening: bool) -> bool:
         nonlocal name, radiant
         info = _read_catch_dialogue(runtime, image)
-        # Only the opening page must identify the fish. Later pages can be pure prose.
-        if guard_pages and name is None and not _is_known_fish_name(info.name):
-            return
+        # A transient receipt does not authorize a different page. Only after
+        # our first skip may a follow-up consist solely of descriptive prose.
+        if guard_pages and opening:
+            if not _is_known_fish_name(info.name) or (name is not None and name != info.name):
+                return False
+            if verify_dialogue is not None and not verify_dialogue(image):
+                return False
         name = _pick_better_catch_name(name, info.name)
         if info.is_radiant and not radiant:
             radiant = True
             if screenshot_dir is not None:
                 snapshot = image.copy() if guard_pages else image
                 _save_radiant_screenshot(runtime, snapshot, screenshot_dir, mask_uid=mask_screenshot_uid)
+        return True
 
     try:
-        # A verified opening bubble may vanish or its capture buffer be reused during the wait.
+        # Keep a recognizable transient catch, but don't reject a partial name until typing settles.
         if guard_pages and hit is not None and hit.kind == "typing" and not runtime.stopped:
-            read_page(frame)
-        for _ in range(8):
+            read_page(frame, opening=True)
+        for page in range(8):
             if runtime.stopped:
                 break
-            frame, hit = wait_for_catch_dialogue_settle(runtime, detect_dialogue, frame, hit)
+            frame, hit = wait_for_catch_dialogue_settle(runtime, detect_dialogue, frame, hit, guard_pages=guard_pages)
             if runtime.stopped:
                 break
             if guard_pages:
-                if hit is None:
+                if interrupted() or hit is None:
                     return result(blocked=name is None)
-                if hit.kind == "choice":
+                if hit.kind not in ("typing", "waiting", "teardrop"):
                     return result(blocked=True)
-            read_page(frame)
+            if not read_page(frame, opening=page == 0):
+                return result(blocked=True)
             if guard_pages:
-                if name is None:
-                    return result(blocked=True)
-                action = _catch_page_action(runtime, detect_dialogue)
+                action = pond_dialogue_action(runtime, detect_dialogue, opening_name=name if page == 0 else None)
+                if interrupted():
+                    return result()
                 if action == "blocked":
                     return result(blocked=True)
                 if action == "closed":
@@ -1038,10 +1097,14 @@ def finish_catch_dialogue(
             if runtime.stopped:
                 break
             frame = runtime.capture()
+            if interrupted():
+                return result()
             hit = detect_dialogue(frame)
             if hit is None and not is_idle_hud(vision, frame):
                 runtime.sleep(0.35)
                 frame = runtime.capture()
+                if interrupted():
+                    return result()
                 hit = detect_dialogue(frame)
             if hit is None:
                 break
@@ -2491,6 +2554,7 @@ def run_reel_loop(
     eff_hb_release = max(0.035, float(heartbeat_release_s))
     hud_checkable = vision.tool_tab_ready or vision.rod_action_ready
 
+    generation = getattr(adapter, "generation", None) if guard_recast else None
     reel_start = now_fn()
     reel_deadline = reel_start + reel_timeout
     line_lock = RoundLineLock(bounds=red_line_bounds)
@@ -2531,8 +2595,11 @@ def run_reel_loop(
             return vision.detect_red_line(img, region=region, ignore_segments=tuple(bg_ignore_segments))
         return vision.detect_red_line(img, region=region)
 
+    def _interrupted() -> bool:
+        return generation is not None and bool(generation != getattr(adapter, "generation", None))
+
     def _can_drive() -> bool:
-        if not adapter.window_alive():
+        if _interrupted() or not adapter.window_alive():
             return False
         if adapter.foreground():
             return True
@@ -2578,6 +2645,8 @@ def run_reel_loop(
 
     def _hold(want: bool) -> bool:
         nonlocal used_background, hold_started_at
+        if want and _interrupted():
+            return False
         if want and not adapter.foreground():
             used_background = True
         ok = set_left_hold(adapter, want, allow_background=allow_background)
@@ -2612,6 +2681,9 @@ def run_reel_loop(
         if is_stopped():
             outcome = "stopped"
             return False
+        if _interrupted():
+            outcome = "focus_lost"
+            return False
         chk = capture_frame()
         if guard_recast and chk is None:
             outcome = "missing_frame"
@@ -2643,7 +2715,7 @@ def run_reel_loop(
                 if toast_buf.confirmed:
                     landed_at = now_fn()
                     return True  # Stay released through the landing animation.
-                if vision.rod_action_ready and vision.is_fishing_rod_active(chk):
+                if _cast_restarted(chk):
                     outcome = "recast"
                     return False
                 if is_stopped():

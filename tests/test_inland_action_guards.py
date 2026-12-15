@@ -10,7 +10,8 @@ from maapetit.agent import inland_recovery as recovery
 from maapetit.agent.inland_recovery import RodRecovery
 
 from . import test_inland_lake_fishing as lake
-from ._fishing_fakes import FakeFishingVision, FakeForegroundInput, FakeRuntime
+from ._fishing_fakes import FakeFishingVision, FakeForegroundInput, FakeRuntime, make_blank_frame
+from .test_inland_dialogue_guards import texts
 from .test_inland_recovery import run_world, straight
 
 
@@ -47,6 +48,59 @@ def test_resuming_inside_guard_drops_old_incoming_call():
         click.assert_called_once_with(1146, 160, post_delay=0.45, hold_alt=True)
 
 
+@pytest.mark.parametrize("change", ["choice", "確認購買", "确定", "safe"])
+def test_patrol_revalidates_dialogue_before_skip(change):
+    world = straight()
+    after_ocr = False
+
+    def ocr(**_):
+        nonlocal after_ocr
+        after_ocr = True
+        return [] if change in ("choice", "safe") else [SimpleNamespace(text=change)]
+
+    def detect(_):
+        return SimpleNamespace(kind="choice" if after_ocr and change == "choice" else "waiting")
+
+    with (patch.object(world, "ocr", side_effect=ocr), patch.object(world, "press_key", create=True) as skip,
+          patch.object(lake._DummyDialogueDetector, "detect", side_effect=detect)):
+        status = guard(world, pond._PatrolPopupState())
+    if change == "safe":
+        assert status == "continue"
+        skip.assert_called_once_with("skip", post_delay=0.45)
+    else:
+        skip.assert_not_called()
+        assert status == "overlay_blocked"
+
+
+@pytest.mark.parametrize("ending", ["teardrop", "choice", "unknown", "purchase"])
+def test_patrol_waits_for_typing_text_before_deciding_to_skip(ending):
+    world = straight()
+    frames = [make_blank_frame() for _ in range(4)]
+    for i, frame in enumerate(frames):
+        frame[570:600, 450:450 + 40 * i] = 200
+    settled = frames[-1]
+
+    def detect(frame):
+        if frame is not settled:
+            return SimpleNamespace(kind="typing")
+        return SimpleNamespace(kind="waiting" if ending == "purchase" else ending)
+
+    def ocr(*, roi, frame):
+        return texts("确认购买" if frame is settled and ending == "purchase" else "今天天气不错。")
+
+    with (patch.object(world, "capture", side_effect=frames + [settled] * 3),
+          patch.object(world, "sleep"), patch.object(world, "ocr", side_effect=ocr),
+          patch.object(world, "press_key", create=True) as skip,
+          patch.object(lake._DummyDialogueDetector, "detect", side_effect=detect)):
+        status = guard(world, pond._PatrolPopupState())
+    if ending == "teardrop":
+        assert status == "continue"
+        skip.assert_called_once_with("skip", post_delay=0.45)
+    else:
+        assert status == "overlay_blocked"
+        skip.assert_not_called()
+
+
 def test_popup_retry_cooldown_never_authorizes_patrol_under_the_same_popup():
     world, state = straight(), pond._PatrolPopupState()
     with (lake._patrol_clock(world), patch.object(pond, "has_fishing_blocking_popup_cue", return_value=True) as cue,
@@ -56,6 +110,26 @@ def test_popup_retry_cooldown_never_authorizes_patrol_under_the_same_popup():
         dismiss.assert_called_once()
         cue.return_value = False
         assert guard(world, state) == "ok"
+
+
+def test_choice_after_fish_disappears_never_gets_a_forward_pulse():
+    world = straight()
+    seen = False
+
+    def fish(_):
+        nonlocal seen
+        if seen:
+            return []
+        seen = True
+        return [lake._shadow(875, 405)]
+
+    def detect(_):
+        return SimpleNamespace(kind="choice") if seen else None
+
+    with lake._patrol_clock(world), patch.object(lake._DummyDialogueDetector, "detect", side_effect=detect):
+        result = run_world(world, idle_rod(), fish_detector_fn=fish)
+    assert result.stop_reason == "overlay_blocked"
+    assert not world.forward_yaws and not world._active_key_codes
 
 
 @pytest.mark.parametrize("target_x", [875, 960])
@@ -100,6 +174,87 @@ def test_limit_stops_before_next_school_cast_or_recast(reason, escaped):
     assert result.casts == aim.call_count == 1
     assert result.catches == int(not escaped)
     assert not world._active_key_codes
+
+
+def settle_pond_opening(runtime, first, detect):
+    detector = SimpleNamespace(detect=detect)
+    with (patch.object(shared, "confirm_cast_entered", return_value=shared.CastConfirmed(first)),
+          patch.object(shared, "wait_for_bite", return_value=shared.BiteEarlyDialogue(first))):
+        return shared.finish_cast_and_reel(
+            runtime, FakeForegroundInput(), idle_rod(), detector, lake._DummyFoodVision(),
+            policy=pond._INLAND_CAST_REEL_POLICY, bite_timeout=20, reel_timeout=45, record_harvest=True,
+            cast_idx=1, verify_dialogue=lambda f: RodRecovery.catch_page(runtime, detector, f),
+        )
+
+
+@pytest.mark.parametrize("ending", ["choice", "other", "unknown", "purchase", "closed"])
+def test_incomplete_pond_opening_never_authorizes_a_different_page(ending):
+    first, second = make_blank_frame(), make_blank_frame()
+    runtime = FakeRuntime(frames=[second])
+
+    def ocr(roi, frame):
+        if frame is first or ending == "unknown":
+            return texts("钓到了")
+        return texts("确认购买" if roi == vision.FULL_ROI else "钓到了草鱼。")
+
+    def detect(frame):
+        if frame is first:
+            return SimpleNamespace(kind="typing")
+        if ending == "closed":
+            return None
+        return SimpleNamespace(kind=ending if ending in ("choice", "other") else "teardrop")
+
+    runtime.ocr_fn = ocr
+    result = settle_pond_opening(runtime, first, detect)
+    assert not runtime.pressed_keys
+    if ending == "purchase":
+        assert result == shared.CastCaught(name="草鱼", is_new=True, dialogue_blocked=True)
+    else:
+        assert isinstance(result, shared.CastMiss) and result.cause == "dialogue_unconfirmed"
+
+
+def test_pond_waits_for_typing_book_before_verifying_the_catch():
+    first, full, idle = (make_blank_frame() for _ in range(3))
+    full[580:610, 490:570] = 230
+    runtime = FakeRuntime(ocr_fn=lambda roi, f: texts("钓到了" if f is first else "钓到了草鱼的焕彩个体！"))
+    runtime.capture = lambda: idle if runtime.pressed_keys else full
+
+    def detect(frame):
+        if frame is idle:
+            return None
+        return SimpleNamespace(kind="typing" if frame is first else "teardrop")
+
+    result = settle_pond_opening(runtime, first, detect)
+    assert result == shared.CastCaught(name="草鱼", is_radiant=True, is_new=True)
+    assert runtime.pressed_keys == ["skip"]
+
+
+def test_transient_typing_receipt_does_not_authorize_an_unrelated_first_page():
+    first, unrelated = make_blank_frame(), make_blank_frame()
+    unrelated[580:610, 450:680] = 180
+    runtime = FakeRuntime(frames=[unrelated], ocr_fn=lambda _, f: texts(
+        "钓到了草鱼的焕彩个体！" if f is first else "欢迎来到这里。"))
+    result = settle_pond_opening(runtime, first, lambda f: SimpleNamespace(kind="typing" if f is first else "waiting"))
+    assert not runtime.pressed_keys
+    assert result == shared.CastCaught(name="草鱼", is_new=True, is_radiant=True, dialogue_blocked=True)
+
+
+def test_pond_does_not_mistake_a_reused_typing_buffer_for_stable_text():
+    page = make_blank_frame()
+
+    def fill(index, frame):
+        frame[580:610, 490:570] = min(5, index + 1) * 40
+
+    def detect(frame):
+        if runtime.pressed_keys:
+            return None
+        return SimpleNamespace(kind="teardrop" if frame[580, 490, 0] == 200 else "typing")
+
+    runtime = FakeRuntime(frames=[page], on_capture=fill,
+                          ocr_fn=lambda _, f: texts("钓到了草鱼。" if f[580, 490, 0] == 200 else "钓到了"))
+    result = settle_pond_opening(runtime, page, detect)
+    assert result == shared.CastCaught(name="草鱼", is_new=True)
+    assert runtime.pressed_keys == ["skip"]
 
 
 @pytest.mark.parametrize("page,expected", [
@@ -274,6 +429,42 @@ def test_pond_alt_click_drops_stale_position_and_releases_cursor_key(pause):
         runtime.click(1146, 160, hold_alt=True)
     runtime.controller.post_click.assert_not_called()
     assert runtime.controller.post_key_down.call_count == runtime.controller.post_key_up.call_count == int(pause == "alt")
+
+
+def test_focus_change_inside_native_button_check_cancels_retract():
+    from .test_cursor_bounds import _FakeWin32User32, _make_win32_adapter
+    from .test_humanized_mouse_motion import _FakeSession
+
+    session = _FakeSession(bump_generation_after=1)
+    user32 = _FakeWin32User32(cursor=(960, 500))
+    adapter = _make_win32_adapter(user32, controller=Mock())
+    runtime = object.__new__(recovery.PondRuntime)
+    runtime._input = adapter
+    runtime._viewport_generation = 0
+    runtime.context = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
+    with (patch("maapetit.agent.task_control.active_session", return_value=session),
+          patch.object(recovery, "active_session", return_value=session), patch.object(adapter, "wait"),
+          patch.object(recovery.Runtime, "_foreground_guard"), pytest.raises(recovery.PondFrameChanged)):
+        runtime.retract()
+    assert not adapter.buttons and not user32.events
+
+
+def test_raw_mouse_failures_and_interrupted_holds_share_task_limit():
+    world = straight()
+    attempts = 0
+
+    def aim(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        assert attempts <= 3
+        if attempts == 2:
+            return lake.AimResult("cancelled", world.capture(), cancel_reason="input_interrupted")
+        raise pond.NavigationError("鼠标动作输入失败。")
+
+    with lake._patrol_clock(world) as clock, patch.object(world, "sleep", side_effect=clock.sleep):
+        result = run_world(world, idle_rod(), params={"max_grid_steps": 20, "approach_shore": False},
+                           fish_detector_fn=lambda _: [lake._shadow(875, 405)], aim_side_effect=aim)
+    assert attempts == 3 and not result.succeeded and not world._active_key_codes
 
 
 def test_blocked_second_shore_step_does_not_press_again():

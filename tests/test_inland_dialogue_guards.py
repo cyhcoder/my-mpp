@@ -23,6 +23,23 @@ def finish(runtime, page, detect, **kwargs):
     )
 
 
+@pytest.mark.parametrize("switch", ["capture", "ocr"])
+def test_catch_receipt_cannot_authorize_a_new_ordinary_dialogue(switch):
+    first, other = make_blank_frame(), make_blank_frame()
+    other[570:600, 490:660] = 160
+    runtime = FakeRuntime(frames=[other if switch == "capture" else first])
+
+    def ocr(roi, frame):
+        if roi == vision.FULL_ROI:
+            runtime.frames = [other]
+        return texts("钓到了草鱼。" if frame is first else "今天过得怎么样？")
+
+    runtime.ocr_fn = ocr
+    info = finish(runtime, first, lambda _: None if runtime.pressed_keys else SimpleNamespace(kind="waiting"))
+    assert not runtime.pressed_keys
+    assert info == vision.CatchOcrResult("草鱼", dialogue_blocked=True)
+
+
 def test_choice_appearing_during_full_screen_ocr_never_receives_skip():
     page, choice = make_blank_frame(), make_blank_frame()
     runtime = FakeRuntime(frames=[page])
@@ -56,6 +73,88 @@ def test_unnamed_follow_up_distinguishes_prose_from_decisions(labels, blocked):
     info = finish(runtime, first, lambda f: None if f is idle else SimpleNamespace(kind="waiting"))
     assert info == vision.CatchOcrResult("草鱼", dialogue_blocked=blocked)
     assert runtime.pressed_keys == ["skip"] * (1 if blocked else 2)
+
+
+@pytest.mark.parametrize("width,height", [(16, 16), (48, 16), (112, 40)])
+def test_unrelated_animation_during_both_full_screen_scans_allows_one_skip(width, height):
+    first, moving, final, idle = (make_blank_frame() for _ in range(4))
+    moving[64:64 + height, 64:64 + width] = 50
+    final[64:64 + height, 64:64 + width] = 100
+    runtime = FakeRuntime(frames=[first, moving, final, idle], ocr_fn=lambda *_: texts("钓到了草鱼。"))
+    info = finish(runtime, first, lambda f: None if f is idle else SimpleNamespace(kind="waiting"))
+    assert info == vision.CatchOcrResult("草鱼")
+    assert runtime.pressed_keys == ["skip"]
+
+
+def test_button_outside_unchanged_bubble_during_ocr_blocks_skip():
+    first, prompt = make_blank_frame(), make_blank_frame()
+    prompt[430:468, 920:1095] = 200
+    runtime = FakeRuntime(frames=[first])
+
+    def ocr(roi, frame):
+        if roi == vision.FULL_ROI:
+            runtime.frames = [prompt]
+        if frame is prompt:
+            return [OCRHit("確認購買", (920, 430, 175, 38))]
+        return texts("钓到了草鱼。")
+
+    runtime.ocr_fn = ocr
+    info = finish(runtime, first, lambda _: None if runtime.pressed_keys else SimpleNamespace(kind="waiting"))
+    assert not runtime.pressed_keys
+    assert info == vision.CatchOcrResult("草鱼", dialogue_blocked=True)
+
+
+def test_choice_during_second_full_screen_scan_also_blocks_skip():
+    first, moving, choice = (make_blank_frame() for _ in range(3))
+    moving[120:165, 510:570] = 125
+    runtime = FakeRuntime(frames=[first])
+
+    def ocr(roi, frame):
+        if roi == vision.FULL_ROI:
+            runtime.frames = [moving if frame is first else choice]
+        return texts("钓到了草鱼。")
+
+    runtime.ocr_fn = ocr
+    info = finish(runtime, first, lambda f: SimpleNamespace(kind="choice" if f is choice else "waiting"))
+    assert not runtime.pressed_keys and info.dialogue_blocked
+
+
+def test_new_button_over_previously_moving_background_is_not_exempt():
+    first, moving, prompt = (make_blank_frame() for _ in range(3))
+    moving[400:500, 900:1100] = 70
+    prompt[:] = moving
+    prompt[430:468, 920:1095] = 210
+    runtime = FakeRuntime(frames=[first])
+
+    def ocr(roi, frame):
+        if roi == vision.FULL_ROI:
+            runtime.frames = [moving if frame is first else prompt]
+        if frame is prompt:
+            return [OCRHit("确认购买", (920, 430, 175, 38))]
+        return texts("钓到了草鱼。")
+
+    runtime.ocr_fn = ocr
+    info = finish(runtime, first, lambda _: None if runtime.pressed_keys else SimpleNamespace(kind="waiting"))
+    assert not runtime.pressed_keys and info.dialogue_blocked
+
+
+def test_independent_button_outside_dialogue_controls_during_second_ocr_blocks_skip():
+    first, moving, prompt = (make_blank_frame() for _ in range(3))
+    moving[64:80, 64:80] = 50
+    prompt[64:80, 64:80] = 100
+    prompt[580:618, 1020:1195] = 210
+    runtime = FakeRuntime(frames=[first])
+
+    def ocr(roi, frame):
+        if roi == vision.FULL_ROI:
+            runtime.frames = [moving if frame is first else prompt]
+            if frame is prompt:
+                return [OCRHit("确认", (1020, 580, 175, 38))]
+        return texts("钓到了草鱼。")
+
+    runtime.ocr_fn = ocr
+    info = finish(runtime, first, lambda f: None if runtime.pressed_keys else SimpleNamespace(kind="waiting"))
+    assert info.dialogue_blocked and not runtime.pressed_keys
 
 
 def test_prose_rule_does_not_whitelist_an_action_outside_the_bubble():
@@ -103,6 +202,30 @@ def test_focus_change_keeps_one_confirmed_catch_without_more_input_or_toast_ocr(
     assert runtime.pressed_keys == (["skip"] if stage == "next" else [])
 
 
+@pytest.mark.parametrize("stage", ["typing", "ocr", "after_skip"])
+def test_recapture_after_focus_change_cannot_reuse_a_verified_page(stage):
+    page, toast = make_blank_frame(), make_blank_frame()
+    runtime = FakeRuntime(frames=[page])
+    runtime._viewport_generation = 0
+
+    def ocr(roi, frame):
+        assert frame is not toast
+        if stage == "ocr" and roi == vision.FULL_ROI:
+            runtime.on_capture = lambda *_: setattr(runtime, "_viewport_generation", 1)
+        return texts("钓到了草鱼。")
+
+    def capture(idx, frame):
+        if stage == "typing" or (stage == "after_skip" and runtime.pressed_keys):
+            runtime._viewport_generation = 1
+
+    runtime.ocr_fn = ocr
+    runtime.on_capture = capture
+    kind = "typing" if stage == "typing" else "waiting"
+    info = finish(runtime, page, lambda _: SimpleNamespace(kind=kind), toast_frames=[toast], detect_radiant=True)
+    assert runtime.pressed_keys == (["skip"] if stage == "after_skip" else [])
+    assert info == vision.CatchOcrResult("草鱼")
+
+
 @pytest.mark.parametrize("guard,exception", [(False, PondFrameChanged), (True, TaskStopped)])
 def test_non_pond_or_task_stop_still_propagates(guard, exception):
     page = make_blank_frame()
@@ -121,7 +244,8 @@ def test_text_change_during_full_screen_ocr_rechecks_decision_but_allows_prose(t
     def ocr(roi, frame):
         if roi == vision.FULL_ROI:
             runtime.frames = [changed]
-        return texts(text if frame is changed else "钓到了草鱼。")
+        # The opening catch is still visible; only its next line changes.
+        return texts("钓到了草鱼。", text) if frame is changed else texts("钓到了草鱼。")
 
     runtime.ocr_fn = ocr
     info = finish(runtime, first, lambda _: None if runtime.pressed_keys else SimpleNamespace(kind="waiting"))

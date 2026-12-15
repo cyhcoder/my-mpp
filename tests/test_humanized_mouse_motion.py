@@ -189,6 +189,31 @@ class TestRelativeCameraHumanizedIntegration(unittest.TestCase):
 
         self.assertEqual(sent, [(200, 0)])
 
+    def test_guarded_instant_move_aborts_if_foreground_check_resumes(self) -> None:
+        controller, adapter, _, sent = self._controller_and_adapter()
+        session = _FakeSession(bump_generation_after=0)
+        with (
+            mock.patch.object(ctrl_mod, "ForegroundInput", return_value=adapter),
+            mock.patch("maapetit.agent.task_control.active_session", return_value=session),
+        ):
+            ok = relative_camera(controller, 200, 0, humanize=False, expected_generation=session.generation)
+        self.assertFalse(ok)
+        self.assertEqual(sent, [])
+
+    def test_pond_patrol_does_not_steer_on_a_pre_pause_decision(self) -> None:
+        from types import SimpleNamespace
+        from maapetit.agent.action.inland_lake_fishing import _ContinuousLinePatrol
+
+        controller, adapter, _, sent = self._controller_and_adapter()
+        session = _FakeSession(speed="instant", bump_generation_after=0)
+        runtime = SimpleNamespace(controller=controller, stopped=False)
+        with (
+            mock.patch.object(ctrl_mod, "ForegroundInput", return_value=adapter),
+            mock.patch("maapetit.agent.task_control.active_session", return_value=session),
+        ):
+            _ContinuousLinePatrol().steer(runtime, adapter, 220, session.generation)
+        self.assertEqual(sent, [])
+
     def test_aborts_remaining_steps_when_generation_changes_mid_gesture(self) -> None:
         controller, adapter, u32, sent = self._controller_and_adapter()
         # Simulate a focus-lost pause/resume (or minimize/restore) cycle landing after the

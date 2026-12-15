@@ -154,6 +154,22 @@ def test_rapid_relapse_is_bounded_and_only_stable_patrol_clears_streak(replay):
     assert budget.streak == 0
 
 
+def test_successful_patrol_segments_accumulate_without_counting_fishing_time(replay):
+    budget = replay.rod.recovery
+    for cycle in range(7):
+        start = 60.0 * cycle
+        budget.begin(replay.runtime, "overlay", "brief", since=start)
+        assert budget.escalate(start) == Action.RESET
+        for offset in range(1, 14):
+            budget.stable(replay.runtime, replay.rod, start + offset)
+        budget.stable(replay.runtime, replay.rod, start + 44)
+        assert budget.streak == 1  # The missing 31 seconds were spent fishing.
+        for offset in range(45, 55):
+            budget.stable(replay.runtime, replay.rod, start + offset)
+        assert budget.streak == 0
+    assert budget.successes == 7
+
+
 def run_world(world, vision, **kw):
     return lake.InlandLakeFishingLoopTests()._run_world(
         world, fishing_vision=vision, params=kw.pop("params", {"max_grid_steps": 5}),
@@ -215,6 +231,86 @@ def test_consumable_limit_is_normal_completion_not_a_restart(reason):
     assert result.succeeded and result.stop_reason == reason
     assert eat.call_count == int(reason == "体力耗尽")
     assert not world._active_key_codes
+
+
+@pytest.mark.parametrize("mode", ["duration", "no_catch", "manual", "blocked", "unchanged", "idle", "focus"])
+def test_time_limit_during_real_bite_wait_needs_verified_idle(mode):
+    world = straight()
+    casting = False
+    params = {"max_grid_steps": 3, "approach_shore": False, "no_catch_stop_minutes": 1}
+    if mode != "no_catch":
+        params.update(custom_stop=True, custom_max_duration_minutes=1, no_catch_stop_minutes=0)
+
+    def aim(*args, **kwargs):
+        nonlocal casting
+        casting = True
+        clock.sleep(59.5)
+        return lake.AimResult("hit_cast", world.capture(), drop_xy=(875, 405))
+
+    def idle(_):
+        return not casting or (world.swings and mode != "unchanged") or (mode == "idle" and expired())
+
+    def expired():
+        return clock.perf_counter() >= 60.0
+
+    def sleep(seconds):
+        clock.sleep(seconds)
+        if casting and expired():
+            if mode == "manual":
+                world.stopped = True
+            elif mode == "focus":
+                world.generation = 1
+
+    def dialogue(_):
+        if mode == "blocked" and expired():
+            return SimpleNamespace(kind="choice")
+        return None
+
+    vision = FakeFishingVision(rod_action_ready=True, tool_tab_ready=True, tool_visible_fn=idle,
+                               rod_equipped_fn=idle, rod_active_fn=lambda f: not idle(f))
+    with (lake._patrol_clock(world) as clock, patch.object(world, "sleep", side_effect=sleep),
+          patch.object(world, "retract", create=True, side_effect=lambda: world.click_mouse(0, seconds=0.08)) as retract,
+          lake._paint_rod_status(world, idle), patch.object(lake._DummyDialogueDetector, "detect", side_effect=dialogue)):
+        result = run_world(world, vision, params=params, fish_detector_fn=lambda _: [lake._shadow(875, 405)],
+                           aim_side_effect=aim)
+    assert retract.call_count == world.swings == int(mode in ("duration", "no_catch", "unchanged"))
+    assert result.succeeded == (mode in ("duration", "no_catch", "idle"))
+    assert not world._active_key_codes and not world.forward_yaws and clock.perf_counter() < 66
+    if result.succeeded:
+        assert result.casts == 1 and result.catches == 0
+        assert ("未有鱼获" in result.stop_reason) == (mode == "no_catch")
+    elif mode == "manual":
+        assert result.stop_reason == "stopped"
+    else:
+        assert result.stop_reason == "rod_not_idle"
+
+
+@pytest.mark.parametrize("state", ["tab_only", "idle", "line"])
+def test_timed_cancelled_cast_requires_verified_idle_without_new_input(state):
+    world = straight()
+    expired = False
+    vision = FakeFishingVision(
+        tool_tab_ready=True, rod_action_ready=True,
+        tool_visible_fn=lambda _: not expired or state != "line",
+        rod_equipped_fn=lambda _: not expired or state == "idle",
+        rod_active_fn=lambda _: expired and state == "line",
+    )
+
+    def cancel(*args, **kw):
+        nonlocal expired
+        clock.sleep(60)
+        expired = True
+        return pond.CastDurationReached(cast_cancelled=True)
+
+    with lake._patrol_clock(world) as clock, patch.object(world, "sleep", side_effect=clock.sleep):
+        result = run_world(world, vision, params={"custom_stop": True, "custom_max_duration_minutes": 1},
+                           fish_detector_fn=lambda _: [lake._shadow(875, 405)],
+                           aim_side_effect=lambda *a, **kw: lake.AimResult("hit_cast", world.capture()),
+                           reel_side_effect=cancel)
+    assert not world.swings and not world._active_key_codes
+    assert result.succeeded == (state == "idle")
+    if not result.succeeded:
+        assert result.stop_reason == "rod_not_idle"
 
 
 def test_malformed_pond_params_fail_before_input():
@@ -298,7 +394,29 @@ def test_recovered_rod_does_not_time_out_the_next_school_casts(accidental_cast, 
     assert ("分钟" in result.stop_reason) == minute_limit
     assert started == [None] * result.casts
     assert world.rod.recovery.successes == world.swings == int(accidental_cast)
+    assert world.rod.recovery.streak == 0  # A later confirmed catch ended this failure streak.
     assert not world.forward_yaws and not world._active_key_codes
+
+
+def test_catch_ends_both_failure_streaks_without_erasing_recent_incidents():
+    world = straight()
+    guide = pond.PatrolGuide()
+
+    def reel(*args, **kw):
+        guide.events.extend([1.0, 2.0, 3.0])
+        guide.streak = world.rod.recovery.streak = 3
+        world.rod.recovery.restarts.append(1.0)
+        return CastCaught(name="草鱼")
+
+    with lake._patrol_clock(world), patch.object(pond, "PatrolGuide", return_value=guide):
+        result = run_world(world, FakeFishingVision(rod_action_ready=True, rod_equipped_fn=lambda _: True),
+                           params={"max_catches": 1, "approach_shore": False},
+                           fish_detector_fn=lambda _: [lake._shadow(875, 405)],
+                           aim_side_effect=lambda *a, **kw: lake.AimResult("hit_cast", world.capture()),
+                           reel_side_effect=reel)
+    assert result.succeeded and result.catches == 1
+    assert world.rod.recovery.streak == guide.streak == 0
+    assert list(guide.events) == [1.0, 2.0, 3.0] and list(world.rod.recovery.restarts) == [1.0]
 
 
 def test_stamina_retry_waits_for_recovery_after_second_retract():

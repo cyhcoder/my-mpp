@@ -749,7 +749,7 @@ class CastStamina:
 
 @dataclass(frozen=True)
 class CastDurationReached:
-    pass
+    cast_cancelled: bool = False
 
 
 @dataclass(frozen=True)
@@ -799,9 +799,12 @@ def settle_catch_outcome(
     mask_screenshot_uid: bool = True,
     incomplete_reel_log_fmt: str | None = None,
     guard_pages: bool = False,
+    verify_dialogue: Callable[[Frame], bool] | None = None,
 ) -> SettleCatchOutcome:
     """Settle a completed reel (`new_catch` / `caught` / incomplete) without mutating harvest counters."""
     if reel_outcome == "new_catch":
+        if verify_dialogue is not None and dialogue_frame is None:
+            return CastMiss(after_bite=True, cause="dialogue_unconfirmed")
         catch_rarity, catch_badge_bgr = _fv.inspect_catch_toast_rarity(toast_frames)
         catch_info = _fv.finish_catch_dialogue(
             runtime,
@@ -809,13 +812,16 @@ def settle_catch_outcome(
             detector.detect,
             dialogue_frame=dialogue_frame,
             toast_frames=toast_frames,
-            recognize_name=record_harvest,
+            recognize_name=record_harvest or verify_dialogue is not None,
             detect_radiant=detect_radiant,
             screenshot_dir=screenshot_dir,
             mask_screenshot_uid=mask_screenshot_uid,
-            guard_pages=guard_pages,
+            guard_pages=guard_pages or verify_dialogue is not None,
+            verify_dialogue=verify_dialogue,
         )
-        caught_name, caught_radiant = catch_info.name, catch_info.is_radiant
+        if verify_dialogue is not None and catch_info.name is None:
+            return CastMiss(stopped=runtime.stopped, after_bite=True, cause="dialogue_unconfirmed")
+        caught_name, caught_radiant = catch_info.name if record_harvest else None, catch_info.is_radiant
         name_tag = f"「{caught_name}」" if caught_name else ""
         radiant_tag = "【焕彩】" if caught_radiant else ""
         runtime.log(
@@ -829,7 +835,7 @@ def settle_catch_outcome(
             is_radiant=caught_radiant,
             is_new=True,
             stopped=bool(runtime.stopped),
-            dialogue_blocked=guard_pages and catch_info.dialogue_blocked,
+            dialogue_blocked=(guard_pages or verify_dialogue is not None) and catch_info.dialogue_blocked,
         )
 
     if reel_outcome == "caught":
@@ -936,7 +942,9 @@ def finish_cast_and_reel(
     if isinstance(bite_res, BiteDurationReached):
         if not bite_res.cast_cancelled and retract_fn is None:
             _fv.retract_cast_and_wait(runtime, adapter, vision)
-        return CastDurationReached()
+        # The pond must verify idle outside the expired task loop, not call
+        # its normal retract callback (which correctly refuses further work).
+        return CastDurationReached(cast_cancelled=bite_res.cast_cancelled)
     if isinstance(bite_res, BiteEscaped) and bite_res.retracted:
         runtime.log(policy.escaped_retract_log_fmt.format(cast_idx=cast_idx), detail=True)
         return CastEscaped(frame=bite_res.frame)
@@ -1027,9 +1035,6 @@ def finish_cast_and_reel(
     if reel_outcome == "timeout":
         on_timeout()
 
-    if reel_outcome == "new_catch" and verify_dialogue is not None:
-        if dialogue_catch_frame is None or not verify_dialogue(dialogue_catch_frame):
-            return CastMiss(after_bite=True, cause="dialogue_unconfirmed")
     with timed("settle"):
         return settle_catch_outcome(
             runtime,
@@ -1045,5 +1050,5 @@ def finish_cast_and_reel(
             screenshot_dir=screenshot_dir,
             mask_screenshot_uid=mask_screenshot_uid,
             incomplete_reel_log_fmt=policy.incomplete_reel_log_fmt,
-            guard_pages=verify_dialogue is not None,
+            verify_dialogue=verify_dialogue,
         )

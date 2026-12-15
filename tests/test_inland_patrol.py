@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
+
 from . import test_inland_lake_fishing as lake
 from .test_tree_chopping import _VirtualTileWorld
 
@@ -50,6 +52,36 @@ def test_bounded_recovery_and_focus_changes_do_not_refresh_deadline():
     assert guide.phase == Phase.FAILED
 
 
+def test_turnaround_relocks_opposite_bank_after_brief_miss_without_renewing_budget():
+    from maapetit.agent.inland_motion import Bank
+    from maapetit.agent.inland_patrol import PatrolGuide
+
+    world = straight()
+    world.generation = 0
+    line = lake.LineContour2DPlan(True, False, reach_px=170, mask_px=4000)
+    lost = lake.LineContour2DPlan(False, False)
+    end = lake.LineContour2DPlan(False, True, rear_px=2400, mask_px=2400)
+    patrol = lake.ilf._ContinuousLinePatrol(plan_fn=lambda _: line, camera_move_fn=lambda *_: True)
+    guide = patrol.guide = PatrolGuide()
+    guide.observe(lost, 0, walking=True)
+    for n in range(1, 6):
+        guide.observe(line, n / 10, walking=n > 2, bank=Bank(1, 130, 0))
+    assert not guide.searching and guide.streak == 1
+
+    for n in range(lake.ilf.DEAD_END_CONFIRM_TICKS):
+        now = 0.6 + n / 10
+        status, _ = patrol.step(world, world, world.capture(), end, now=now, align_camera=True,
+                                loop_at_end=True, brake=True, enable_sprint=False, scan_started=now,
+                                tracking_fish=False)
+    assert status == "turned_around"
+    assert guide.observe(lost, 1.0, walking=False).hold
+    assert guide.streak == 2
+    for n in range(4):
+        decision = guide.observe(line, 1.1 + n / 10, walking=n >= 2, bank=Bank(-1, 130, 0))
+        assert not decision.pulse and not decision.yaw
+    assert not guide.searching
+
+
 def test_return_uses_live_shore_and_will_not_lock_on_wrong_side():
     from maapetit.agent.inland_motion import Bank
     from maapetit.agent.inland_patrol import PatrolGuide, Phase
@@ -69,6 +101,27 @@ def test_return_uses_live_shore_and_will_not_lock_on_wrong_side():
         guide.observe(straight_line, 47 + n * 0.1, walking=n >= 2, bank=right)
     assert guide.phase == Phase.PATROL
     assert guide.return_successes == 1
+
+
+def test_interrupted_approach_begins_search_before_keys_and_uses_only_live_bank():
+    from maapetit.agent.inland_motion import Bank
+    from maapetit.agent.inland_patrol import PatrolGuide
+
+    guide = PatrolGuide()
+    line = lake.LineContour2DPlan(True, False, reach_px=310, mask_px=4000)
+    guide.observe(line, 0, walking=True, bank=Bank(1, 130, 0))
+    guide.leave_line()
+    guide.begin(10, "return")
+    guide.return_to_line(("right",))
+    lost = lake.LineContour2DPlan(False, False)
+    for n in range(5):
+        decision = guide.observe(lost, 10.1 + n / 10, walking=False)
+        assert decision.hold and not decision.pulse
+    for n in range(3):
+        assert guide.observe(line, 10.6 + n / 10, walking=False, bank=Bank(-1, 130, 0)).hold
+    for n in range(4):
+        guide.observe(line, 11 + n / 10, walking=n >= 2, bank=Bank(1, 130, 0))
+    assert not guide.searching and not guide.approach and guide.return_successes == 1
 
 
 def test_corner_reacquisition_requires_consistent_live_arm_not_wrong_turn():
@@ -188,6 +241,18 @@ def test_task_stopped_during_recovery_propagates_and_releases_input():
     assert not world._active_key_codes
 
 
+def test_confirmed_catch_resets_only_recovery_streak():
+    from maapetit.agent.inland_patrol import PatrolGuide
+
+    guide = PatrolGuide()
+    guide.observe(lake.LineContour2DPlan(True, False, reach_px=350, mask_px=4000), 0, walking=True)
+    guide.observe(lake.LineContour2DPlan(False, False), 1, walking=True)
+    assert guide.streak == 1
+    guide.note_catch()
+    assert guide.streak == 0 and list(guide.events) == [1]
+    assert guide.recent(1.1) is not None and guide.expired(31)
+
+
 def test_sustained_reloss_exhausts_streak_and_history_is_bounded():
     from maapetit.agent.inland_patrol import PatrolGuide, Phase
     guide = PatrolGuide()
@@ -249,6 +314,118 @@ def test_a_miss_just_before_real_open_end_still_stops_normally():
     for i in range(3):
         result = guide.observe(end, 0.2 + 0.1*i, walking=False)
     assert not result.hold and not guide.searching
+
+
+_SHORT_RETURN = lake.LineContour2DPlan(True, False, reach_px=155, dist_to_line_px=10, mask_px=8100, rear_px=8100)
+_REAR_END = lake.LineContour2DPlan(False, True, rear_px=9200, mask_px=9300)
+
+
+def _fast_return(origin=_SHORT_RETURN, trial=_SHORT_RETURN, route=None):
+    from maapetit.agent.inland_patrol import PatrolGuide
+
+    guide = PatrolGuide()
+    guide.route = route
+    guide.observe(origin, 0, walking=True)
+    guide.leave_line()
+    guide.return_to_line(("right",))
+    return guide, guide.observe(trial, 10, walking=False)
+
+
+@pytest.mark.parametrize("interval", [0.1, 0.25])
+def test_fast_return_walk_to_rear_only_end_needs_consecutive_confirmation(interval):
+    guide, trial = _fast_return()
+    assert not trial.hold
+    for n in range(3):
+        decision = guide.observe(_REAR_END, 10 + (n + 1) * interval, walking=n == 0)
+        assert not decision.pulse and not decision.yaw
+        if n < 2:
+            assert decision.hold and guide.searching and not guide.return_successes
+    assert not decision.hold and not guide.searching
+    assert guide.return_successes == 1 and not guide.approach
+    assert not guide.observe(_REAR_END, 10 + 4 * interval, walking=False).hold
+
+
+@pytest.mark.parametrize("frames", [3, 4], ids=["last-trial", "just-recovered"])
+def test_closed_route_cannot_end_during_or_just_after_return_verification(frames):
+    from maapetit.agent.inland_memory import RouteMemory
+    from maapetit.agent.inland_patrol import PatrolGuide
+    from .test_inland_memory import loop
+
+    for closed in (False, True):
+        guide = PatrolGuide()
+        guide.route = RouteMemory()
+        if closed:
+            loop(guide.route)
+        guide.observe(_SHORT_RETURN, 0, walking=True)
+        guide.leave_line()
+        guide.return_to_line(("right",))
+        guide.begin(10, "return")
+        for n in range(frames):
+            guide.observe(_SHORT_RETURN, 10.1 + n / 10, walking=n >= 2)
+        assert guide.searching == (frames == 3)
+        for n in range(3):
+            decision = guide.observe(_REAR_END, 10.5 + n / 10, walking=n == 0)
+            assert decision.hold == closed, (frames, closed)
+            assert guide.searching == closed
+
+
+def test_closed_route_miss_never_counts_short_end_votes():
+    from maapetit.agent.inland_memory import RouteMemory
+    from maapetit.agent.inland_patrol import PatrolGuide
+    from .test_inland_memory import loop
+
+    guide = PatrolGuide()
+    guide.route = RouteMemory()
+    loop(guide.route)
+    guide.observe(_SHORT_RETURN, 0, walking=True)
+    guide.observe(lake.LineContour2DPlan(False, False), 0.1, walking=True)
+    for n in range(3):
+        assert guide.observe(_REAR_END, 0.2 + n / 10, walking=False).hold
+    assert guide.searching
+
+
+def test_fast_return_rejects_stale_or_contradictory_end_evidence():
+    from dataclasses import replace
+    from maapetit.agent.inland_memory import RouteMemory
+    from maapetit.agent.inland_motion import Bank
+    from .test_inland_memory import loop
+
+    line, end = _SHORT_RETURN, _REAR_END
+    long = replace(line, reach_px=350)
+    bend = replace(line, preview_bearing_deg=32)
+    parallel = replace(line, dist_to_line_px=145, seed_xy=(785, 420), preview_xy=(785, 170))
+    bank = Bank(1, 130, 0)
+    route = RouteMemory()
+    loop(route)
+    for origin, trial, memory in (
+        (long, line, None), (line, long, None), (bend, line, None), (line, bend, None),
+        (line, parallel, None), (line, replace(line, rear_px=0), None), (line, line, route),
+    ):
+        guide, _ = _fast_return(origin, trial, memory)
+        for n in range(3):
+            assert guide.observe(end, 10.1 + n / 10, walking=n == 0).hold, (origin, trial, memory)
+        assert guide.searching and not guide.return_successes
+
+    for walking, late, middle, shore in (
+        (False, 0, end, bank), (True, 1, end, bank), (True, 0, end, Bank(-1, 130, 0)),
+        (True, 0, parallel, bank), (True, 0, replace(end, rear_px=1000), bank),
+        (True, 0, replace(end, rear_px=950, mask_px=1000), bank),
+        (True, 0, lake.LineContour2DPlan(False, False), bank),
+    ):
+        guide, _ = _fast_return()
+        for n, plan in enumerate((end, middle, end, end, end)):
+            decision = guide.observe(plan, 10.1 + late + n / 10, walking=walking and n == 0,
+                                     bank=shore if n == 1 else bank)
+            assert decision.hold and not decision.pulse, (walking, late, middle, shore)
+        assert guide.searching and not guide.return_successes
+
+
+@pytest.mark.parametrize("times", [(10.1, 10.1, 10.1), (10.1, 10.8, 10.9), (10.1, 10.2, 10.9)])
+def test_rear_only_votes_must_be_fresh_and_distinct(times):
+    guide, _ = _fast_return()
+    for n, now in enumerate(times):
+        assert guide.observe(_REAR_END, now, walking=n == 0).hold
+    assert guide.searching and not guide.return_successes
 
 
 def test_return_rejects_single_weak_fragment():

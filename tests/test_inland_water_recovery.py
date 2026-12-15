@@ -181,6 +181,53 @@ def test_startup_retries_before_turning_when_only_the_model_can_see_the_line(fai
     pulse.assert_not_called()
 
 
+@pytest.mark.parametrize("fault", [pond.OrtCtypesError, OSError])
+def test_fish_model_failure_keeps_real_bite_deadline_and_defers_cpu_until_idle(fault):
+    world = straight()
+    cpu = Mock(ready=True)
+    waiting = False
+    attempts = []
+    load_times = []
+    failures = []
+
+    def idle(_):
+        return not waiting or bool(world.swings)
+
+    def aim(*a, **kw):
+        nonlocal waiting
+        attempts.append(clock.perf_counter())
+        waiting = True
+        return lake.AimResult("hit_cast", world.capture(), drop_xy=(875, 410))
+
+    def detect(img, *, detector, **kw):
+        if not idle(img):
+            failures.append(clock.perf_counter())
+            raise fault("fish model offline")
+        if waiting:
+            assert detector is cpu
+            return []
+        return [lake._shadow(875, 410)]
+
+    def load(*, prefer_ort):
+        assert not prefer_ort and world.swings == 1
+        load_times.append(clock.perf_counter())
+        return cpu
+
+    vision = FakeFishingVision(rod_action_ready=True, tool_tab_ready=True, tool_visible_fn=idle,
+                               rod_equipped_fn=idle, rod_active_fn=lambda f: not idle(f))
+    with (lake._patrol_clock(world) as clock, patch.object(world, "sleep", side_effect=clock.sleep),
+          lake._paint_rod_status(world, idle), patch.object(pond, "get_fish_detector", return_value=Mock(ready=True)),
+          patch.object(pond, "get_reticle_classifier"), patch.object(pond, "FishDetectorAI", side_effect=load),
+          patch.object(pond, "detect_inland_fish_shadows", side_effect=detect),
+          patch.dict(pond.os.environ, MAAPETIT_POND_PERFORMANCE="0")):
+        result = run_world(world, vision, params={"max_grid_steps": 2, "bite_timeout": 8}, fish_detector_fn=None,
+                           inland_segmenter=_model(lambda *a, **kw: lake._right_bank(755)), aim_side_effect=aim)
+    assert result.succeeded and result.casts == world.swings == len(attempts) == 1
+    assert len(failures) == len(load_times) == 1 and 8 <= load_times[0] - attempts[0] < 11
+    assert not world.rod.recovery.restart_count and not world._active_key_codes
+    cpu.close.assert_called_once()
+
+
 def test_failure_while_waiting_for_bite_finishes_the_cast_before_retrying():
     world = straight()
     phase = "patrol"

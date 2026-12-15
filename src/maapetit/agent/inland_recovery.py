@@ -19,13 +19,17 @@ from maapetit.agent.fishing_vision import (
     run_reel_loop, score_catch_toast_frame,
 )
 from maapetit.agent.img_types import Frame
-from maapetit.agent.inland_motion import Bank
+from maapetit.agent.inland_motion import Bank, GroundMotion
 from maapetit.agent.navigation.controller import ForegroundInput
 from maapetit.agent.navigation.models import NavigationError
 from maapetit.agent.task_control import active_session, task_time
 
 
 RECOVERY_SECONDS = 55.0
+MAX_CONSECUTIVE_SCHOOL_FAILURES = 2
+_MAX_VETOES = 8
+_MAX_UNVERIFIED_STEPS = 40
+_RESUME_TRAVEL_PX = 15.0
 
 
 class PullDeferred(Exception):
@@ -70,6 +74,60 @@ class Checkpoint:
     steps: int
     bearing: float | None
     bank: Bank | None
+    generation: int
+
+
+@dataclass
+class PatrolProgress:
+    """One per task. Only failed work consumes budget, never a normal bite/reel wait."""
+    vetoes: int = 0
+    verify_idle: bool = False
+    failed_targets: int = 0
+    motion: GroundMotion = field(default_factory=GroundMotion)
+    travel: float = 0.0
+    walk_checks: int = 0
+
+    @property
+    def needs_travel(self) -> bool:
+        return self.failed_targets >= MAX_CONSECUTIVE_SCHOOL_FAILURES
+
+    @property
+    def stalled(self) -> bool:
+        return self.needs_travel and self.walk_checks >= _MAX_UNVERIFIED_STEPS
+
+    @property
+    def blocked(self) -> bool:
+        return self.vetoes >= _MAX_VETOES
+
+    def veto(self) -> None:
+        self.verify_idle = True
+        self.vetoes += 1
+
+    def invalidate_view(self) -> None:
+        self.travel = 0.0
+        self.motion.reset()
+
+    def advanced(self) -> None:
+        self.vetoes = self.failed_targets = self.walk_checks = 0
+        self.verify_idle = False
+        self.invalidate_view()
+
+    def observe_walk(self, frame: Frame, water: Frame | None, now: float, *, walking: bool) -> None:
+        # Measure only after an unsuccessful session. Neither camera rotation,
+        # elapsed time nor an issued key-down proves we left the old target.
+        if not self.failed_targets and not self.vetoes:
+            return
+        if not walking:
+            self.motion.reset()
+        step = self.motion.sample(frame, now, water)
+        if walking:
+            # Earlier, uneventful scans must not exhaust a future recovery.
+            if self.needs_travel:
+                self.walk_checks += 1
+            if step is not None and step[1] <= 0.6:
+                self.travel += step[0]
+                if self.travel >= _RESUME_TRAVEL_PX:
+                    self.advanced()
 
 
 @dataclass
@@ -83,8 +141,8 @@ class Recovery:
     restart_count: int = 0
     seconds: float = 0.0
     streak: int = 0
-    stable_since: float | None = None
-    last_stable: float = 0.0
+    stable_seconds: float = 0.0
+    last_stable: float | None = None
     started: float | None = None
     deadline: float = 0.0
     kind: str = ""
@@ -105,7 +163,8 @@ class Recovery:
         self.counts[kind] += 1
         self.kind, self.cause = kind, cause
         self.streak += 1
-        self.stable_since = None
+        self.stable_seconds = 0.0
+        self.last_stable = None
         self.level = self.checks = 0
         self.reset = self.restarted = self.locating = False
         self.awaiting_motion = None
@@ -142,7 +201,7 @@ class Recovery:
         if session is not None:
             session.evidence.observe("pond_recovery", event=detail, cause=self.cause)
 
-    def stable(self, runtime: Runtime, rod: RodRecovery, now: float) -> None:
+    def stable(self, runtime: Runtime, rod: RodRecovery, now: float, *, walking: bool = True) -> None:
         if self.started is not None:
             self.event(runtime, rod, self.level, Action.RESUMED)
             self.successes += 1
@@ -150,11 +209,12 @@ class Recovery:
             self.started = None
             self.locating = False
             self.awaiting_motion = None
-        if self.stable_since is None or now - self.last_stable > 1.5:
-            self.stable_since = now
-        elif now - self.stable_since >= 20:
-            self.streak = 0
-        self.last_stable = now
+        # Only adjacent walking observations earn time. A fishing break pauses it.
+        if walking and self.last_stable is not None and 0 < now - self.last_stable <= 1.5:
+            self.stable_seconds += now - self.last_stable
+            if self.stable_seconds >= 20:
+                self.streak = 0
+        self.last_stable = now if walking else None
 
     def failed(self, reason: str, rod: RodRecovery) -> None:
         self.terminal = reason
@@ -210,9 +270,12 @@ class RodRecovery:
     recovery: Recovery = field(default_factory=Recovery)
     # A pending cast is a receipt, not a target. A late settlement consumes it once.
     pending: tuple[int, bool] | None = None
+    cast_generation: int | None = None
+    timed_cancelled: bool = False
     dialogue_safe: Callable[[Frame], bool] | None = None
 
     def new_cast(self) -> None:
+        self.timed_cancelled = False
         self.attempts = 0
         self.handled.clear()
         self.last_click_crc = None
@@ -303,6 +366,39 @@ class RodRecovery:
 
     def finished(self) -> bool:
         return self.done is not None and self.done()
+
+    def finish_timed_cast(
+        self, runtime: PondRuntime, adapter: ForegroundInput, vision: FishingVision,
+        detector: DialogueDetector, *, capture: Callable[[], Frame | None], red_roi: tuple[int, int, int, int],
+    ) -> bool:
+        """A timed stop may retract once, never restart, land a fish or dismiss a dialog."""
+        adapter.release()
+        if self.recovery.started is not None or not vision.rod_action_ready:
+            return False
+        deadline = task_time.monotonic() + 4.0
+        previous = Screen.UNKNOWN
+        for _ in range(28):
+            if runtime.stopped or task_time.monotonic() >= deadline or adapter.generation != self.cast_generation:
+                return False
+            frame = capture()
+            if frame is None or runtime.stopped:
+                return False
+            self.screen = self.observe(runtime, vision, detector, frame, red_roi)
+            now = task_time.monotonic()
+            if runtime.stopped or now >= deadline or adapter.generation != self.cast_generation:
+                return False
+            if self.screen not in (Screen.IDLE, Screen.LINE, Screen.UNKNOWN, Screen.TRANSITION):
+                return False
+            if self.screen == previous == Screen.IDLE:
+                self.pending = None
+                return True
+            if (self.screen == previous == Screen.LINE and not self.timed_cancelled
+                    and not self.attempts and not self.handled and now >= self.next_click):
+                self.attempts += 1
+                runtime.retract()
+            previous = self.screen
+            runtime.sleep(0.15)
+        return False
 
     def confirm(
         self, runtime: Runtime, adapter: ForegroundInput, vision: FishingVision,
@@ -416,6 +512,11 @@ class PondRuntime(Runtime):
         super()._foreground_guard(require_foreground=require_foreground)
         self._remaining()
         self._check_frame_generation()
+
+    def _foreground_input(self) -> ForegroundInput:
+        adapter = super()._foreground_input()
+        adapter.verify_press = self._check_frame_generation
+        return adapter
 
     def _check_frame_generation(self) -> None:
         session = active_session()

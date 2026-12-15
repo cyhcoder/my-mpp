@@ -134,6 +134,8 @@ class ForegroundInput:
     platform_mode: str
     supports_background_window_messages: bool
     capture_requires_foreground: bool
+    # check() can wait through a focus change. Revalidate frame-bound presses only, never releases.
+    verify_press: Callable[[], None] | None = None
 
     def __new__(cls, *args, **kwargs):
         if cls is ForegroundInput:
@@ -299,6 +301,8 @@ class ForegroundInput:
 
     def _down(self, binding):
         self.check()
+        if binding.kind == "key" and self.verify_press is not None:
+            self.verify_press()
         if binding.kind == "key" and binding.code in self.held:
             return
         if binding.kind == "mouse":
@@ -582,6 +586,8 @@ class LinuxForegroundInput(ForegroundInput):
             # MaaFramework 5.14.2 UInput 把 X1/X2 映射成 BTN_LEFT，静默降级会误触发主键。
             raise NavigationError("Linux 输入不支持鼠标侧键。")
         self.check()
+        if self.verify_press is not None:
+            self.verify_press()
         if verify_position is not None:
             verify_position()
         self.buttons.add(button)
@@ -1590,6 +1596,8 @@ class Win32ForegroundInput(ForegroundInput):
         if button not in (0, 1, 2, 3, 4):
             raise NavigationError("鼠标按键未登记。")
         self.check()
+        if self.verify_press is not None:
+            self.verify_press()
         # Maa Seize touch_down relocates the cursor before pressing. Scene
         # buttons must only press, otherwise that warp can turn the camera.
         # Only recenter when the OS cursor has escaped the game's safe client bounds
@@ -1720,7 +1728,10 @@ def _send_relative_move_once(controller: ControllerProtocol, adapter: Foreground
         return adapter._relative_move_fallback(dx, dy)
 
 
-def relative_camera(controller: ControllerProtocol, dx: int, dy: int, *, humanize: bool | str | None = None) -> bool:
+def relative_camera(
+    controller: ControllerProtocol, dx: int, dy: int, *,
+    humanize: bool | str | None = None, expected_generation: int | None = None,
+) -> bool:
     """Prefer native Maa relative motion; bounded fallback for older Seize builds.
 
     This is part of the application, not a computer-use testing workaround.
@@ -1742,6 +1753,8 @@ def relative_camera(controller: ControllerProtocol, dx: int, dy: int, *, humaniz
     session = active_session()
     if session is not None:
         adapter.check()
+        if expected_generation is not None and session.generation != expected_generation:
+            return False
     if not adapter.foreground():
         return False
     profile = _resolve_motion_profile(humanize, session)

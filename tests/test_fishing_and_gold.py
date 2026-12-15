@@ -2691,6 +2691,32 @@ class TestReelLoopOptimalStrategy(unittest.TestCase):
                 self.assertEqual(res.outcome, "missing_frame" if missing else "recast")
                 self.assertEqual([kind for _, kind in adapter.events], ["down", "up"])
 
+    def test_pond_does_not_repress_after_reticle_or_focus_change_during_release(self) -> None:
+        for event in ("reticle", "focus"):
+            with self.subTest(event=event):
+                adapter = self._FakeClockAdapter()
+                adapter.generation = 0
+
+                def sleep(seconds):
+                    adapter.now += seconds
+                    if not adapter.buttons and event == "focus":
+                        adapter.generation = 1
+                    return True
+
+                vision = SimpleNamespace(
+                    tool_tab_ready=True, rod_action_ready=True, is_tool_visible=lambda _: False,
+                    is_fishing_rod_equipped=lambda _: False, is_fishing_rod_active=lambda _: False,
+                    detect_red_line=lambda _f, region=None: None,
+                )
+                result = fv_mod.run_reel_loop(
+                    adapter, vision, sleep_fn=sleep, now_fn=lambda: adapter.now, is_stopped=lambda: False,
+                    capture_frame=lambda: np.full((4, 4, 3), not adapter.buttons, np.uint8),
+                    detect_reticle=lambda f: object() if event == "reticle" and f[0, 0, 0] else None,
+                    reel_timeout=2.5, hdr_guard=True, guard_recast=True,
+                )
+                self.assertEqual([e for _, e in adapter.events], ["down", "up"])
+                self.assertEqual(result.outcome, "recast" if event == "reticle" else "focus_lost")
+
     def test_pond_reel_waits_for_idle_without_pulses_after_gain_toast(self) -> None:
         adapter = self._FakeClockAdapter()
 

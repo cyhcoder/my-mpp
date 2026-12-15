@@ -34,6 +34,7 @@ from maapetit.agent.daily.runtime import RESOURCE
 from maapetit.agent.time_budget import timed_fn
 
 if TYPE_CHECKING:
+    from maapetit.agent.navigation.controller import ControllerProtocol
     from maapetit.agent.protocols import (
         CoastalVisionProtocol,
         FishingVisionProtocol,
@@ -5067,6 +5068,17 @@ def aim_and_cast_reticle(
         if generation is not None and getattr(adapter, "generation", None) != generation:
             raise _AimInterrupted
 
+    def _aim_move(controller: ControllerProtocol, dx: int, dy: int, *, humanize: bool) -> bool:
+        # A pause between chunks releases LMB. Further deltas would pan the camera.
+        if generation is None:
+            return relative_camera(controller, dx, dy, humanize=humanize)
+        _check_hold()
+        if runtime.stopped or relative_camera(
+            controller, dx, dy, humanize=humanize, expected_generation=generation,
+        ) is False:
+            raise _AimInterrupted
+        return True
+
     def _detect_reticle(img: Frame, hint: tuple[int, int] | None = None) -> CastReticle | None:
         _check_hold()
         return detect_runtime_reticle(coastal, runtime, img, hint_xy=hint)
@@ -5177,7 +5189,7 @@ def aim_and_cast_reticle(
                 if unhide_upward_on_miss and not settling and missing_ret_streak in (2, 3, 4):
                     if missing_ret_streak == 2:
                         runtime.log("未识别到抛竿落点，疑似被岸边草地遮挡，尝试上移落点显露。", detail=True)
-                    relative_camera(runtime.controller, 0, -240, humanize=False)
+                    _aim_move(runtime.controller, 0, -240, humanize=False)
                     runtime.sleep(0.09)
                     continue
                 if missing_ret_streak >= max_missing:
@@ -5334,7 +5346,7 @@ def aim_and_cast_reticle(
                     detect_reticle=_detect_reticle,
                     scan_fish=_scan_fish,
                     abort_check=abort_check,
-                    move_fn=relative_camera,
+                    move_fn=_aim_move,
                     monotonic_fn=task_time.monotonic,
                 )
                 if not isinstance(recheck_res, _RecheckContinue):
@@ -5367,7 +5379,7 @@ def aim_and_cast_reticle(
                     servo=servo,
                     evidence=evidence,
                     detect_reticle=_detect_reticle,
-                    move_fn=relative_camera,
+                    move_fn=_aim_move,
                 )
                 if direct_res.center_nudge_used:
                     center_nudges_done += 1
@@ -5512,7 +5524,7 @@ def aim_and_cast_reticle(
                     probing=isinstance(phase, _MicroProbing) and phase.step > 0,
                 )
             servo.send_split(
-                runtime.controller, ret, move_delta[0], move_delta[1], move_fn=relative_camera,
+                runtime.controller, ret, move_delta[0], move_delta[1], move_fn=_aim_move,
                 between_chunks=(lambda: runtime.sleep(_CAST_CHUNK_GAP_S)) if step_outcome.direct else None,
             )
             if trace_approach:
@@ -5550,6 +5562,17 @@ def aim_and_cast_reticle(
                 )
 
         _check_hold()
+        # Capture buffers may be reused. Keep the locked pond view for the live box
+        # before pull/settle or caller captures; a pull hit updates the ring, not the fish.
+        pond_target_frame = None
+        if (
+            approach_tuning is not None and approach_tuning.track_initial_target
+            and isinstance(loop_exit, (_ExitHitLocked, _ExitNeedCancelPull))
+            and loop_exit.target is not None and loop_exit.target.live_synced
+            and evidence.last_aim_frame is not None
+        ):
+            pond_target_frame = evidence.last_aim_frame.copy()
+
         if isinstance(loop_exit, _ExitStaminaExhausted):
             plan = _ReleaseStamina(frame=loop_exit.frame)
         elif isinstance(loop_exit, _ExitUserStopped):
@@ -5572,13 +5595,15 @@ def aim_and_cast_reticle(
                 servo=servo,
                 evidence=evidence,
                 detect_reticle=_detect_reticle,
-                move_fn=relative_camera,
+                move_fn=_aim_move,
                 ocean_side=ocean_side,
                 cancel_direction=cancel_direction,
                 verify_fish_before_release=verify_fish_before_release,
                 quality_policy=quality_policy,
                 track_coastal_target=track_coastal_target,
             )
+        if pond_target_frame is not None:
+            evidence.last_aim_frame = pond_target_frame
     except _AimInterrupted:
         return AimResult("cancelled", evidence.last_frame, cancel_reason="input_interrupted")
     finally:
