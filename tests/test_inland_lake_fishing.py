@@ -1841,6 +1841,19 @@ class InlandControlTests(unittest.TestCase):
             self.assertEqual(moves, [(dx, 0) for dx in expected])
 
 
+def _paint_rod_status(world, idle):
+    # The tile simulator does not render a fishing HUD. Keep its pixels consistent with the
+    # simulated rod predicate, including when an input succeeds without character movement.
+    capture = world.capture
+
+    def render():
+        frame = capture()
+        frame[-1, 0, 0] = int(idle(frame))
+        return frame
+
+    return patch.object(world, "capture", side_effect=render)
+
+
 @contextlib.contextmanager
 def _patrol_clock(world: _VirtualTileWorld):
     now = 0.0
@@ -2185,6 +2198,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             _patrol_clock(world) as clock,
             patch.object(world, "sleep", side_effect=clock.sleep),
             patch.object(world, "click_mouse", side_effect=retract),
+            _paint_rod_status(world, idle),
         ):
             result = self._run_world(
                 world, params={"max_grid_steps": 1, "approach_shore": False}, fishing_vision=vision,
@@ -2193,6 +2207,34 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         self.assertTrue(result.succeeded)
         self.assertEqual((result.casts, result.catches, result.grid_steps), (1, 0, 1))
         self.assertEqual(clicks, [0])
+
+    def test_delayed_idle_after_two_retracts_resumes_patrol(self) -> None:
+        world = _VirtualTileWorld({}, route_style="line")
+        capture = world.capture
+
+        def live_frame():
+            frame = capture()
+            frame[1, 1, 0] = int(clock.perf_counter() * 10)
+            return frame
+
+        with (
+            _patrol_clock(world) as clock, patch.object(world, "sleep", side_effect=clock.sleep),
+            patch.object(world, "capture", side_effect=live_frame),
+        ):
+            def idle(_frame):
+                return clock.perf_counter() >= 6.2
+
+            vision = FakeFishingVision(
+                tool_tab_ready=True, rod_action_ready=True, tool_visible_fn=idle,
+                rod_equipped_fn=idle, rod_active_fn=lambda frame: not idle(frame),
+            )
+            status, _ = ilf._guard_patrol_frame(
+                world, world, ilf._ContinuousLinePatrol(), world.capture(), f_vision=vision,
+                fd_vision=_DummyFoodVision(), detector=_DummyDialogueDetector(),
+                net_guard=_DummyNetworkGuard(), counters=ilf._SessionCounters(), skip_zones=[], auto_eat=False,
+            )
+            self.assertEqual((status, world.swings), ("continue", 2))
+            self.assertTrue(idle(None))
 
     def test_patrol_rechecks_the_active_rod_and_bounds_recovery_clicks(self) -> None:
         for state in ("idle_rod", "tab_only", "stuck", "stopped"):
@@ -2223,7 +2265,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                     )
                     if state != "tab_only":
                         self.assertEqual(status, "stopped" if state == "stopped" else "continue")
-                self.assertEqual(world.swings, 2 if state == "stuck" else 0)
+                self.assertEqual(world.swings, 1 if state == "stuck" else 0)  # No second click on a frozen frame.
                 if state != "tab_only":
                     self.assertFalse(patrol.walking)
 
@@ -2242,7 +2284,8 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             tool_tab_ready=True, rod_action_ready=True, tool_visible_fn=idle,
             rod_equipped_fn=idle, rod_active_fn=lambda frame: not idle(frame),
         )
-        with _patrol_clock(world) as clock, patch.object(world, "sleep", side_effect=clock.sleep):
+        with (_patrol_clock(world) as clock, patch.object(world, "sleep", side_effect=clock.sleep),
+              _paint_rod_status(world, idle)):
             result = self._run_world(
                 world, params={"max_grid_steps": 1, "max_catches": 2, "approach_shore": False},
                 fishing_vision=vision, fish_detector_fn=lambda _: [_shadow(875 if not attempts else 935, 405)],
@@ -2267,7 +2310,8 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             tool_tab_ready=True, rod_action_ready=True, tool_visible_fn=idle,
             rod_equipped_fn=idle, rod_active_fn=lambda frame: not idle(frame),
         )
-        with _patrol_clock(world) as clock, patch.object(world, "sleep", side_effect=clock.sleep):
+        with (_patrol_clock(world) as clock, patch.object(world, "sleep", side_effect=clock.sleep),
+              _paint_rod_status(world, idle)):
             result = self._run_world(
                 world, params={"max_grid_steps": 1, "approach_shore": False}, fishing_vision=vision,
                 fish_detector_fn=lambda _: [] if world.swings else [_shadow(875, 405)], aim_side_effect=aim,
@@ -2468,12 +2512,12 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         hit = OCRHit(ilf.MULTIPLAYER_VITALITY_EXHAUSTED_KEYWORDS[0], (0, 0, 10, 10))
         with patch.object(runtime, "ocr", return_value=[hit]) as ocr, patch.object(runtime, "find_text") as find:
             runtime.capture_horizontal_scale = 1.0
-            self.assertTrue(ilf._vitality_exhausted(runtime, frame, crop=True))
+            self.assertTrue(ilf._pond_stop_cue(runtime, frame, crop=True))
             self.assertEqual(ocr.call_args.kwargs["roi"], (0, 0, w, h))
             np.testing.assert_array_equal(ocr.call_args.kwargs["frame"], frame[y:y + h, x:x + w])
             find.assert_not_called()
             runtime.capture_horizontal_scale = 0.8
-            ilf._vitality_exhausted(runtime, frame, crop=True)
+            ilf._pond_stop_cue(runtime, frame, crop=True)
             self.assertIs(find.call_args.kwargs["frame"], frame)
             self.assertEqual(find.call_args.kwargs["roi"], ilf.CENTER_TOAST_ROI)
             ocr.assert_called_once()
@@ -2822,9 +2866,11 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                 self._run_world(
                     world, params={"max_grid_steps": 1, "approach_shore": False},
                     fish_detector_fn=lambda _: next(scans, []), stats_tracker=tracker,
+                    fishing_vision=FakeFishingVision(rod_action_ready=True, rod_equipped_fn=lambda _: True),
                     aim_side_effect=lambda *_a, **_kw: AimResult("hit_cast", frame, drop_xy=(875, 405)),
                 )
                 self.assertEqual((tracker.escaped, tracker.timeouts), expected)
+                self.assertEqual(world.swings, 0)  # The live idle rod must suppress both timeout and escape clicks.
 
     def test_near_opposite_bank_is_not_a_replacement_after_a_short_shore_step(self) -> None:
         world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 1)}, route_style="line")
@@ -3210,13 +3256,28 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             caught_spots.add("leg2")
             return CastCaught(name="锦鲤", rarity="gold", is_new=True)
 
-        result = self._run_world(
-            world,
-            params={"route_end_mode": "stop", "max_grid_steps": 80, "no_catch_stop_minutes": 0},
-            fish_detector_fn=_detect_fish,
-            aim_side_effect=_fake_aim,
-            reel_side_effect=_fake_reel,
-        )
+        # The simulator moves only during wait(), unlike a held key in the game. Pin the scan
+        # cost that produced the 134 -> 94 px short return leg instead of timing the CI host.
+        wait, plan = world.wait, ilf._plan_pond_line
+
+        def move(seconds, **kwargs):
+            clock.sleep(seconds)
+            wait(seconds, **kwargs)
+
+        def timed_plan(*args, **kwargs):
+            clock.sleep(0.015)
+            return plan(*args, **kwargs)
+
+        with (_patrol_clock(world) as clock, patch.object(world, "sleep", side_effect=clock.sleep),
+              patch.object(ilf, "_plan_pond_line", side_effect=timed_plan)):
+            world.wait.side_effect = move
+            result = self._run_world(
+                world,
+                params={"route_end_mode": "stop", "max_grid_steps": 80, "no_catch_stop_minutes": 0},
+                fish_detector_fn=_detect_fish,
+                aim_side_effect=_fake_aim,
+                reel_side_effect=_fake_reel,
+            )
 
         self.assertTrue(result.succeeded)
         self.assertEqual(result.stop_reason, "到达路线终点")
@@ -4566,7 +4627,7 @@ class InlandLakeBlockingPopupTests(unittest.TestCase):
                 auto_eat=False,
                 popup_state=state_a,
             )
-            self.assertEqual(st, "ok")
+            self.assertEqual(st, "continue")  # Do not walk through a translucent modal.
             self.assertEqual(state_a.blurred_rod_occluded_streak, expected_streak)
             self.assertEqual(rt_a.clicks, [])
 
@@ -4645,7 +4706,7 @@ class InlandLakeBlockingPopupTests(unittest.TestCase):
         self.assertIs(out_b, idle_frame)
         self.assertEqual(rt_b.clicks, [(1134, 654, True), (640, 675, True)])
 
-        # Case C: No modal text (e.g. player simply unequipped rod) never clicks and never aborts.
+        # Case C: No modal text: stay stopped and recheck, with no speculative input.
         rt_c = _PopupReplayRuntime(lambda: blur_card, lambda **_: [])
         state_c = ilf._PatrolPopupState(blurred_rod_occluded_streak=3)
         st_c, _ = ilf._guard_patrol_frame(
@@ -4662,7 +4723,7 @@ class InlandLakeBlockingPopupTests(unittest.TestCase):
             auto_eat=False,
             popup_state=state_c,
         )
-        self.assertEqual(st_c, "ok")
+        self.assertEqual(st_c, "continue")
         self.assertEqual(rt_c.clicks, [])
         self.assertGreater(state_c.next_blurred_recovery_at, 0.0)
 
@@ -4697,8 +4758,8 @@ class InlandLakeBlockingPopupTests(unittest.TestCase):
         vision = _PopupVisionStub(idle_frames={id(idle_frame)})
         state = ilf._PatrolPopupState()
 
-        # First 2 ticks press skip; 3rd tick escalates to blocking-popup dismissal and claims the card.
-        for expected_skips in (1, 2):
+        # An ambiguous dialogue is not permission to press skip. OCR claims the known card on tick 3.
+        for _ in range(2):
             st, _ = ilf._guard_patrol_frame(
                 rt,  # type: ignore[arg-type]
                 _PopupAdapterStub(),  # type: ignore[arg-type]
@@ -4714,7 +4775,7 @@ class InlandLakeBlockingPopupTests(unittest.TestCase):
                 popup_state=state,
             )
             self.assertEqual(st, "continue")
-            self.assertEqual(len(rt.keys), expected_skips)
+            self.assertEqual(rt.keys, [])
             self.assertEqual(rt.clicks, [])
 
         st, out = ilf._guard_patrol_frame(
@@ -4733,7 +4794,7 @@ class InlandLakeBlockingPopupTests(unittest.TestCase):
         )
         self.assertEqual(st, "continue")
         self.assertIs(out, idle_frame)
-        self.assertEqual(len(rt.keys), 2)
+        self.assertEqual(rt.keys, [])
         self.assertEqual(rt.clicks, [(630, 635, False)])
         self.assertEqual(state.consecutive_skip_ticks, 0)
         self.assertEqual(len(pitch_calls), 1)
@@ -4757,7 +4818,7 @@ class InlandLakeBlockingPopupTests(unittest.TestCase):
         def _capture():
             capture_idx[0] += 1
             # Let startup see the clean white line, then show an unsafe payment overlay during patrol.
-            if capture_idx[0] <= 2:
+            if capture_idx[0] <= 3:  # Gear check, startup popup scan, initial line.
                 return world_capture()
             return blocked_frame
 
@@ -4903,7 +4964,7 @@ class InlandLakeBlockingPopupTests(unittest.TestCase):
 
         self.assertTrue(res.succeeded)
         self.assertEqual(res.stop_reason, "到达路线终点")
-        self.assertEqual(equip_calls[0], 2)
+        self.assertEqual(equip_calls[0], 1)  # Never open the wheel over the card.
         self.assertEqual(clicks, [(630, 635, False)])
 
     def test_startup_rod_equip_failure_on_unobstructed_hud_skips_blurred_ocr(self) -> None:
@@ -4961,7 +5022,7 @@ class InlandLakeBlockingPopupTests(unittest.TestCase):
         self.assertEqual(ocr_calls[0], 0)
         self.assertEqual(sleeps, [])
 
-    def test_patrol_guard_dialogue_false_positive_throttles_ocr_and_converges_to_overlay_blocked(self) -> None:
+    def test_patrol_guard_payment_dialogue_false_positive_stops_without_skip(self) -> None:
         risky_frame = np.full((720, 1280, 3), 24, dtype=np.uint8)
         idle_frame = np.full((720, 1280, 3), 120, dtype=np.uint8)
         risky_hits = [
@@ -4969,79 +5030,21 @@ class InlandLakeBlockingPopupTests(unittest.TestCase):
             OCRHit("立即续费", (560, 560, 160, 36)),
             OCRHit("支付", (560, 620, 120, 36)),
         ]
-        dismiss_ticks: list[int] = []
-        force_ocr_calls: list[bool] = []
-
         class _StickyWarmDetector:
             def detect(self, frame):
-                return SimpleNamespace(kind="dialogue") if frame is risky_frame else None
+                return SimpleNamespace(kind="typing") if frame is risky_frame else None
 
-        class _TrackingNetGuard:
-            def check_and_recover(self, _rt, frame, **kwargs):
-                from maapetit.agent.network_recovery import NetworkOk
-
-                if kwargs.get("force_ocr"):
-                    force_ocr_calls.append(True)
-                return NetworkOk(frame=frame)
-
-        rt = _PopupReplayRuntime(
-            lambda: risky_frame,
-            lambda *, roi, frame: risky_hits if frame is risky_frame else [],
-        )
-        patrol = self._make_patrol([])
-        vision = _PopupVisionStub(idle_frames={id(idle_frame)})
+        rt = _PopupReplayRuntime(lambda: risky_frame, lambda *, roi, frame: risky_hits)
         counters = ilf._SessionCounters()
-        state = ilf._PatrolPopupState()
-
-        orig_dismiss = ilf.dismiss_fishing_blocking_popup
-
-        def _spy_dismiss(runtime, frame=None, **kwargs):
-            dismiss_ticks.append(state.consecutive_skip_ticks)
-            return orig_dismiss(runtime, frame, **kwargs)
-
-        with patch.object(ilf, "dismiss_fishing_blocking_popup", side_effect=_spy_dismiss):
-            for tick in range(1, 12):
-                st, _ = ilf._guard_patrol_frame(
-                    rt,  # type: ignore[arg-type]
-                    _PopupAdapterStub(),  # type: ignore[arg-type]
-                    patrol,
-                    risky_frame,
-                    f_vision=vision,  # type: ignore[arg-type]
-                    fd_vision=_DummyFoodVision(),  # type: ignore[arg-type]
-                    detector=_StickyWarmDetector(),  # type: ignore[arg-type]
-                    net_guard=_TrackingNetGuard(),  # type: ignore[arg-type]
-                    counters=counters,
-                    skip_zones=[],
-                    auto_eat=False,
-                    popup_state=state,
-                )
-                self.assertEqual(st, "continue")
-                self.assertEqual(rt.clicks, [])
-                self.assertEqual(len(rt.keys), tick)
-
-            # 12th consecutive tick converges to `overlay_blocked` instead of looping `skip` forever.
-            st, _ = ilf._guard_patrol_frame(
-                rt,  # type: ignore[arg-type]
-                _PopupAdapterStub(),  # type: ignore[arg-type]
-                patrol,
-                risky_frame,
-                f_vision=vision,  # type: ignore[arg-type]
-                fd_vision=_DummyFoodVision(),  # type: ignore[arg-type]
-                detector=_StickyWarmDetector(),  # type: ignore[arg-type]
-                net_guard=_TrackingNetGuard(),  # type: ignore[arg-type]
-                counters=counters,
-                skip_zones=[],
-                auto_eat=False,
-                popup_state=state,
-            )
-
+        st, _ = ilf._guard_patrol_frame(
+            rt, _PopupAdapterStub(), self._make_patrol([]), risky_frame,
+            f_vision=_PopupVisionStub(idle_frames={id(idle_frame)}), fd_vision=_DummyFoodVision(),
+            detector=_StickyWarmDetector(), net_guard=_DummyNetworkGuard(), counters=counters,
+            skip_zones=[], auto_eat=False, popup_state=ilf._PatrolPopupState(),
+        )
         self.assertEqual(st, "overlay_blocked")
-        self.assertEqual(dismiss_ticks, [3, 6, 9, 12])
-        self.assertEqual(force_ocr_calls, [True])
-        self.assertEqual(rt.clicks, [])
-        self.assertEqual(counters.stop_reason, "页面被阻挡,无法继续运行")
-        self.assertEqual(counters.telemetry_stop_reason, "overlay_blocked")
-        self.assertEqual(rt.diagnostics, [("inland_hidden_hud_stuck", "主界面工具栏持续被未知界面遮挡")])
+        self.assertEqual((rt.clicks, rt.keys), ([], []))
+        self.assertIn("人工确认", counters.stop_reason)
 
 
 if __name__ == "__main__":

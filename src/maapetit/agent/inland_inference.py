@@ -2,19 +2,35 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import BrokenExecutor, CancelledError, ThreadPoolExecutor
 import ctypes
+import logging
 import os
 import sys
 import time
 
+import cv2
+
 from maapetit.agent.coastal_ai import FishDetectorAI, FishPrediction
 from maapetit.agent.img_types import Frame
 from maapetit.agent.inland_ai import InlandSegResult
+from maapetit.agent.navigation.models import NavigationError
+from maapetit.agent.ort_ctypes import OrtCtypesError
+from maapetit.agent.task_control import TaskStopped
 
 
 # Cumulative CPU ticks (total, idle) and physical memory load in percent.
 type _Load = tuple[int, int, float]
+_WORKER_ERRORS = (BrokenExecutor, CancelledError, OrtCtypesError, cv2.error, OSError, MemoryError)
+
+
+def _failure_priority(error: BaseException) -> int:
+    """Do not let a retryable model error mask a stop or a bug in the other model."""
+    if not isinstance(error, Exception) or isinstance(error, TaskStopped):
+        return 3
+    if isinstance(error, NavigationError):
+        return 2
+    return 0 if isinstance(error, _WORKER_ERRORS) else 1
 
 
 def _windows_load() -> _Load | None:
@@ -61,6 +77,8 @@ def _system_load() -> _Load | None:
             return _windows_load()
         if sys.platform == "darwin":
             return _mac_load()
+    except NavigationError:  # Includes TaskStopped; both are ValueErrors.
+        raise
     except (AttributeError, OSError, ValueError, ZeroDivisionError):
         pass
     return None
@@ -101,14 +119,49 @@ class PondInference:
         self, frame: Frame, segment: Callable[[Frame], InlandSegResult | None],
     ) -> tuple[InlandSegResult | None, FishPrediction | None]:
         if self._detector is None or not self._can_overlap():
+            self.close()
             return segment(frame), None  # The normal detector will run inline.
-        if self._worker is None:
-            self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pond-fish")
-        proposal = self._worker.submit(self._detector.predict, frame)
-        masks = segment(frame)
-        return masks, proposal.result()
+        try:
+            if self._worker is None:
+                self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pond-fish")
+            proposal = self._worker.submit(self._detector.predict, frame)
+        except (OSError, MemoryError, RuntimeError) as error:
+            # Thread creation/submission can raise RuntimeError; model code must not get that exemption.
+            self._disable_overlap(error)
+            return segment(frame), None
+        except BaseException:
+            # submit() may have enqueued the frame before starting the thread.
+            self.close()
+            raise
+
+        try:
+            masks = segment(frame)
+        except BaseException as error:
+            # The capture buffer may be reused immediately after scan, even on a stop.
+            self.close()
+            if not proposal.cancelled() and (other := proposal.exception()) is not None:
+                if _failure_priority(other) > _failure_priority(error):
+                    raise other from error
+                raise error from other
+            raise
+
+        try:
+            return masks, proposal.result()
+        except _WORKER_ERRORS as error:
+            self._disable_overlap(error)
+            return masks, None
+        except BaseException:
+            self.close()
+            raise
+
+    def _disable_overlap(self, error: Exception) -> None:
+        # One failed parallel attempt per task. Leave the shared detector and its backend alone.
+        self.close()
+        self._detector = None
+        logging.getLogger(__name__).warning("Pond scan switched to serial inference (%s)", type(error).__name__)
 
     def close(self) -> None:
+        self._overlap = False
         if self._worker is not None:
             self._worker.shutdown(wait=True, cancel_futures=True)
             self._worker = None

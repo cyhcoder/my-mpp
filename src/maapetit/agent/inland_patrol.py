@@ -234,7 +234,7 @@ class PatrolGuide:
                     self.begin(now, "abrupt_end")
         obs = Observation(now, plan.bearing_deg, plan.preview_bearing_deg, plan.dist_to_line_px, plan.reach_px, bank)
         if self.searching:
-            result = self._recover(plan, obs, parallel)
+            result = self._recover(plan, obs, parallel, walking=walking)
             if self.searching:
                 return result
         if walking and plan.found and not plan.at_dead_end:
@@ -267,7 +267,7 @@ class PatrolGuide:
         self.history.clear()
         return Decision()
 
-    def _recover(self, plan: LineContour2DPlan, obs: Observation, parallel: bool) -> Decision:
+    def _recover(self, plan: LineContour2DPlan, obs: Observation, parallel: bool, *, walking: bool) -> Decision:
         assert self.started is not None
         if self.expired(obs.time):
             self._record(obs.time, False)
@@ -302,8 +302,19 @@ class PatrolGuide:
                 return self._verified(obs.time)
         else:
             self.end_votes = 0
-        if usable or reached_end:
-            prev = self.candidate
+        # The first verified walking step can shorten the last open leg below 130px.
+        # Only grant the existing second trial, never accept a short fragment from rest.
+        prev = self.candidate
+        shortening = (
+            self.reason == "return" and self.near_end and self.trial == 1 and walking
+            and prev is not None and 0 < obs.time - prev.time <= 0.6 and 130 <= prev.reach < 200
+            and plan.found and not plan.at_dead_end and not parallel and same_side and not self.turn_sign
+            and plan.mask_px >= 600 and plan.rear_px >= 900 and 90 <= obs.reach < 130
+            and 12 <= prev.reach - obs.reach <= 65 and max(prev.offset, obs.offset) <= 65
+            and abs(obs.bearing) < 25 and abs(obs.bearing - prev.bearing) <= 12
+            and not (self.route and self.route.matched)
+        )
+        if usable or shortening or reached_end:
             if (not prev or obs.time - prev.time > 0.6 or (not reached_end and (
                     abs(obs.bearing - prev.bearing) > 22 or abs(obs.offset - prev.offset) > 45))):
                 self.consistent = self.trial = 0

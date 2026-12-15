@@ -23,6 +23,7 @@ import math
 import os
 from pathlib import Path
 from typing import Any, Literal, assert_never
+from threading import Lock
 import time as wall_time
 import zlib
 
@@ -40,7 +41,7 @@ from maapetit.agent.claim_assist import (
     warn_if_invalid_scheduled_footprints_time,
 )
 from maapetit.agent.client_config import parse_custom_param
-from maapetit.agent.coastal_ai import FishPrediction, get_fish_detector, get_reticle_classifier
+from maapetit.agent.coastal_ai import FishDetectorAI, FishPrediction, get_fish_detector, get_reticle_classifier
 from maapetit.agent.coastal_samples import CoastalSampleCollector, submit_aim_samples
 from maapetit.agent.coastal_vision import (
     COAST_RED_LINE_ROI,
@@ -59,7 +60,7 @@ from maapetit.agent.coastal_vision import (
     resolve_coastal_cast_strategy,
 )
 from maapetit.agent.daily.exploration import DialogueDetector
-from maapetit.agent.daily.runtime import Runtime
+from maapetit.agent.daily.runtime import FULL_ROI
 from maapetit.agent.file_io import read_json, write_json
 from maapetit.agent.fishing_shared import (
     CastCaught,
@@ -92,6 +93,8 @@ from maapetit.agent.fishing_vision import (
     CENTER_TOAST_ROI,
     MULTIPLAYER_VITALITY_EXHAUSTED_KEYWORDS,
     FishingVision,
+    _overlay_label,
+    _unknown_overlay_unsafe,
     detect_incoming_call_popup,
     dismiss_fishing_blocking_popup,
     ensure_fishing_rod_equipped,
@@ -107,8 +110,7 @@ from maapetit.agent.fishing_vision import (
     radiant_screenshot_dir,
     recognize_catch_info,
     recover_unknown_fishing_overlay,
-    retract_cast_and_wait,
-    retract_if_line_still_active,
+    score_catch_toast_frame,
     run_reel_loop,
 )
 from maapetit.agent.food_vision import FoodVision, dismiss_overeat_confirm, perform_safe_eat
@@ -148,6 +150,8 @@ from maapetit.agent.inland_inference import PondInference
 from maapetit.agent.inland_memory import RouteMemory
 from maapetit.agent.inland_motion import shoreline
 from maapetit.agent.inland_patrol import Decision, PatrolGuide, Phase
+from maapetit.agent.inland_recovery import RECOVERY_SECONDS, Action, Checkpoint, PondFault, RodRecovery
+from maapetit.agent.inland_recovery import PondRuntime as Runtime
 from maapetit.agent.navigation.beacon_nav import SPRINT_GLOW_ROI, VK_LSHIFT, _is_sprinting
 from maapetit.agent.navigation.controller import ForegroundInput, relative_camera
 from maapetit.agent.navigation.line_contour import (
@@ -172,6 +176,7 @@ from maapetit.agent.network_recovery import (
     NetworkRecovered,
     NetworkStopped,
 )
+from maapetit.agent.ort_ctypes import OrtCtypesError
 from maapetit.agent.performance import count
 from maapetit.agent.registration import agent_action
 from maapetit.agent.task_control import TaskStopped, active_clock, task_time
@@ -325,6 +330,8 @@ class _SessionCounters:
     timeouts: int = 0
     post_eat_grace_until: float = 0.0
     diagnostics: Counter[str] | None = None
+
+    rod: RodRecovery = field(default_factory=RodRecovery)
 
     def note_timeout(self) -> None:
         self.timeouts += 1
@@ -858,6 +865,7 @@ def _return_to_white_line(
     skip_zones: list[SkipZone],
     diagnostics: Counter[str] | None = None,
     guide: PatrolGuide | None = None,
+    can_move: Callable[[Frame], bool] | None = None,
 ) -> None:
     """Step cleanly back toward the white line after leaving it to fish from the shoreline air-wall."""
     if diagnostics is not None:
@@ -871,7 +879,7 @@ def _return_to_white_line(
     if frame is None or getattr(adapter, "generation", 0) != generation:
         return
     plan = plan_line_fn(frame)
-    if guide and (not plan.found or plan.at_dead_end):
+    if guide and (not plan.found or plan.at_dead_end or plan.mask_px < 600 or plan.reach_px < 130):
         # The guarded patrol loop can use the live bank. Never undo stale keys blindly.
         return
     if plan.found and plan.dist_to_line_px <= SHORE_RETURN_DONE_LINE_DIST_PX:
@@ -902,6 +910,8 @@ def _return_to_white_line(
     undone_x = undone_y = 0.0
     for step in range(2):
         if runtime.stopped or getattr(adapter, "generation", 0) != generation:
+            return
+        if can_move is not None and not can_move(frame):
             return
         may_trim = not step and approach.moved_pulses >= 2 and _straight_for_trim(plan)
         before = frame.copy() if skip_zones or may_trim else frame
@@ -1184,13 +1194,9 @@ class _ContinuousLinePatrol:
             return
         self._unchanged_frames += 1
         if self._unchanged_frames >= FROZEN_PATROL_FRAMES and now - self._unchanged_since >= FROZEN_PATROL_S:
-            raise NavigationError("持续前进时画面长时间没有变化，请检查游戏画面或截图连接。")
+            raise PondFault("frozen", "持续前进时画面长时间没有变化，请检查游戏画面或截图连接。", frozen_crc=_frame_crc(frame))
 
-    def reset_after_pause(self, adapter: ForegroundInput) -> None:
-        if self.guide:
-            self.guide.interrupt()
-        # ForegroundSession released our keys. Do not resume a blind step or a pending turn.
-        self.stop_walk(adapter)
+    def reset_transient(self) -> None:
         self.performance.reset()
         self.currently_sprinting = False
         self.last_sprint_frame = None
@@ -1200,10 +1206,17 @@ class _ContinuousLinePatrol:
         self._pivot_cum_dx = self._pivot_streak = 0
         self.wait_for_line = True
 
+    def reset_after_pause(self, adapter: ForegroundInput) -> None:
+        if self.guide:
+            self.guide.interrupt()
+        # ForegroundSession released our keys. Do not resume a blind step or a pending turn.
+        self.stop_walk(adapter)
+        self.reset_transient()
+
     def steer(self, runtime: Runtime, adapter: ForegroundInput, dx: int, generation: int) -> None:
         if self._cam(runtime.controller, dx, 0) is False:
             if adapter.generation == generation and not runtime.stopped:
-                raise NavigationError("鱼塘转向镜头输入失败。")
+                raise PondFault("camera", "鱼塘转向镜头输入失败。")
         elif self.guide and self.guide.route and not self.guide.searching:
             self.guide.route.steer(dx)
 
@@ -1230,7 +1243,7 @@ class _ContinuousLinePatrol:
             _hold_keys_pulse(adapter, (decision.pulse,), 0.12)
         elif align_camera and decision.yaw:
             if self._cam(runtime.controller, decision.yaw, 0) is False and adapter.generation == generation:
-                raise NavigationError("鱼塘定位镜头输入失败。")
+                raise PondFault("camera", "鱼塘定位镜头输入失败。")
         elif align_camera and decision.pitch:
             self.restore_pitch_quick(runtime, adapter)
         runtime.sleep(0.08)
@@ -1343,7 +1356,7 @@ class _ContinuousLinePatrol:
                 else:
                     dx = 210 * (self.pivot_lock_sign if self.pivot_lock_sign != 0 else 1)
                 if self._cam(runtime.controller, dx, 0) is False and generation == adapter.generation:
-                    raise NavigationError("鱼塘启动转向失败。")
+                    raise PondFault("camera", "鱼塘启动转向失败。")
                 runtime.sleep(0.07)
                 scanned += 1
                 nxt = runtime.capture()
@@ -1953,6 +1966,24 @@ def _aim_cooldown(
     return cooldown
 
 
+def _record_pond_catch(
+    counters: _SessionCounters, caught: CastCaught, gold: bool, stop_ctrl: FishingStopController,
+    tracker: FishingSessionTracker, runtime: Runtime, harvest: Counter[str], record: bool,
+) -> None:
+    counters.rod.pending = None
+    counters.catches += 1
+    counters.gold_catches += int(gold)
+    counters.new_catches += int(caught.is_new)
+    stop_ctrl.note_catch()
+    if record and caught.name:
+        harvest[caught.name] += 1
+    tracker.try_detect_account(runtime)
+    tracker.record_catch(
+        caught.name, is_gold=gold, rarity=caught.rarity, is_radiant=caught.is_radiant,
+        is_new=caught.is_new, casts=counters.casts, eats=counters.eats, timeouts=counters.timeouts,
+    )
+
+
 def _fish_confirmed_target(
     runtime: Runtime,
     adapter: ForegroundInput,
@@ -1999,6 +2030,32 @@ def _fish_confirmed_target(
 
     def _timed_stop_pending() -> bool:
         return stop_ctrl.timed_stop() is not None
+
+    def retract() -> Frame | None:
+        rod = counters.rod
+        if runtime.stopped or rod.finished():
+            return None
+        if not fishing_vision.rod_action_ready:
+            raise NavigationError("缺少鱼竿模板，无法安全确认收竿动作。")
+        start = task_time.monotonic()
+        first = _patrol_capture(runtime)
+        if first is None:
+            raise PondFault("capture", "收竿前截图为空。")
+        state = rod.recovery
+        deadline = state.deadline if state.started is not None else start + RECOVERY_SECONDS
+        latest = rod.confirm(
+            runtime, adapter, fishing_vision, detector, first, capture=lambda: _patrol_capture(runtime),
+            red_roi=COAST_RED_LINE_ROI, deadline=deadline,
+        )
+        if runtime.stopped or rod.finished():
+            return None
+        if latest is None or rod.attempts > 1:
+            state.begin(runtime, "retract", "收竿首次未确认空闲", since=start)
+            state.locating = True
+            state.event(runtime, rod, 2, Action.LOCATE if latest is not None else Action.VERIFY)
+        if latest is None:
+            raise PondFault("retract", f"抛竿后仍未确认空闲（{rod.screen}）。")
+        return latest
 
     def _retry_candidates(img: Frame) -> list[FishShadow]:
         candidates = filter_castable_inland_fishes(
@@ -2067,7 +2124,7 @@ def _fish_confirmed_target(
             if reason == "input_interrupted":
                 counters.aim_input_failures += 1
                 if counters.aim_input_failures >= MAX_AIM_INPUT_FAILURES:
-                    raise NavigationError("连续无法保持抛竿输入，请检查游戏焦点或鼠标连接。")
+                    raise PondFault("aim_input", "连续无法保持抛竿输入，请检查游戏焦点或鼠标连接。")
                 return _FishAttemptOutcome("cancelled", cancel_reason=reason)
             if sampler is not None:
                 submit_aim_samples(
@@ -2106,6 +2163,10 @@ def _fish_confirmed_target(
                 scan_escape=scan_escape,
                 runtime=runtime,
             )
+            counters.rod.recovery.phase = "抛竿/收线"
+            counters.rod.pending = (counters.casts + 1, cur_target.is_gold)
+            counters.rod.new_cast()
+            before_catch = counters.catches
             loop_outcome = finish_cast_and_reel(
                 runtime,
                 adapter,
@@ -2129,7 +2190,11 @@ def _fish_confirmed_target(
                 check_escape=check_escape,
                 reset_escape=reset_escape,
                 on_timeout=counters.note_timeout,
+                retract_fn=retract, verify_dialogue=counters.rod.dialogue_safe,
             )
+            if counters.catches > before_catch:
+                # A late bite was settled by the pond retraction guard, not a second cast.
+                return _FishAttemptOutcome("stopped" if runtime.stopped else "caught")
 
         if isinstance(loop_outcome, CastStopped) or (runtime.stopped and not isinstance(loop_outcome, CastCaught)):
             counters.stop_reason = "手动停止"
@@ -2143,7 +2208,11 @@ def _fish_confirmed_target(
             counters.stop_reason = _timed_stop_label(stop_ctrl)
             return _FishAttemptOutcome("stop")
 
+        if isinstance(loop_outcome, CastMiss) and loop_outcome.cause == "dialogue_unconfirmed":
+            raise PondFault("settle", "渔获对话未确认，等待文字和图鉴稳定。")
         if isinstance(loop_outcome, CastStamina):
+            counters.rod.pending = None
+            counters.rod.recovery.phase = "进食"
             eat_res = try_fallback_eat(
                 runtime,
                 food_vision,
@@ -2155,7 +2224,11 @@ def _fish_confirmed_target(
                 fishing_vision=fishing_vision,
                 adapter=adapter,
                 dialogue_detector=detector,
+                retract_fn=retract,
             )
+            if _timed_stop_pending() and not runtime.stopped:
+                counters.stop_reason = _timed_stop_label(stop_ctrl)
+                return _FishAttemptOutcome("stop")
             exhausted_recoveries = eat_res.next_recoveries
             if isinstance(eat_res, FallbackEatStopped) or runtime.stopped:
                 counters.stop_reason = "手动停止"
@@ -2177,8 +2250,8 @@ def _fish_confirmed_target(
 
         counters.casts += 1
         if isinstance(loop_outcome, CastCaught):
-            counters.catches += 1
-            stop_ctrl.note_catch()
+            _record_pond_catch(counters, loop_outcome, cur_target.is_gold, stop_ctrl, stats_tracker,
+                               runtime, harvest_counts, record_harvest)
             if sampler is not None:
                 submit_aim_samples(
                     sampler,
@@ -2192,23 +2265,6 @@ def _fish_confirmed_target(
                     extra_meta={"cast_strategy": cast_strategy_key or None},
                     miss_event="inland_reticle_miss",
                 )
-            if record_harvest and loop_outcome.name:
-                harvest_counts[loop_outcome.name] += 1
-            if cur_target.is_gold:
-                counters.gold_catches += 1
-            if loop_outcome.is_new:
-                counters.new_catches += 1
-            stats_tracker.try_detect_account(runtime)
-            stats_tracker.record_catch(
-                loop_outcome.name,
-                is_gold=cur_target.is_gold,
-                rarity=loop_outcome.rarity,
-                is_radiant=loop_outcome.is_radiant,
-                is_new=loop_outcome.is_new,
-                casts=counters.casts,
-                eats=counters.eats,
-                timeouts=counters.timeouts,
-            )
             if loop_outcome.stopped or runtime.stopped:
                 counters.stop_reason = "手动停止"
                 return _FishAttemptOutcome("stopped")
@@ -2229,6 +2285,7 @@ def _fish_confirmed_target(
             return _FishAttemptOutcome("caught")
 
         if isinstance(loop_outcome, CastEscaped):
+            counters.rod.pending = None
             counters.escaped += 1
             bite_out_tag = "escaped"
         else:
@@ -2253,6 +2310,7 @@ def _fish_confirmed_target(
             )
         if (
             not recast_used
+            and not counters.rod.recovery.locating
             and not _timed_stop_pending()
             and (isinstance(loop_outcome, CastEscaped) or loop_outcome.frame is not None)
         ):
@@ -2315,6 +2373,38 @@ def _reset_patrol_after_overlay(
     popup_state.hidden_hud_diag_logged = False
 
 
+def _equip_pond_rod(
+    runtime: Runtime, adapter: ForegroundInput, vision: FishingVision,
+    detector: DialogueDetector, rod: RodRecovery,
+) -> bool:
+    if not getattr(vision, "rod_action_ready", False):
+        return ensure_fishing_rod_equipped(runtime, adapter, vision)
+    # The shared equip helper retracts an active rod immediately. Do not open the wheel
+    # on a missing HUD or use that shortcut in the pond, including after reconnect.
+    for attempt in range(3):
+        if runtime.stopped or rod.finished():
+            return False
+        frame = _patrol_capture(runtime)
+        if frame is not None:
+            if vision.is_fishing_rod_active(frame) and not vision.is_fishing_rod_equipped(frame):
+                recovery = rod.recovery
+                recovery.begin(runtime, "equip", "装备复核发现鱼竿仍激活")
+                frame = rod.confirm(
+                    runtime, adapter, vision, detector, frame, capture=lambda: _patrol_capture(runtime),
+                    red_roi=COAST_RED_LINE_ROI, deadline=recovery.deadline, allow_pull=not recovery.locating,
+                )
+                recovery.locating = True
+                if frame is None:
+                    return False
+            if (not is_idle_hud(vision, frame) or is_map_overlay_frame(frame)
+                    or has_fishing_blocking_popup_cue(frame) or detector.detect(frame) is not None):
+                return False
+            return ensure_fishing_rod_equipped(runtime, adapter, vision, frame=frame)
+        adapter.release()
+        runtime.sleep(0.10 * (attempt + 1))
+    return False
+
+
 def _recover_stuck_hidden_hud(
     runtime: Runtime,
     adapter: ForegroundInput,
@@ -2326,6 +2416,7 @@ def _recover_stuck_hidden_hud(
     counters: _SessionCounters,
     skip_zones: list[SkipZone],
     state: _PatrolPopupState,
+    detector: DialogueDetector,
     include_blurred_occlusion: bool = False,
 ) -> tuple[
     Literal["continue", "stopped", "rod_equip_failed", "network_disconnected", "overlay_blocked"],
@@ -2357,7 +2448,7 @@ def _recover_stuck_hidden_hud(
             counters.stop_reason = "手动停止"
             return ("stopped", frame)
         case NetworkRecovered():
-            if not ensure_fishing_rod_equipped(runtime, adapter, f_vision):
+            if not _equip_pond_rod(runtime, adapter, f_vision, detector, counters.rod):
                 return ("rod_equip_failed", frame)
             patrol.restore_pitch_quick(runtime, adapter)
             _reset_patrol_after_overlay(patrol, state)
@@ -2420,7 +2511,7 @@ def _clear_startup_blocking_popup(
         if nxt is not None:
             init_frame = nxt
 
-    if _dismiss_stuck_map_overlay(runtime, init_frame):
+    if not runtime.stopped and _dismiss_stuck_map_overlay(runtime, init_frame):
         if runtime.stopped:
             return True
         cleared_any = True
@@ -2466,20 +2557,29 @@ def _clear_startup_blocking_popup(
     return cleared_any
 
 
-def _vitality_exhausted(runtime: Runtime, frame: Frame, *, crop: bool) -> bool:
+_BAG_FULL = ("背包已满", "背包空间不足", "背包已經滿", "背包已滿", "bag is full", "inventory is full", "backpack is full")
+
+
+def _pond_stop_cue(runtime: Runtime, frame: Frame, *, crop: bool) -> str | None:
+    def reason(text: str) -> str | None:
+        normalized = text.casefold()
+        if any(word in normalized for word in _BAG_FULL):
+            return "背包已满"
+        if any(word.casefold() in normalized for word in MULTIPLAYER_VITALITY_EXHAUSTED_KEYWORDS):
+            return "联机生机值已耗尽"
+        return None
+
     # Only the presence of the text matters. Send the same pixels over IPC, not the whole frame.
     # Ultrawide OCR must still expand the original image before applying its anchored ROI.
     if crop and frame.shape[:2] == (720, 1280) and getattr(runtime, "capture_horizontal_scale", None) == 1.0:
         x, y, w, h = CENTER_TOAST_ROI
         region = np.ascontiguousarray(frame[y:y + h, x:x + w])
         hits = runtime.ocr(roi=(0, 0, w, h), frame=region)
-        return any(
-            word.casefold() in hit.text.casefold()
-            for hit in hits for word in MULTIPLAYER_VITALITY_EXHAUSTED_KEYWORDS
-        )
-    return runtime.find_text(
-        MULTIPLAYER_VITALITY_EXHAUSTED_KEYWORDS, roi=CENTER_TOAST_ROI, frame=frame, ignore_case=True,
-    ) is not None
+        return next((msg for hit in hits if (msg := reason(hit.text))), None)
+    hit = runtime.find_text(
+        MULTIPLAYER_VITALITY_EXHAUSTED_KEYWORDS + _BAG_FULL, roi=CENTER_TOAST_ROI, frame=frame, ignore_case=True,
+    )
+    return reason(hit.text) if hit is not None else None
 
 
 @timed_fn("guard")
@@ -2510,7 +2610,7 @@ def _guard_patrol_frame(
             pass
         case NetworkRecovered():
             patrol.stop_walk(adapter)
-            if not ensure_fishing_rod_equipped(runtime, adapter, f_vision):
+            if not _equip_pond_rod(runtime, adapter, f_vision, detector, counters.rod):
                 return ("rod_equip_failed", frame)
             patrol.restore_pitch_quick(runtime, adapter)
             _reset_patrol_after_overlay(patrol, state)
@@ -2529,14 +2629,25 @@ def _guard_patrol_frame(
     now = task_time.monotonic()
     hud_checkable = f_vision.tool_tab_ready or f_vision.rod_action_ready
     d_hit = detector.detect(frame)
+    awaiting_catch = counters.rod.pending is not None and f_vision.rod_action_ready
+    if awaiting_catch and (d_hit is not None or score_catch_toast_frame(frame) > 0):
+        raise PondFault("settle", "检测到上一竿迟到的结算或对话，先确认渔获。")
     if d_hit is not None:
         patrol.stop_walk(adapter)
-        patrol.sync_sprint(runtime, adapter, frame, now, want=False)
+        adapter.release()
         if d_hit.kind == "choice" and dismiss_overeat_confirm(runtime, frame):
             _reset_patrol_after_overlay(patrol, state)
             refreshed = runtime.capture()
             return ("continue", refreshed if refreshed is not None else frame)
+        if state.consecutive_skip_ticks < 2 or d_hit.kind == "choice":
+            labels = [_overlay_label(hit.text) for hit in runtime.ocr(roi=FULL_ROI, frame=frame)]
+            if d_hit.kind == "choice" or _unknown_overlay_unsafe(labels):
+                counters.stop_reason = "检测到需要人工确认的对话，未进行操作"
+                return ("overlay_blocked", frame)
         state.consecutive_skip_ticks += 1
+        if state.consecutive_skip_ticks > 12:
+            counters.stop_reason = "对话持续遮挡，无法安全确认操作"
+            return ("overlay_blocked", frame)
         if state.consecutive_skip_ticks >= 3 and state.consecutive_skip_ticks % 3 == 0:
             # Throttled every 3rd skip tick: if repeated skip keys didn't clear the overlay
             # (e.g. warm-colored monthly/season card modal falsely matching DialogueDetector),
@@ -2576,7 +2687,7 @@ def _guard_patrol_frame(
                         counters=counters,
                         skip_zones=skip_zones,
                         state=state,
-                        include_blurred_occlusion=True,
+                        detector=detector, include_blurred_occlusion=True,
                     )
                 recovered_d = recover_unknown_fishing_overlay(
                     runtime,
@@ -2599,7 +2710,10 @@ def _guard_patrol_frame(
                     refreshed = runtime.capture()
                     return ("continue", refreshed if refreshed is not None else after_frame)
                 state.dialogue_recovery_failures += 1
-        runtime.press_key("skip", post_delay=0.45)
+        if state.consecutive_skip_ticks <= 2 and d_hit.kind in ("typing", "waiting", "teardrop"):
+            runtime.press_key("skip", post_delay=0.45)
+        else:
+            runtime.sleep(0.25)
         refreshed = runtime.capture()
         return ("continue", refreshed if refreshed is not None else frame)
     state.consecutive_skip_ticks = 0
@@ -2640,46 +2754,59 @@ def _guard_patrol_frame(
         state.blurred_rod_occluded_streak = 0
     blurred_modal_hint = state.blurred_rod_occluded_streak >= 4
 
-    if not idle or popup_hint or blurred_modal_hint:
-        line_active = f_vision.rod_action_ready and is_cast_line_active(f_vision, frame)
-        patrol.sync_sprint(runtime, adapter, frame, now, want=False)
+    if blurred and not blurred_modal_hint and not popup_hint:
         patrol.stop_walk(adapter)
+        adapter.release()
+        runtime.sleep(0.15)
+        return ("continue", frame)
+    if not idle or popup_hint or blurred_modal_hint:
+        # Stop held movement without toggling sprint over an unidentified dialog.
+        line_active = f_vision.rod_action_ready and is_cast_line_active(f_vision, frame)
+        patrol.stop_walk(adapter)
+        adapter.release()
         runtime.sleep(0.22)
         if runtime.stopped:
             counters.stop_reason = "手动停止"
             return ("stopped", frame)
         rechk = runtime.capture()
         if rechk is None:
-            return ("continue", frame)
+            raise PondFault("capture", "复核工具栏时截图为空。")
         if _dismiss_stuck_map_overlay(runtime, rechk):
             _reset_patrol_after_overlay(patrol, state)
             return ("continue", rechk)
-        if detector.detect(rechk) is not None:
+        if not line_active and not awaiting_catch and detector.detect(rechk) is not None:
             return ("continue", rechk)
         rechk_popup = now >= state.next_social_popup_check_at and has_fishing_blocking_popup_cue(rechk)
         # A hidden Tab alone is not proof of a late cast. Confirm the shifted
         # rod on a fresh frame before each click, and never click over a popup.
-        if line_active and not rechk_popup:
-            for attempt in range(2):
-                if attempt:
-                    runtime.sleep(0.20)
-                    if runtime.stopped:
-                        return ("stopped", rechk)
-                    rechk = runtime.capture()
-                    if detector.detect(rechk) is not None or _dismiss_stuck_map_overlay(runtime, rechk):
-                        return ("continue", rechk)
-                if not is_cast_line_active(f_vision, rechk) or has_fishing_blocking_popup_cue(rechk):
-                    return ("continue", rechk)
-                state.hidden_hud_miss_streak = 0
-                runtime.log("鱼塘巡逻前检测到鱼线仍在水中，尝试收竿。", detail=True)
-                if counters.diagnostics is not None:
-                    counters.diagnostics["retract_recoveries"] += 1
-                if retract_cast_and_wait(runtime, adapter, f_vision, timeout_s=2.6, retries=1):
-                    return ("continue", rechk)
-                if runtime.stopped:
-                    return ("stopped", rechk)
-            counters.stop_reason = "连续两次收竿后仍未恢复空闲状态"
-            raise NavigationError(counters.stop_reason)
+        if (line_active or awaiting_catch) and not rechk_popup:
+            if is_idle_hud(f_vision, rechk) and f_vision.is_fishing_rod_active(rechk):
+                # Do not authorize any input on a single conflicting transition frame.
+                return ("continue", rechk)
+            state.hidden_hud_miss_streak = 0
+            recovery = counters.rod.recovery
+            recovery.begin(runtime, "retract", "巡逻前未确认鱼竿空闲，重新核验。")
+            if recovery.expired(task_time.monotonic()):
+                raise PondFault("retract", "反复收竿，恢复预算已耗尽。")
+            recovery.event(runtime, counters.rod, 1, Action.VERIFY)
+            latest = counters.rod.confirm(
+                runtime, adapter, f_vision, detector, rechk, capture=lambda: _patrol_capture(runtime),
+                red_roi=COAST_RED_LINE_ROI, deadline=recovery.deadline, allow_pull=not recovery.locating,
+            )
+            if counters.diagnostics is not None:
+                counters.diagnostics["retract_recoveries"] += counters.rod.attempts
+            if runtime.stopped:
+                counters.stop_reason = "手动停止"
+                return ("stopped", rechk)
+            if counters.rod.finished():
+                return ("continue", rechk)
+            if latest is None:
+                raise PondFault("retract", f"收竿后仍未确认空闲（{counters.rod.screen}）。")
+            counters.rod.pending = None
+            recovery.locating = True
+            recovery.event(runtime, counters.rod, 2, Action.LOCATE)
+            _reset_patrol_after_overlay(patrol, state)
+            return ("continue", latest)
 
         if (hud_checkable and not is_idle_hud(f_vision, rechk)) or rechk_popup or blurred_modal_hint:
             cleared, refreshed = dismiss_fishing_blocking_popup(
@@ -2728,6 +2855,11 @@ def _guard_patrol_frame(
                         after_rec = runtime.capture()
                         return ("continue", after_rec if after_rec is not None else rechk)
                     state.next_blurred_recovery_at = task_time.monotonic() + 8.0
+                if _is_blurred_rod_occluded(f_vision, rechk) or has_fishing_blocking_popup_cue(rechk):
+                    if state.blurred_rod_occluded_streak >= 12:
+                        counters.stop_reason = "无法确认被遮挡的鱼竿和游戏界面"
+                        return ("overlay_blocked", rechk)
+                    return ("continue", rechk)
                 state.hidden_hud_miss_streak = 0
                 state.hidden_hud_diag_logged = False
                 state.blurred_rod_occluded_streak = 0
@@ -2744,7 +2876,7 @@ def _guard_patrol_frame(
                         net_guard=net_guard,
                         counters=counters,
                         skip_zones=skip_zones,
-                        state=state,
+                        state=state, detector=detector,
                     )
                 runtime.sleep(0.25)
                 return ("continue", rechk)
@@ -2761,9 +2893,12 @@ def _guard_patrol_frame(
         state.hidden_hud_miss_streak = 0
         state.hidden_hud_diag_logged = False
 
-    if _vitality_exhausted(runtime, frame, crop=patrol.performance.enabled):
-        counters.stop_reason = "联机生机值已耗尽"
-        runtime.log("检测到「联机生机值已耗尽」提示，鱼塘自动钓鱼安全停止。")
+    if awaiting_catch and is_idle_hud(f_vision, frame):
+        counters.rod.pending = None
+    limit = _pond_stop_cue(runtime, frame, crop=patrol.performance.enabled)
+    if limit:
+        counters.stop_reason = limit
+        runtime.log(f"检测到「{limit}」提示，鱼塘自动钓鱼安全停止。")
         return ("stop", frame)
 
     # 与海岸巡逻一致，忽略进食动画尾部短暂重现的 0；抛竿时的体力不足提示仍正常处理。
@@ -2908,6 +3043,12 @@ def _run_confirmed_school_session(
     anchor = initial_target
     idle_ready = make_idle_hud_ready_fn(f_vision)
     chained = failures = 0
+    safe_to_move = make_pre_eat_ready_fn(f_vision, dialogue_detector=detector)
+
+    def can_return(img: Frame) -> bool:
+        return bool(stop_ctrl.timed_stop() is None and adapter.generation == generation
+                and (safe_to_move is None or safe_to_move(img)))
+
     while not runtime.stopped:
         if adapter.generation != generation:
             return ("continue", next_skip_until)
@@ -2954,7 +3095,7 @@ def _run_confirmed_school_session(
                 skip_zones.append(failed)
                 _return_to_white_line(
                     runtime, adapter, approach_res, plan_line_fn=plan_frame, guide=patrol.guide,
-                    skip_zones=skip_zones, diagnostics=counters.diagnostics,
+                    skip_zones=skip_zones, diagnostics=counters.diagnostics, can_move=can_return,
                 )
                 return ("continue", until)
             cur_target, cur_frame = step.target, step.frame
@@ -3019,17 +3160,24 @@ def _run_confirmed_school_session(
         if outcome.status == "stop":
             return ("stop", next_skip_until)
         if outcome.status == "network_recovered":
-            if not ensure_fishing_rod_equipped(runtime, adapter, f_vision):
+            if not _equip_pond_rod(runtime, adapter, f_vision, detector, counters.rod):
                 return ("rod_equip_failed", next_skip_until)
             skip_zones.clear()
             patrol.restore_pitch_quick(runtime, adapter)
             break
         if outcome.status == "caught" and flick_profile is not None:
             flick_profile.save_confirmed(adaptive_tracker, runtime)
+        if counters.rod.recovery.locating and counters.rod.attempts >= 2:
+            return ("continue", next_skip_until)
+        if counters.rod.finished():
+            break  # Normal goal: finish a verified return to the line, never start another cast.
         if outcome.status in ("caught", "miss") and f_vision.rod_action_ready:
             # Recover even on the last fish, before changing pitch or leaving the bank.
             after_reel = runtime.capture()
-            if after_reel is not None and is_cast_line_active(f_vision, after_reel):
+            if after_reel is None:
+                raise PondFault("capture", "抛竿后未能复核游戏画面。")
+            if (not is_idle_hud(f_vision, after_reel) or has_fishing_blocking_popup_cue(after_reel)
+                    or (counters.rod.pending and score_catch_toast_frame(after_reel) > 0)):
                 guard, _ = _guard_patrol_frame(
                     runtime, adapter, patrol, after_reel, f_vision=f_vision, fd_vision=fd_vision,
                     detector=detector, net_guard=net_guard, counters=counters, skip_zones=skip_zones,
@@ -3037,7 +3185,10 @@ def _run_confirmed_school_session(
                 )
                 if guard not in ("ok", "continue"):
                     return (guard, next_skip_until)
-                idle = None if runtime.stopped else runtime.capture()
+                if (runtime.stopped or counters.rod.finished() or counters.rod.attempts >= 2
+                        or counters.rod.handled or (patrol.guide and patrol.guide.approach)):
+                    return ("continue", next_skip_until)
+                idle = runtime.capture()
                 if idle is None or not is_idle_hud(f_vision, idle):
                     return ("continue", next_skip_until)
         patrol.restore_pitch_quick(runtime, adapter)
@@ -3111,7 +3262,7 @@ def _run_confirmed_school_session(
     if approach_res is not None and adapter.generation == generation:
         _return_to_white_line(
             runtime, adapter, approach_res, plan_line_fn=plan_frame, guide=patrol.guide,
-            skip_zones=skip_zones, diagnostics=counters.diagnostics,
+            skip_zones=skip_zones, diagnostics=counters.diagnostics, can_move=can_return,
         )
     return ("continue", next_skip_until)
 
@@ -3164,10 +3315,20 @@ def run_inland_lake_fishing(
     )
     adaptive_tracker = CoastalAdaptiveTracker()
 
-    stop_policy = parse_fishing_stop_policy(params, mode="inland_lake")
+    try:
+        stop_policy = parse_fishing_stop_policy(params, mode="inland_lake")
+        _ = stop_policy.max_duration_seconds
+    except NavigationError:
+        raise
+    except (ValueError, OverflowError, TypeError):
+        runtime.log("鱼塘停止条件不是有效数值，未启动任务。")
+        return InlandLakeFishingResult(False, 0, 0, 0, 0, "invalid_custom_stop")
     if stop_policy.is_invalid_custom:
         runtime.log("已启用自定义停止条件，但未设置有效的钓获条数或最长执行时长，鱼塘自动钓鱼安全停止。")
         return InlandLakeFishingResult(False, 0, 0, 0, 0, "invalid_custom_stop")
+    if fishing_vision is None and getattr(f_vision, "rod_action_ready", None) is False:
+        runtime.log("缺少鱼竿状态模板，无法安全复核收竿，未启动鱼塘自动钓鱼。")
+        return InlandLakeFishingResult(False, 0, 0, 0, 0, "missing_rod_template")
     if not f_vision.bite_ready:
         runtime.log("缺少咬钩图标模板 resource/image/fishing/bite_icon.png，无法启动鱼塘自动钓鱼。")
         return InlandLakeFishingResult(False, 0, 0, 0, 0, "missing_bite_template")
@@ -3175,11 +3336,25 @@ def run_inland_lake_fishing(
         runtime.log("缺少抛竿落点指示器模板，无法启动鱼塘自动钓鱼。")
         return InlandLakeFishingResult(False, 0, 0, 0, 0, "missing_reticle_template")
 
-    inland_seg: InlandSegmenterAI | None = (
-        inland_segmenter
-        if inland_segmenter is not None
-        else (get_inland_segmenter() if fish_detector_fn is None else None)
-    )
+    try:
+        bite_timeout = float(params.get("bite_timeout", 20.0))
+        reel_timeout = float(params.get("reel_timeout", 45.0))
+        max_grid_steps = max(0, int(params.get("max_grid_steps", 0)))
+        if not math.isfinite(bite_timeout) or not math.isfinite(reel_timeout):
+            raise ValueError("nonfinite timeout")
+    except NavigationError:
+        raise
+    except (ValueError, TypeError, OverflowError):
+        runtime.log("鱼塘超时或最大步数配置无效，请检查任务设置。")
+        return InlandLakeFishingResult(False, 0, 0, 0, 0, "invalid_config")
+    bite_timeout = max(8.0, min(40.0, bite_timeout))
+    reel_timeout = max(15.0, min(60.0, reel_timeout))
+    inland_seg = inland_segmenter
+    if inland_seg is None and fish_detector_fn is None:
+        try:
+            inland_seg = get_inland_segmenter()
+        except (OSError, OrtCtypesError, cv2.error) as exc:
+            runtime.log(f"[鱼塘异常] 分割加载失败，改用白线视觉：{type(exc).__name__}。")
     use_default_plan = plan_line_fn is plan_white_line_contour_2d
     scan_counts: Counter[str] = Counter()
     diagnostics = scan_counts if os.environ.get("PI_MAAPETIT_DEV_MODE", "0").strip() == "1" else None
@@ -3187,15 +3362,22 @@ def run_inland_lake_fishing(
     cache = _ScanCache()
 
     def _segment_frame(img: Frame, *, refine: bool = True, crc: int | None = None) -> InlandSegResult | None:
+        nonlocal inland_seg
         if inland_seg is None:
             return None
         if crc is None:
             crc = _frame_crc(img)
         if img is not cache.last_image or crc != cache.segment_crc or (refine and not cache.last_refined):
             with timed("segment"):
-                cache.last_seg = inland_seg.segment(img) if refine else inland_seg.segment(
-                    img, refine_white_line_cv=False, water_only=True,
-                )
+                try:
+                    cache.last_seg = inland_seg.segment(img) if refine else inland_seg.segment(
+                        img, refine_white_line_cv=False, water_only=True,
+                    )
+                except (OSError, OrtCtypesError, cv2.error) as exc:
+                    cache.clear()
+                    inland_seg = None
+                    runtime.log(f"[鱼塘异常] 分割失效，停用水岸推断，回退白线视觉：{type(exc).__name__}。")
+                    return None
             if diagnostics is not None:
                 diagnostics["segment_calls"] += 1
             cache.last_image, cache.segment_crc, cache.last_refined = img, crc, refine
@@ -3215,7 +3397,15 @@ def run_inland_lake_fishing(
             pref = guide.preferred_side(task_time.monotonic())
         return _plan_pond_line(img, sr, pref)
 
-    fish_ai = get_fish_detector() if fish_detector_fn is None else None
+    cpu_detector: FishDetectorAI | None = None
+    try:
+        fish_ai = get_fish_detector() if fish_detector_fn is None else None
+    except (OSError, OrtCtypesError, cv2.error):
+        try:
+            cpu_detector = FishDetectorAI(prefer_ort=False)
+            fish_ai = cpu_detector if cpu_detector.ready else None
+        except (OSError, cv2.error):
+            fish_ai = None
     if fish_detector_fn is None and fish_ai is None:
         runtime.log("缺少鱼影识别 ONNX 模型 resource/model/fish/fish_det.onnx，无法启动鱼塘自动钓鱼。")
         return InlandLakeFishingResult(False, 0, 0, 0, 0, "missing_fish_model")
@@ -3232,7 +3422,12 @@ def run_inland_lake_fishing(
         crc: int | None = None,
     ) -> tuple[InlandSegResult | None, list[FishShadow]]:
         # Share a fingerprint only inside this synchronous scan. A later capture can mutate img.
+        nonlocal inference
         seg, prediction = inference.scan(img, lambda frame: _segment_frame(frame, refine=refine, crc=crc))
+        if inland_seg is None and performance.inference is not None:
+            inference.close()
+            inference = PondInference(None)
+            performance.inference = None
         if prediction is not None and diagnostics is not None:
             diagnostics["parallel_scans"] += 1
         return seg, _detect_fish_with_water(
@@ -3267,23 +3462,34 @@ def run_inland_lake_fishing(
         prediction: FishPrediction | None = None,
         tracked: Sequence[FishShadow] = (),
     ) -> list[FishShadow]:
+        nonlocal cpu_detector, inference
         if diagnostics is not None:
             diagnostics["detect_calls"] += 1
         if fish_detector_fn is not None:
             return fish_detector_fn(img)
-        return detect_inland_fish_shadows(
-            img,
-            conf_fish=INLAND_AI_ESCAPE_CONF_FISH if for_escape else INLAND_AI_CONF_FISH,
-            mask_route_line=not for_escape,
-            water_mask=water_mask,
-            use_inland_seg=False,
-            prediction=prediction,
-            tracked=tracked,
-            diagnostics=diagnostics,
-        )
+        try:
+            return detect_inland_fish_shadows(
+                img, conf_fish=INLAND_AI_ESCAPE_CONF_FISH if for_escape else INLAND_AI_CONF_FISH,
+                mask_route_line=not for_escape, water_mask=water_mask, use_inland_seg=False,
+                detector=cpu_detector, prediction=prediction, tracked=tracked, diagnostics=diagnostics,
+            )
+        except (OSError, OrtCtypesError, cv2.error) as exc:
+            if cpu_detector is not None:
+                raise NavigationError("鱼塘鱼影兼容推理也不可用。") from exc
+            adapter.release()
+            patrol.stop_walk(adapter, already_released=True)
+            inference.close()
+            inference = PondInference(None)
+            performance.inference = inference
+            try:
+                cpu_detector = FishDetectorAI(prefer_ort=False)
+            except (OSError, cv2.error) as error:
+                raise NavigationError("鱼塘鱼影兼容模型无法加载。") from error
+            if not cpu_detector.ready:
+                raise NavigationError("鱼塘鱼影兼容模型缺失。") from exc
+            # Re-enter through a guarded capture, not the pre-failure image or an in-flight aim.
+            raise PondFault("vision", f"鱼影推理异常（{type(exc).__name__}），切换 OpenCV CPU。") from exc
 
-    bite_timeout = max(8.0, min(40.0, float(params.get("bite_timeout", 20.0))))
-    reel_timeout = max(15.0, min(60.0, float(params.get("reel_timeout", 45.0))))
     auto_eat = bool(params.get("auto_eat", True))
     record_harvest = bool(params.get("record_harvest", True))
     screenshot_dir: Path | None = None
@@ -3291,6 +3497,8 @@ def run_inland_lake_fishing(
     if params.get("auto_radiant_screenshot") is True:
         try:
             screenshot_dir = radiant_screenshot_dir(params.get("radiant_screenshot_dir"))
+        except NavigationError:
+            raise
         except (ValueError, RuntimeError) as exc:
             runtime.log(f"焕彩截图目录无效，本次不保存截图：{exc}")
     align_camera = bool(params.get("align_camera", True))
@@ -3299,7 +3507,6 @@ def run_inland_lake_fishing(
     target_quality = normalize_fish_target_quality(params.get("target_quality", "all"))
     cast_strategy = resolve_coastal_cast_strategy(params.get("cast_strategy"))
     route_end_mode = _normalize_route_end_mode(params.get("route_end_mode", "turnaround"))
-    max_grid_steps = max(0, int(params.get("max_grid_steps", 0)))
     footprints_vision = CollectionAssistVision() if bool(params.get("auto_claim_footprints", False)) else None
     footprints_state = HudFootprintsClaimState.from_params(params)
     if footprints_vision is not None:
@@ -3345,6 +3552,23 @@ def run_inland_lake_fishing(
         else stats_tracker
     )
     stop_ctrl = FishingStopController(stop_policy)
+    def late_catch(caught: CastCaught) -> None:
+        receipt = counters.rod.pending
+        if receipt is None:
+            return
+        index, gold = receipt
+        if counters.casts == index:
+            counters.misses = max(0, counters.misses - 1)
+        counters.casts = max(counters.casts, index)
+        _record_pond_catch(counters, caught, gold, stop_ctrl, tracker, runtime, harvest_counts, record_harvest)
+
+    counters.rod = RodRecovery(
+        detect_reticle=(lambda img: detect_runtime_reticle(c_vision, runtime, img))
+        if callable(getattr(c_vision, "detect_cast_reticle", None)) else None,
+        on_catch=late_catch, record_harvest=record_harvest, reel_timeout=reel_timeout,
+        dialogue_safe=lambda frame: RodRecovery.catch_page(runtime, detector, frame),
+        done=lambda: stop_ctrl.check(counters.catches) is not None or stop_ctrl.timed_stop() is not None,
+    )
     sampler = CoastalSampleCollector(mode="inland_lake", controller=runtime.controller)
     seg_backend = str(inland_seg.backend) if inland_seg is not None else "cv"
 
@@ -3369,117 +3593,99 @@ def run_inland_lake_fishing(
             return acct
         return None
 
+    rod = counters.rod
+    recovery = rod.recovery
+    runtime.rod = rod
+
+    def checkpoint(phase: str) -> None:
+        recovery.phase = phase
+        observed = guide.history[-1] if guide and guide.history else None
+        recovery.checkpoint = Checkpoint(
+            phase, stop_ctrl.elapsed_seconds(), counters.catches, counters.casts, patrol.grid_steps,
+            observed.bearing if observed else None, observed.bank if observed else None,
+        )
+
     popup_state = _PatrolPopupState()
     completed = False
-    budget = start_budget() if diagnostics is not None else None
-    try:
-        if not ensure_fishing_rod_equipped(runtime, adapter, f_vision):
-            if not runtime.stopped and _clear_startup_blocking_popup(
-                runtime, f_vision, allow_blurred_rod_hint=False
-            ):
-                if runtime.stopped:
-                    counters.stop_reason = "手动停止"
-                    counters.telemetry_stop_reason = "stopped"
-                    return InlandLakeFishingResult(False, 0, 0, 0, 0, "stopped")
-                if not ensure_fishing_rod_equipped(runtime, adapter, f_vision):
-                    counters.telemetry_stop_reason = "rod_equip_failed"
-                    return InlandLakeFishingResult(False, 0, 0, 0, 0, "rod_equip_failed")
-            else:
-                counters.telemetry_stop_reason = "rod_equip_failed"
-                return InlandLakeFishingResult(False, 0, 0, 0, 0, "rod_equip_failed")
 
-        if footprints_vision is not None and not runtime.stopped:
-            init_cap = runtime.capture()
-            if init_cap is not None:
-                tracker.try_detect_account(runtime, frame=init_cap)
-                maybe_claim_hud_footprints(
-                    runtime,
-                    init_cap,
-                    footprints_vision,
-                    footprints_state,
-                    adapter=adapter,
-                    now_fn=task_time.monotonic,
-                    account_key=_footprints_account_key(),
-                )
-
-        if not runtime.stopped:
-            _clear_startup_blocking_popup(runtime, f_vision, allow_blurred_rod_hint=True)
-        if runtime.stopped:
-            counters.stop_reason = "手动停止"
-            counters.telemetry_stop_reason = "stopped"
-            return InlandLakeFishingResult(False, 0, 0, 0, 0, "stopped")
-
-        ok, start_reason, start_frame, light = patrol.startup(
-            runtime, adapter, align_camera=align_camera
-        )
-        if not ok:
-            if start_reason == "empty_frame":
-                runtime.log("未获取到游戏画面，鱼塘自动钓鱼停止。")
-            counters.telemetry_stop_reason = start_reason or "no_start_line"
-            return InlandLakeFishingResult(False, 0, 0, 0, 0, counters.telemetry_stop_reason)
-
-        sampler.submit(
-            start_frame,
-            "inland_startup",
-            meta={"frame_kind": "startup", "seg_backend": seg_backend, "route_end_mode": route_end_mode},
-        )
-
-        if performance.enabled and fish_detector_fn is None and not runtime.stopped:
-            # Resolve the lazy classifier (including any DML warmup) before holding LMB.
-            try:
-                get_reticle_classifier()
-            except (OSError, cv2.error) as exc:
-                runtime.log(f"鱼塘落点模型预加载失败，将按原流程加载：{exc}", detail=True)
-        if guide and os.getenv("MAAPETIT_POND_MEMORY", "1") != "0":
-            try:
-                model_path = getattr(inland_seg, "model_path", None)
-                model = seg_backend
-                if model_path is not None:
-                    with Path(model_path).open("rb") as stream:
-                        model = hashlib.file_digest(stream, "sha256").hexdigest()[:20]
-                device = (model, seg_backend, getattr(getattr(runtime, "viewport", None), "frame_size", None),
-                          os.cpu_count(), os.getenv("MAAPETIT_HUMANIZE_MOUSE"), performance.enabled)
-                guide.route = RouteMemory(
-                    (getattr(tracker, "root", None) or app_root()) / "config" / "pond_memory",
-                    model=model, device=hashlib.sha256(str(device).encode()).hexdigest()[:20],
-                    relearn=os.getenv("MAAPETIT_POND_RELEARN") == "1",
-                    log=lambda message: runtime.log(message, detail=True, after_stop=True),
-                )
-            except NavigationError:  # Includes TaskStopped.
-                raise
-            except (OSError, ValueError, TypeError) as exc:
-                runtime.log(f"[鱼塘记忆] 初始化失败，改用实时巡逻（{type(exc).__name__}）。")
-        stop_ctrl.start()
-        account = tracker.try_detect_account(runtime, frame=start_frame)
-        flick_profile = None
-        if cast_strategy.direct_first_move:
-            key = normalize_account_key(account).replace(":", "_")
-            path = (tracker.root or app_root()) / "config" / "inland_flick" / f"{key}.json"
-            flick_profile = _PondFlickProfile(path)
+    def recover(fault: PondFault) -> Action:
+        nonlocal adaptive_tracker, popup_state, cooldown_until, patrol
+        recovery.begin(runtime, fault.kind, str(fault))
+        if fault.frozen_crc is not None:
+            recovery.awaiting_motion = fault.frozen_crc
+        action = recovery.escalate(task_time.monotonic())
+        if action == Action.STOP or fault.kind == "deadline":
+            action = Action.STOP
+            recovery.event(runtime, rod, 6, action)
+            return action
+        patrol.stop_walk(adapter)
+        adapter.release()
+        if action == Action.RESET and rod.pending is not None:
+            recovery.event(runtime, rod, 3, Action.SKIP)
+        recovery.event(runtime, rod, 5 if action == Action.RESTART else 4, action)
+        cache.clear()
+        skip_zones.clear()
+        counters.aim_input_failures = 0
+        cooldown_until = max(cooldown_until, task_time.monotonic() + 1.0)
+        adaptive_tracker = CoastalAdaptiveTracker()
+        if flick_profile is not None:
             flick_profile.restore(adaptive_tracker, runtime)
-        end_mode_zh = "终点自动掉头往返" if route_end_mode == "turnaround" else "到达白线终点停止"
-        quality_zh = {
-            "all": "全部鱼影",
-            "gold_priority": "优先金边",
-            "gold_only": "仅钓金边",
-        }.get(target_quality, target_quality)
-        sprint_zh = "直道自动奔跑" if enable_sprint else "全程步行"
-        seg_zh = f"AI 语义分割({inland_seg.backend})" if inland_seg is not None else "纯白线视觉"
-        if footprints_vision is not None and footprints_vision.ready:
-            fp_zh = (
-                f"，每日 {footprints_state.normalized_scheduled_time} 定时领足迹"
-                if footprints_state.is_scheduled_mode
-                else "，自动领足迹"
+        if action == Action.RESTART and guide and guide.expired(task_time.monotonic()):
+            return Action.STOP
+        if action == Action.RESTART:
+            # Replace transient controllers only. Keep the guide's route, checkpoint and loss budget.
+            inference.close()
+            popup_state = _PatrolPopupState()
+            reset = _ContinuousLinePatrol(
+                plan_fn=_plan_frame, camera_move_fn=patrol._cam, sunrise_h=sunrise_h,
+                sunset_h=sunset_h, performance=performance,
             )
-        else:
-            fp_zh = ""
-        runtime.log(
-            f"鱼塘自动钓鱼已启动（{stop_policy.startup_target_note()}，抛竿策略：{cast_strategy.label_zh}，"
-            f"{quality_zh}，{end_mode_zh}，{sprint_zh}{fp_zh}；"
-            f"2D 连续沿线追踪 + {seg_zh}，{light_zh(light, sunrise_h, sunset_h)}）。"
+            reset.walk_seconds = patrol.walk_seconds
+            reset.guide = guide
+            patrol = patrol_ref[0] = reset
+        patrol.reset_transient()
+        if guide:
+            # Do not replay old approach keys or renew a search that has already expired.
+            guide.interrupt()
+        if runtime.stopped or rod.finished():
+            return Action.VERIFY
+        runtime.sleep(0.28 if action == Action.RESET else 0.6)
+        frame = None if runtime.stopped or rod.finished() else _patrol_capture(runtime)
+        if frame is None:
+            return action
+        if not f_vision.rod_action_ready and not f_vision.tool_tab_ready:
+            return Action.STOP  # No verifiable HUD; never drive on geometry alone.
+        fresh = rod.confirm(
+            runtime, adapter, f_vision, detector, frame, capture=lambda: _patrol_capture(runtime),
+            red_roi=COAST_RED_LINE_ROI, deadline=recovery.deadline, allow_pull=False,
         )
+        if fresh is None or runtime.stopped or rod.finished():
+            return action
+        if recovery.awaiting_motion == _frame_crc(fresh):
+            return action
+        if recovery.expired(task_time.monotonic()):
+            return Action.STOP
+        if not ensure_fishing_rod_equipped(runtime, adapter, f_vision, frame=fresh, max_attempts=1):
+            return action
+        if runtime.stopped or rod.finished():
+            return Action.VERIFY
+        rod.pending = None
+        if align_camera and action == Action.RESTART:
+            patrol.restore_pitch_quick(runtime, adapter)
+        cooldown_until = max(cooldown_until, task_time.monotonic() + 1.0)
+        recovery.locating = True
+        if guide and not guide.searching:
+            guide.begin(task_time.monotonic(), "return")
+            if recovery.checkpoint and recovery.checkpoint.bank:
+                # Require consistent live shore orientation, never replay old movement or coordinates.
+                guide.reference = recovery.checkpoint.bank
+        recovery.event(runtime, rod, recovery.level, Action.LOCATE)
+        return Action.LOCATE
 
+    def patrol_loop() -> InlandLakeFishingResult | None:
+        nonlocal completed, scan_seconds, skip_zones, cooldown_until
         patrol_generation = adapter.generation
+        last_checkpoint = task_time.monotonic()
         empty_frames = 0
         fast_recheck_until = 0.0
         while not runtime.stopped:
@@ -3499,6 +3705,11 @@ def run_inland_lake_fishing(
                 runtime.log(f"已满足停止条件（{reached_reason}），鱼塘自动钓鱼安全收尾。")
                 break
 
+            if recovery.started is not None:
+                recovery.checks += 1
+                if recovery.expired(task_time.monotonic()):
+                    raise PondFault(recovery.kind, "本次异常恢复预算已耗尽。")
+            recovery.phase = "回线" if guide and guide.approach else "巡逻"
             scan_started = wall_time.perf_counter()
             patrol.refresh_lighting()
             frame = _patrol_capture(runtime)
@@ -3508,11 +3719,13 @@ def run_inland_lake_fishing(
                 empty_frames += 1
                 if runtime.stopped:
                     break
-                if guide and empty_frames <= 3:
-                    guide.begin(task_time.monotonic(), "capture")
-                    guide.interrupt()
+                recovery.begin(runtime, "capture", "巡逻截图为空")
+                if empty_frames <= 3:
+                    if guide:
+                        guide.begin(task_time.monotonic(), "capture")
+                        guide.interrupt()
                     cache.clear()
-                    if not guide.expired(task_time.monotonic()):
+                    if not guide or not guide.expired(task_time.monotonic()):
                         runtime.sleep(0.1)
                         continue
                 counters.telemetry_stop_reason = "empty_frame"
@@ -3537,9 +3750,13 @@ def run_inland_lake_fishing(
                 popup_state=popup_state,
             )
             if guard_status == "continue":
+                if recovery.started is None:
+                    recovery.begin(runtime, "overlay", "暂时不能确认巡逻界面")
+                adapter.release()
+                cache.clear()
                 if guide:
-                    guide.interrupt()
-                    cache.clear()
+                    if not (recovery.locating and guide.approach):
+                        guide.interrupt()
                     if guide.expired(task_time.monotonic()):
                         counters.stop_reason = "恢复时界面持续不可用"
                         counters.telemetry_stop_reason = "overlay_blocked"
@@ -3564,6 +3781,8 @@ def run_inland_lake_fishing(
                 fast_recheck_until = 0.0
                 skip_zones.clear()
                 continue  # Discard the interrupted scan, including its wall-clock duration.
+            if recovery.started is not None and rod.finished():
+                continue
             patrol.check_walk_frame(frame, now_t)
             if (
                 footprints_vision is not None
@@ -3627,6 +3846,9 @@ def run_inland_lake_fishing(
                             guide.anticipating = False
                 if runtime.stopped or adapter.generation != patrol_generation:
                     continue
+                if guide.searching and recovery.started is None:
+                    recovery.begin(runtime, "route", guide.reason, since=guide.started)
+                    recovery.event(runtime, rod, 4, Action.LOCATE)
                 if guide.phase != previous:
                     if guide.phase == Phase.UNCERTAIN and guide.ticks <= 1:
                         runtime.log(f"[鱼塘恢复] 停步复核白线（{guide.reason}）。", detail=True)
@@ -3655,6 +3877,20 @@ def run_inland_lake_fishing(
                         continue
                 elif plan.at_dead_end or guide.phase == Phase.RETURN:
                     detected = []
+            if plan.found and not plan.at_dead_end and (not guide or (not guide.searching and not guide.approach)):
+                if recovery.started is not None:
+                    if recovery.locating and (plan.dist_to_line_px > 95 or plan.reach_px < 130 or plan.mask_px < 600):
+                        patrol.stop_walk(adapter)
+                        if guide:
+                            guide.begin(now_t, "return")
+                        continue
+                    checkpoint("回线确认")
+                recovery.stable(runtime, rod, now_t)
+                if rod.pending is None and (rod.attempts or rod.handled):
+                    rod.new_cast()
+                if recovery.checkpoint is None or now_t - last_checkpoint >= 5:
+                    checkpoint("巡逻")
+                    last_checkpoint = now_t
             cooling = now_t < cooldown_until
             castable = filter_castable_inland_fishes(
                 detected, target_quality=target_quality, skip_zones=skip_zones, now=now_t, diagnostics=diagnostics,
@@ -3713,6 +3949,8 @@ def run_inland_lake_fishing(
                             diagnostics["confirmed"] += 1
                         if adapter.generation != patrol_generation:
                             continue
+                        checkpoint("离线前")
+                        recovery.phase = "靠岸/瞄准"
                         if guide:
                             guide.leave_line()
                         school_status, new_skip_until = _run_confirmed_school_session(
@@ -3757,6 +3995,8 @@ def run_inland_lake_fishing(
                             cast_strategy_key=cast_strategy.key,
                             flick_profile=flick_profile,
                         )
+                        if counters.catches > (recovery.checkpoint.catches if recovery.checkpoint else 0):
+                            checkpoint("结算后")
                         cooldown_until = max(cooldown_until, new_skip_until)
                         if school_status == "stop":
                             break
@@ -3870,6 +4110,145 @@ def run_inland_lake_fishing(
                 counters.stop_reason = "到达路线终点"
                 counters.telemetry_stop_reason = "route_end"
                 break
+        return None
+
+    budget = start_budget() if diagnostics is not None else None
+    try:
+        if not _equip_pond_rod(runtime, adapter, f_vision, detector, counters.rod):
+            if not runtime.stopped and _clear_startup_blocking_popup(
+                runtime, f_vision, allow_blurred_rod_hint=False
+            ):
+                if runtime.stopped:
+                    counters.stop_reason = "手动停止"
+                    counters.telemetry_stop_reason = "stopped"
+                    return InlandLakeFishingResult(False, 0, 0, 0, 0, "stopped")
+                if not _equip_pond_rod(runtime, adapter, f_vision, detector, counters.rod):
+                    counters.telemetry_stop_reason = "rod_equip_failed"
+                    return InlandLakeFishingResult(False, 0, 0, 0, 0, "rod_equip_failed")
+            else:
+                counters.telemetry_stop_reason = "rod_equip_failed"
+                return InlandLakeFishingResult(False, 0, 0, 0, 0, "rod_equip_failed")
+
+        if footprints_vision is not None and not runtime.stopped:
+            init_cap = runtime.capture()
+            if init_cap is not None:
+                tracker.try_detect_account(runtime, frame=init_cap)
+                maybe_claim_hud_footprints(
+                    runtime,
+                    init_cap,
+                    footprints_vision,
+                    footprints_state,
+                    adapter=adapter,
+                    now_fn=task_time.monotonic,
+                    account_key=_footprints_account_key(),
+                )
+
+        if not runtime.stopped:
+            _clear_startup_blocking_popup(runtime, f_vision, allow_blurred_rod_hint=True)
+        if runtime.stopped:
+            counters.stop_reason = "手动停止"
+            counters.telemetry_stop_reason = "stopped"
+            return InlandLakeFishingResult(False, 0, 0, 0, 0, "stopped")
+
+        ok, start_reason, start_frame, light = patrol.startup(
+            runtime, adapter, align_camera=align_camera
+        )
+        if not ok:
+            if start_reason == "empty_frame":
+                runtime.log("未获取到游戏画面，鱼塘自动钓鱼停止。")
+            counters.telemetry_stop_reason = start_reason or "no_start_line"
+            return InlandLakeFishingResult(False, 0, 0, 0, 0, counters.telemetry_stop_reason)
+
+        sampler.submit(
+            start_frame,
+            "inland_startup",
+            meta={"frame_kind": "startup", "seg_backend": seg_backend, "route_end_mode": route_end_mode},
+        )
+
+        if performance.enabled and fish_detector_fn is None and not runtime.stopped:
+            # Resolve the lazy classifier (including any DML warmup) before holding LMB.
+            try:
+                get_reticle_classifier()
+            except (OSError, cv2.error, OrtCtypesError) as exc:
+                runtime.log(f"鱼塘落点模型预加载失败，将按原流程加载：{exc}", detail=True)
+        if guide and os.getenv("MAAPETIT_POND_MEMORY", "1") != "0":
+            try:
+                model_path = getattr(inland_seg, "model_path", None)
+                model = seg_backend
+                if model_path is not None:
+                    with Path(model_path).open("rb") as stream:
+                        model = hashlib.file_digest(stream, "sha256").hexdigest()[:20]
+                device = (model, seg_backend, getattr(getattr(runtime, "viewport", None), "frame_size", None),
+                          os.cpu_count(), os.getenv("MAAPETIT_HUMANIZE_MOUSE"), performance.enabled)
+                guide.route = RouteMemory(
+                    (getattr(tracker, "root", None) or app_root()) / "config" / "pond_memory",
+                    model=model, device=hashlib.sha256(str(device).encode()).hexdigest()[:20],
+                    relearn=os.getenv("MAAPETIT_POND_RELEARN") == "1",
+                    log=lambda message: runtime.log(message, detail=True, after_stop=True),
+                )
+            except NavigationError:  # Includes TaskStopped.
+                raise
+            except (OSError, ValueError, TypeError) as exc:
+                runtime.log(f"[鱼塘记忆] 初始化失败，改用实时巡逻（{type(exc).__name__}）。")
+        stop_ctrl.start()
+        checkpoint("初始化完成")
+        account = tracker.try_detect_account(runtime, frame=start_frame)
+        flick_profile = None
+        if cast_strategy.direct_first_move:
+            key = normalize_account_key(account).replace(":", "_")
+            path = (tracker.root or app_root()) / "config" / "inland_flick" / f"{key}.json"
+            flick_profile = _PondFlickProfile(path)
+            flick_profile.restore(adaptive_tracker, runtime)
+        end_mode_zh = "终点自动掉头往返" if route_end_mode == "turnaround" else "到达白线终点停止"
+        quality_zh = {
+            "all": "全部鱼影",
+            "gold_priority": "优先金边",
+            "gold_only": "仅钓金边",
+        }.get(target_quality, target_quality)
+        sprint_zh = "直道自动奔跑" if enable_sprint else "全程步行"
+        seg_zh = f"AI 语义分割({inland_seg.backend})" if inland_seg is not None else "纯白线视觉"
+        if footprints_vision is not None and footprints_vision.ready:
+            fp_zh = (
+                f"，每日 {footprints_state.normalized_scheduled_time} 定时领足迹"
+                if footprints_state.is_scheduled_mode
+                else "，自动领足迹"
+            )
+        else:
+            fp_zh = ""
+        runtime.log(
+            f"鱼塘自动钓鱼已启动（{stop_policy.startup_target_note()}，抛竿策略：{cast_strategy.label_zh}，"
+            f"{quality_zh}，{end_mode_zh}，{sprint_zh}{fp_zh}；"
+            f"2D 连续沿线追踪 + {seg_zh}，{light_zh(light, sunrise_h, sunset_h)}）。"
+        )
+
+        fault: PondFault | None = None
+        while not runtime.stopped:
+            try:
+                if fault is not None and not rod.finished():
+                    outcome = recover(fault)
+                    if outcome == Action.STOP:
+                        raise NavigationError(f"{fault}（恢复预算耗尽或无法安全验证）")
+                    if outcome in (Action.RESET, Action.RESTART):
+                        continue
+                fault = None
+                result = patrol_loop()
+                if result is not None:
+                    return result
+                break
+            except TaskStopped:
+                raise
+            except PondFault as exc:
+                fault = exc
+            except NavigationError as exc:
+                # Only known transient failures. Never retry a closed window, bad coordinates or release error.
+                if type(exc) is not NavigationError or str(exc) not in (
+                    "未获取到游戏画面。", "宏按键输入失败。", "鼠标动作输入失败。",
+                    "该鼠标按键正在按住，不能重复点击。",
+                ):
+                    raise
+                fault = PondFault("capture" if "画面" in str(exc) else "input", str(exc))
+            except (cv2.error, OrtCtypesError) as exc:
+                fault = PondFault("vision", str(exc))
 
         if runtime.stopped:
             counters.stop_reason = "手动停止"
@@ -3877,7 +4256,7 @@ def run_inland_lake_fishing(
             return InlandLakeFishingResult(
                 False, counters.catches, counters.casts, counters.eats, patrol.grid_steps, "stopped"
             )
-        if not counters.telemetry_stop_reason:
+        if not counters.telemetry_stop_reason:  # No action error reached the boundary.
             counters.telemetry_stop_reason = "user_goal" if counters.stop_reason else "completed"
         completed = True
         return InlandLakeFishingResult(
@@ -3900,7 +4279,7 @@ def run_inland_lake_fishing(
                 False, counters.catches, counters.casts, counters.eats, patrol.grid_steps, "stopped"
             )
         patrol.stop_walk(adapter)
-        counters.stop_reason = counters.stop_reason or "导航异常"
+        counters.stop_reason = counters.stop_reason or str(exc)
         counters.telemetry_stop_reason = "navigation_error"
         runtime.log(f"鱼塘自动钓鱼因操作异常安全停止：{exc}")
         return InlandLakeFishingResult(
@@ -3917,10 +4296,19 @@ def run_inland_lake_fishing(
                 adapter.release()
         finally:
             inference.close()
+            if cpu_detector is not None:
+                cpu_detector.close()
         finish_status = "completed" if completed and not runtime.stopped else "stopped"
         if not runtime.stopped and counters.telemetry_stop_reason in ("overlay_blocked", "network_disconnected"):
             finish_status = "interrupted"
-        tracker.finish(
+        if not completed and not runtime.stopped and counters.telemetry_stop_reason not in ("", "stopped"):
+            recovery.failed(counters.stop_reason or counters.telemetry_stop_reason, rod)
+        if recovery.counts:
+            runtime.log(recovery.summary(), detail=True, after_stop=True)
+            count("pond.recovery_attempts", recovery.counts.total())
+            count("pond.recovery_successes", recovery.successes)
+            count("pond.soft_restarts", recovery.restart_count)
+        saved_stats = tracker.finish(
             status=finish_status,
             stop_reason=counters.stop_reason,
             casts=counters.casts,
@@ -3931,6 +4319,8 @@ def run_inland_lake_fishing(
             timeouts=counters.timeouts,
             fish=harvest_counts,
         )
+        if saved_stats is False and (counters.casts or counters.catches):
+            runtime.log("[鱼塘异常] 统计写入未确认，请检查本地存储。", after_stop=True)
         if budget is not None:
             # Local profile: aim includes detection; paired scans time segmentation inside detection.
             for name, value in scan_counts.items():
@@ -4002,6 +4392,9 @@ def run_inland_lake_fishing(
             runtime.log(_summary("已完成"))
 
 
+_POND_RUNNING = Lock()
+
+
 @agent_action("maapetit.inland_lake_fishing")
 class InlandLakeFishingAction(CustomAction):
     """CustomAction entry for white-line inland-lake patrol auto-fishing."""
@@ -4010,8 +4403,14 @@ class InlandLakeFishingAction(CustomAction):
         runtime = Runtime(context)
         adapter = runtime._foreground_input()
         params = parse_custom_param(argv.custom_action_param)
-        result = run_inland_lake_fishing(
-            runtime, adapter, params, context=context,
-            maa_task_id=getattr(getattr(argv, "task_detail", None), "task_id", None),
-        )
-        return bool(result.succeeded)
+        if not _POND_RUNNING.acquire(blocking=False):
+            runtime.log("本 Agent 已在执行鱼塘任务，拒绝重复启动。")
+            return False
+        try:
+            result = run_inland_lake_fishing(
+                runtime, adapter, params, context=context,
+                maa_task_id=getattr(getattr(argv, "task_detail", None), "task_id", None),
+            )
+            return bool(result.succeeded)
+        finally:
+            _POND_RUNNING.release()

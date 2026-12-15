@@ -224,6 +224,7 @@ def try_fallback_eat(
     fishing_vision: FishingVisionProtocol,
     adapter: ForegroundInputProtocol | None = None,
     dialogue_detector: DialogueDetectorProtocol | None = None,
+    retract_fn: Callable[[], Frame | None] | None = None,
 ) -> FallbackEatOutcome:
     """Attempt one fallback `[Z]` eat after a stamina toast."""
     if adapter is not None:
@@ -235,9 +236,15 @@ def try_fallback_eat(
     if st_now is not None and st_now.hud_visible and not st_now.food_configured:
         runtime.log(f"检测到角色没有力气且快捷栏未配置食物，{mode.mode_label}安全停止。")
         return FallbackEatBlocked(next_recoveries=exhausted_recoveries)
-    ref_frame = _fv.retract_if_line_still_active(
-        runtime, adapter, fishing_vision, ref_frame, retract_fn=_fv.retract_cast_and_wait,
-    )
+    if retract_fn is not None:
+        idle = retract_fn()
+        if idle is None:
+            return FallbackEatBlocked(next_recoveries=exhausted_recoveries)
+        ref_frame = idle
+    else:
+        ref_frame = _fv.retract_if_line_still_active(
+            runtime, adapter, fishing_vision, ref_frame, retract_fn=_fv.retract_cast_and_wait,
+        )
     if runtime.stopped:
         return FallbackEatStopped(next_recoveries=exhausted_recoveries)
     next_recoveries = exhausted_recoveries + 1
@@ -850,6 +857,8 @@ def finish_cast_and_reel(
     check_escape: Callable[[Frame, float, float], bool] = _never_escaped,
     reset_escape: Callable[[], None] = _noop,
     on_timeout: Callable[[], None] = _noop,
+    retract_fn: Callable[[], Frame | None] | None = None,
+    verify_dialogue: Callable[[Frame], bool] | None = None,
 ) -> CastReelOutcome:
     """Confirm cast, wait for bite, reel in with red-line guard, and settle catch dialogue/OCR."""
     with timed("cast"):
@@ -889,7 +898,7 @@ def finish_cast_and_reel(
     if isinstance(bite_res, BiteCancelled):
         return CastMiss(cause="bite_cancelled")
     if isinstance(bite_res, BiteDurationReached):
-        if not bite_res.cast_cancelled:
+        if not bite_res.cast_cancelled and retract_fn is None:
             _fv.retract_cast_and_wait(runtime, adapter, vision)
         return CastDurationReached()
     if policy.recheck_before_retract and isinstance(bite_res, (BiteEscaped, BiteTimeout)):
@@ -915,7 +924,9 @@ def finish_cast_and_reel(
             detail=True,
         )
         idle_frame: Frame | None = None
-        if _fv.retract_cast_and_wait(runtime, adapter, vision) and not runtime.stopped:
+        if retract_fn is not None:
+            idle_frame = retract_fn()
+        elif _fv.retract_cast_and_wait(runtime, adapter, vision) and not runtime.stopped:
             captured = runtime.capture()
             if _fv.is_idle_hud(vision, captured):
                 idle_frame = captured
@@ -984,6 +995,9 @@ def finish_cast_and_reel(
     if reel_outcome == "timeout":
         on_timeout()
 
+    if reel_outcome == "new_catch" and verify_dialogue is not None:
+        if dialogue_catch_frame is None or not verify_dialogue(dialogue_catch_frame):
+            return CastMiss(after_bite=True, cause="dialogue_unconfirmed")
     with timed("settle"):
         return settle_catch_outcome(
             runtime,

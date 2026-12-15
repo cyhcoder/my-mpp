@@ -21,7 +21,7 @@ import math
 import cv2
 import numpy as np
 
-from maapetit.agent.coastal_ai import FishDetection, FishPrediction, get_fish_detector
+from maapetit.agent.coastal_ai import FishDetection, FishDetectorAI, FishPrediction, get_fish_detector
 from maapetit.agent.coastal_vision import (
     PLAYER_SCREEN_CENTER,
     FishShadow,
@@ -240,11 +240,12 @@ def detect_inland_fish_shadows(
     water_mask: Frame | None = None,
     use_inland_seg: bool = True,
     prediction: FishPrediction | None = None,
+    detector: FishDetectorAI | None = None,
     tracked: Sequence[FishShadow] = (),
     diagnostics: Counter[str] | None = None,
 ) -> list[FishShadow]:
     """Detect fish shadows and gold-rimmed fish on an inland lake (using `inland_seg` water mask if present)."""
-    fish_ai = get_fish_detector()
+    fish_ai = detector if detector is not None else get_fish_detector()
     if fish_ai is None or bgr.size == 0:
         return []
 

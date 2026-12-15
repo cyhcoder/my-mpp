@@ -137,11 +137,14 @@ def detect_account_key(
     *,
     min_score: float = UID_OCR_MIN_SCORE,
     root: Path | None = None,
+    propagate_stop: bool = False,
 ) -> str | None:
     """Best-effort bottom-right HUD UID detection returning `CN:<uid>`, or `None` if unavailable.
 
-    Never raises and never logs the raw UID to preserve telemetry/diagnostic privacy boundaries.
+    Never logs the raw UID. Pond tasks opt into propagating task cancellation.
     """
+    from maapetit.agent.task_control import TaskStopped
+
     try:
         img = runtime.capture() if frame is None else frame
         if img.ndim != 3:
@@ -166,6 +169,10 @@ def detect_account_key(
         )
         if uid:
             return normalize_account_key(f"CN:{uid}")
+    except TaskStopped:
+        if propagate_stop:
+            raise
+        return None
     except Exception:
         return None
     return None
@@ -1637,7 +1644,9 @@ class FishingSessionTracker:
     ) -> str:
         """Best-effort UID detection from bottom-right HUD before the first flush."""
         if self.account_key == "default" and not self._flushed_once:
-            raw_detected = detect_account_key(runtime, frame=frame, root=self.root)
+            raw_detected = detect_account_key(
+                runtime, frame=frame, root=self.root, propagate_stop=self.mode == "inland_lake",
+            )
             detected = self._account_resolver.resolve(raw_detected)
             if detected:
                 self.bind_account_key(detected)
