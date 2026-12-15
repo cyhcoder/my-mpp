@@ -141,6 +141,18 @@ The task equips the rod, tilts into top-down view, patrols along the white line,
 
 The task stops when reaching the target catch count or custom stop limit, when the no-catch timer expires, when an open line reaches its end in "Stop at dead end" mode, when the backpack is full, stamina food runs out, multiplayer vitality is exhausted, or when you click **Stop Tasks** (or press `F11`).
 
+## Line Recovery and Local Memory
+
+If the line disappears, the character releases forward and checks again at rest. A bounded camera search can follow. A consistent bank and a known gap can justify one short sideways step. A visible rear line after overshooting a bend can justify one short backstep. Recovery requires consecutive observations and a slow walking check before fishing resumes. Repeated failures stop the task. Pausing or losing focus discards stale observations.
+
+**No route recording is needed.** Start near the line, preferably looking along the intended direction. The initial partial side is ignored. Four complete, similarly sized straight sections, verified ground motion, consistent turns and water on the inside provide evidence for a square. Straight travel excludes turns and fishing; the distance is not a tile count. Sparse texture, water on both sides or frequent obstructions may prevent learning. Open routes and Z bends do not require a map.
+
+Every start still locates the line live. A loaded map is only a candidate. A match in the detailed log means a full straight section and bank gap agreed. Relative progress can help brake for a visible bend. It never restores the last position or triggers a turn on its own. Conflicting evidence suspends assistance. Route memory stores no screenshots, accounts, temporary positions or fish locations.
+
+**Stop the task first.** In the installation folder's `config/pond_memory/`, move both `routes.json` and `routes.backup.json` aside to clear maps and recovery history. Move both `device_profile.json` and `device_profile.backup.json` aside to reset the measured sampling period separately. A missing or invalid primary falls back to its backup. Catch statistics and Flick Cast calibration are separate.
+
+Optional process environment variables before launching the client: `MAAPETIT_POND_RELEARN=1` skips old matches for a fresh learning run (unset afterward); `MAAPETIT_POND_MEMORY=0` disables route and device memory while keeping live recovery; `MAAPETIT_POND_RECOVERY=0` disables both guidance and memory for the legacy patrol policy. The pond performance policy remains on by default; `MAAPETIT_POND_PERFORMANCE=0` disables its acceleration settings.
+
 ## Options
 
 | Option | Default | Description |

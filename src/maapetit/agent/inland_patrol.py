@@ -1,0 +1,364 @@
+"""Pond-only visual continuity and bounded re-localisation. No input or capture here."""
+from __future__ import annotations
+
+from collections import Counter, deque
+from dataclasses import dataclass
+from enum import StrEnum
+from statistics import median
+
+from maapetit.agent.inland_memory import RouteMemory
+from maapetit.agent.inland_motion import Bank
+from maapetit.agent.navigation.line_contour import LineContour2DPlan
+from maapetit.agent.tree_chopping_vision import PLAYER_TILE_CENTER_XY
+
+
+class Phase(StrEnum):
+    LOCALIZING = "定位"
+    PATROL = "巡逻"
+    TURN = "转角"
+    FISH = "鱼群作业"
+    RETURN = "回线"
+    UNCERTAIN = "原地复核"
+    SEARCH = "恢复搜索"
+    VERIFY = "低速验证"
+    FAILED = "定位失败"
+
+
+@dataclass(frozen=True)
+class Observation:
+    time: float
+    bearing: float
+    preview: float
+    offset: float
+    reach: float
+    bank: Bank | None
+
+
+@dataclass(frozen=True)
+class Decision:
+    hold: bool = False
+    yaw: int = 0
+    pitch: bool = False
+    pulse: str = ""
+
+
+class PatrolGuide:
+    """One decision per guarded frame. Never start another task or nested retry."""
+
+    def __init__(self, *, align_camera: bool = True) -> None:
+        self.align_camera = align_camera
+        self.outcomes: Counter[str] = Counter()
+        self.attempts: Counter[str] = Counter()
+        self.scene = self.preferred = ""
+        self._previous_success = float("-inf")
+        self._strategy_since = 0.0
+        self.phase = Phase.LOCALIZING
+        self.route: RouteMemory | None = None
+        self.anticipating = False
+        self.history: deque[Observation] = deque(maxlen=48)
+        self.events: deque[float] = deque(maxlen=8)
+        self.started: float | None = None
+        self.reason = ""
+        self.strategy = "stationary"
+        self.ticks = self.consistent = self.trial = 0
+        self.candidate: Observation | None = None
+        self.stable_since: float | None = None
+        self.stable_s = 0.0
+        self.end_votes = 0
+        self.near_end = False
+        self.return_trial = False
+        self.streak = self.losses = self.successes = 0
+        self.recovery_s = 0.0
+        self.turn_sign = 0
+        self.yaw_cost = 0
+        self.arm = 0
+        self.reference: Bank | None = None
+        self.checkpoint: Observation | None = None
+        self.approach: tuple[str, ...] = ()
+        self.returns = self.return_successes = 0
+        self.shore_step = False
+        self.last_bank: Bank | None = None
+        self.reversed = False
+
+    @property
+    def searching(self) -> bool:
+        return self.started is not None
+
+    def interrupt(self) -> None:
+        # A changed input generation invalidates screen geometry, not the budget.
+        if self.route:
+            self.route.interrupt()
+        self.anticipating = False
+        self.scene = self.preferred = ""
+        self.history.clear()
+        self.reference = self.checkpoint = self.last_bank = None
+        self.approach = ()
+        self.return_trial = self.near_end = False
+        self.end_votes = 0
+        self.arm = 0
+        self.candidate = None
+        self.consistent = self.trial = self.turn_sign = 0
+        self.stable_since = None
+        self.phase = Phase.UNCERTAIN if self.searching else Phase.LOCALIZING
+
+    def recent(self, now: float) -> Observation | None:
+        while self.history and now - self.history[0].time > 2.0:
+            self.history.popleft()
+        return self.history[-1] if self.history else None
+
+    def preferred_side(self, now: float) -> int:
+        if self.searching:
+            return self.turn_sign
+        last = self.recent(now)
+        if not last or now - last.time > 0.4 or len(self.history) < 2:
+            return 0
+        previous = self.history[-2]
+        if (now - previous.time < 0.6 and last.reach > 200 and previous.reach > 200
+                and last.bearing * previous.bearing > 0 and abs(last.bearing) >= 25
+                and abs(previous.bearing) >= 18 and last.bearing * last.preview > 0):
+            return 1 if last.bearing > 0 else -1
+        return 0
+
+    def leave_line(self) -> None:
+        self.checkpoint = self.history[-1] if self.history else None
+        self.stable_since = None
+        if self.route:
+            self.route.motion.reset()
+        self.phase = Phase.FISH
+
+    def return_to_line(self, keys: tuple[str, ...]) -> None:
+        self.phase = Phase.RETURN
+        self.approach = keys
+        self.return_trial = False
+        self.returns += 1
+
+    def begin(self, now: float, reason: str) -> None:
+        if self.searching:
+            return
+        last = self.recent(now)
+        # A cast can rotate the camera. The old tangent must not choose a turn after it.
+        if reason != "return" and last and abs(last.preview) >= 20 and now - last.time < 0.6:
+            self.turn_sign = 1 if last.preview > 0 else -1
+        banks = [o.bank for o in self.history if o.bank and abs(o.bearing) < 12 and o.offset < 40]
+        self.reference = None
+        if len(banks) >= 2 and abs(sum(b.side for b in banks)) == len(banks):
+            self.reference = Bank(banks[-1].side, median(b.gap for b in banks), 0.0)
+        if self.approach and self.checkpoint:
+            self.reference = self.checkpoint.bank
+        self.end_votes = 0
+        self.near_end = bool(reason == "missing" and last and last.reach < 220 and last.offset <= 65
+                             and abs(last.preview) < 15 and now - last.time < 0.5)
+        self.stable_s = 0.0
+        if reason == "return" and self.checkpoint:
+            self.near_end = (self.checkpoint.reach < 230 and self.checkpoint.offset <= 65
+                             and abs(self.checkpoint.preview) < 30)
+        self.shore_step = self.reversed = False
+        self.last_bank = None
+        self.arm = 0
+        if self.route:
+            if now - self._previous_success < 10:
+                self.route.relapse()
+            self.scene = self.route.scenario(reason)
+            self.preferred = self.route.preference(self.scene)
+            if not self.reference and self.route.matched and self.route.direction:
+                self.reference = Bank(self.route.direction, self.route.gap, 0.0)
+            self.route.interrupt()
+        self.anticipating = False
+        self.started = self._strategy_since = now
+        self.reason = reason
+        self.strategy = "stationary"
+        self.ticks = self.consistent = self.trial = self.yaw_cost = 0
+        self.candidate = None
+        self.losses += 1
+        self.streak += 1
+        self.events.append(now)
+        self.stable_since = None
+        self.phase = Phase.UNCERTAIN
+
+    def _record(self, now: float, success: bool) -> None:
+        duration = now - self._strategy_since
+        if not 0 < duration <= 30:
+            return
+        self.attempts[self.strategy] += 1
+        self.outcomes[self.strategy] += int(success)
+        if self.route and self.scene:
+            self.route.record(self.scene, self.strategy, duration, success)
+
+    def _use(self, strategy: str, now: float) -> None:
+        if self.strategy != strategy:
+            self._record(now, False)
+            self.strategy = strategy
+            self._strategy_since = now
+
+    def expired(self, now: float) -> bool:
+        return self.started is not None and (
+            now - self.started >= 30 or self.streak > 3
+            or (len(self.events) == 8 and now - self.events[0] < 60)
+            or self.ticks >= (18 if self.reason in ("parallel", "spin") else 30) or self.yaw_cost > 1800
+        )
+
+    def observe(
+        self, plan: LineContour2DPlan, now: float, *, walking: bool, bank: Bank | None = None,
+    ) -> Decision:
+        last = self.recent(now)
+        parallel = (
+            plan.found and plan.dist_to_line_px > 110
+            and plan.seed_xy[1] - plan.preview_xy[1] > 3 * abs(plan.preview_xy[0] - plan.seed_xy[0])
+        )
+        if not self.searching:
+            if self.approach:
+                origin = self.checkpoint
+                if (not plan.found or plan.at_dead_end or plan.dist_to_line_px > 75
+                        or plan.mask_px < 600 or plan.reach_px < 130
+                        or (origin and origin.bank and bank and bank.side != origin.bank.side)
+                        or (origin and abs(plan.bearing_deg - origin.bearing) > 42)):
+                    self.begin(now, "return")
+                elif not self.return_trial or not walking:
+                    self.return_trial = True
+                    self.phase = Phase.RETURN
+                    return Decision()  # Centered live line: one walking check before new fish.
+                else:
+                    self.return_successes += 1
+                    self.approach = ()
+                    self.checkpoint = None
+            elif not plan.found and not plan.at_dead_end:
+                self.begin(now, "missing")
+            elif parallel:
+                self.begin(now, "parallel")
+            elif plan.found and not plan.at_dead_end and 0 < plan.mask_px < 600 and plan.reach_px < 130:
+                self.begin(now, "fragment")
+            elif plan.at_dead_end and last and walking and now - last.time < 0.45:
+                # A whole straight or an inside bend cannot end within one normal scan.
+                expected_bend = self.route and self.route.matched and last.preview * self.route.direction >= 18
+                if last.reach > 300 or expected_bend:
+                    self.begin(now, "abrupt_end")
+        obs = Observation(now, plan.bearing_deg, plan.preview_bearing_deg, plan.dist_to_line_px, plan.reach_px, bank)
+        if self.searching:
+            result = self._recover(plan, obs, parallel)
+            if self.searching:
+                return result
+        if walking and plan.found and not plan.at_dead_end:
+            # Count only consecutive walking samples. A bank stop pauses rather
+            # than erases earlier verified progress; no fishing time is credited.
+            if self.stable_since is not None and 0 < now - self.stable_since <= 0.6:
+                self.stable_s += now - self.stable_since
+            self.stable_since = now
+            if self.stable_s >= 10:
+                self.streak = 0
+        else:
+            self.stable_since = None
+        if plan.found and not plan.at_dead_end and plan.mask_px >= 600 and obs.offset <= 100 and obs.reach >= 130:
+            self.history.append(obs)
+        self.phase = Phase.TURN if abs(obs.preview) > 18 or abs(obs.bearing) > 15 else Phase.PATROL
+        return Decision()
+
+    def _verified(self, now: float) -> Decision:
+        assert self.started is not None
+        if self.approach:
+            self.return_successes += 1
+            self.approach = ()
+            self.checkpoint = None
+        self._record(now, True)
+        self._previous_success = now
+        self.successes += 1
+        self.recovery_s += now - self.started
+        self.started = None
+        self.turn_sign = 0
+        self.history.clear()
+        return Decision()
+
+    def _recover(self, plan: LineContour2DPlan, obs: Observation, parallel: bool) -> Decision:
+        assert self.started is not None
+        if self.expired(obs.time):
+            self._record(obs.time, False)
+            self.phase = Phase.FAILED
+            return Decision(hold=True)
+        self.ticks += 1
+        bank, reference = obs.bank, self.reference
+        same_side = not (bank and reference and bank.side != reference.side)
+        # Only a repeated lateral arm authorizes a real pivot.  A single stub
+        # behind the feet can be either an overshot bend or another road.
+        sign = 1 if obs.bearing > 0 else -1
+        arm = (plan.found and not plan.at_dead_end and not parallel and plan.mask_px >= 600
+               and 55 < abs(obs.bearing) <= 98 and obs.reach >= 110 and obs.offset <= 225
+               and same_side and self.reason not in ("spin", "parallel")
+               and (not self.turn_sign or sign == self.turn_sign))
+        confirmed_arm = arm and self.arm == sign
+        self.arm = sign if arm else 0
+        usable = (
+            plan.found and not plan.at_dead_end and not parallel and obs.offset <= 95
+            and obs.reach >= 130 and plan.mask_px >= 600 and abs(obs.bearing) <= 55
+            and same_side and (not self.turn_sign or obs.bearing * self.turn_sign > -22)
+        )
+        # On a short open leg the second trial step can reach the actual end.
+        # Hand a shrinking, centered ribbon back to the normal multi-frame end guard.
+        reached_end = (self.trial >= 2 and self.candidate is not None and self.candidate.reach < 200
+                       and self.candidate.offset <= 65 and plan.at_dead_end and plan.rear_px >= 900
+                       and same_side and not self.turn_sign)
+        if (self.near_end and plan.at_dead_end and plan.rear_px >= 900 and same_side and not self.yaw_cost
+                and (not self.approach or (plan.found and obs.offset <= 65 and abs(obs.bearing) < 30))):
+            self.end_votes += 1
+            if self.end_votes >= 3:
+                return self._verified(obs.time)
+        else:
+            self.end_votes = 0
+        if usable or reached_end:
+            prev = self.candidate
+            if (not prev or obs.time - prev.time > 0.6 or (not reached_end and (
+                    abs(obs.bearing - prev.bearing) > 22 or abs(obs.offset - prev.offset) > 45))):
+                self.consistent = self.trial = 0
+            self.candidate = obs
+            self.consistent += 1
+            self.phase = Phase.VERIFY
+            if self.consistent < 2:
+                return Decision(hold=True)
+            if self.trial < 2:
+                self.trial += 1
+                return Decision()
+            return self._verified(obs.time)
+        self.consistent = self.trial = 0
+        self.candidate = None
+        self.phase = Phase.UNCERTAIN if self.ticks <= 5 else Phase.SEARCH
+        if self.align_camera and confirmed_arm and self.yaw_cost + 230 <= 1800:
+            self._use("corner", obs.time)
+            self.yaw_cost += 230
+            return Decision(hold=True, yaw=sign * 230)
+        previous, self.last_bank = self.last_bank, bank
+        first_probe = {"shore": 4, "scan": 10, "stationary": 8}.get(self.preferred, 5)
+        # A distant parallel line is not a target unless an independent bank
+        # displacement predicts the same signed correction to within half a tile.
+        visible_offset = (parallel and bank and reference and obs.reach >= 180 and plan.mask_px >= 600
+                          and abs(plan.seed_xy[0] - PLAYER_TILE_CENTER_XY[0]
+                                  - bank.side * (bank.gap - reference.gap)) <= 45)
+        if ((not plan.found or visible_offset) and not plan.at_dead_end and reference and bank and same_side
+                and previous and previous.side == bank.side and abs(previous.gap - bank.gap) < 12
+                and abs(bank.slope) < 0.25 and not self.shore_step and not self.turn_sign
+                and self.reason in ("missing", "return", "parallel") and first_probe <= self.ticks <= 15):
+            # Positive error means we are farther inland. Never step into
+            # water or chase a distant pond. Only one lateral probe per loss.
+            delta = bank.gap - reference.gap
+            if 28 <= abs(delta) <= (160 if visible_offset else 115) and (delta < 0 or bank.gap >= 145):
+                self.shore_step = True
+                self._use("shore", obs.time)
+                return Decision(hold=True, pulse="right" if delta * bank.side > 0 else "left")
+        if (self.ticks >= 11 and not self.reversed and self.turn_sign and plan.at_dead_end
+                and plan.rear_px >= 1600 and self.reason == "abrupt_end" and not self.approach):
+            self.reversed = True
+            self._use("backtrack", obs.time)
+            return Decision(hold=True, pulse="backward")
+        # Do not rotate onto a parallel road, or add rotation after a failed U-turn.
+        if (self.align_camera and self.reason not in ("parallel", "spin") and not parallel
+                and not arm and not self.shore_step):
+            sign = self.turn_sign or 1
+            first_scan = {"scan": 5, "stationary": 8, "shore": 8}.get(self.preferred, 6)
+            yaw = {first_scan: 100, first_scan + 2: -200, first_scan + 4: 100,
+                   18: 190, 22: -380, 26: 190}.get(self.ticks, 0) * sign
+            if yaw and self.yaw_cost + abs(yaw) <= 1800:
+                self._use("scan", obs.time)
+                self.yaw_cost += abs(yaw)
+                return Decision(hold=True, yaw=yaw)
+        if self.ticks == 13 and self.align_camera:
+            self._use("reinit", obs.time)
+            self.history.clear()
+            return Decision(hold=True, pitch=True)
+        return Decision(hold=True)

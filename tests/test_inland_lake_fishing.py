@@ -2344,7 +2344,9 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                 world, params={"max_grid_steps": 5, "enable_sprint": False},
                 fish_detector_fn=scan, aim_side_effect=lambda *_a, **_kw: self.fail("unexpected aim"),
             )
-        self.assertEqual(held, [True, True, False, False])
+        # The first miss now releases W immediately. Subsequent rechecks skip fish inference.
+        self.assertEqual(held, [True])
+        self.assertFalse(world._active_key_codes)
 
     def test_persistent_side_arm_cannot_rotate_the_camera_forever(self) -> None:
         world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 4)}, route_style="line")
