@@ -281,6 +281,7 @@
   "option.BazaarFishing_AutoEat.description": "每竿抛竿前检测右下角饥饿值，为 0 且已配置快捷食物时自动按 Z 补充；食物耗尽时安全停机。",
   "option.InlandLakeFishing_MaxCatches.description": "默认无限巡逻，沿鱼塘白线持续巡逻钓鱼直到背包满、无食物或触发其他停止条件；也可改为固定目标条数。",
   "option.InlandLakeFishing_TargetQuality.description": "控制鱼塘沿线巡逻时的鱼影筛选策略：可照常全钓、优先瞄准金边高品质鱼影，或跳过普通鱼影仅钓金边高品质鱼。",
+  "option.InlandLakeFishing_CastStrategy.description": "默认「落点复核微调」分段接近鱼影。「甩狙」先面向鱼影靠岸，再快速瞄准，钓获后在本机按账号保存已确认的鼠标倍率。两种策略都不预判鱼的游动路径，实线锁定目标后不再强行居中。",
   "option.InlandLakeFishing_RouteEndMode.label": "白线终点动作",
   "option.InlandLakeFishing_RouteEndMode.description": "若白线未铺成闭环，走到尽头时的处理方式：默认旋转 180° 掉头沿白线往返巡逻；环湖闭环路线会自动沿转角持续循环，不受此项限制。",
   "option.InlandLakeFishing_RouteEndMode.case.turnaround": "终点掉头往返（推荐，适合持续挂机）",

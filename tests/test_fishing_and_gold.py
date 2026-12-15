@@ -2642,6 +2642,77 @@ class TestReelLoopOptimalStrategy(unittest.TestCase):
         downs2 = [ts for ts, kind in adapter2.events if kind == "down"]
         self.assertEqual(len(downs2), 1, f"must exit inside flush without re-holding on idle: {adapter2.events}")
 
+    def test_reel_stops_pulsing_if_aim_returns_during_red(self) -> None:
+        adapter = self._FakeClockAdapter()
+
+        def sleep(sec):
+            adapter.now += sec
+            return True
+
+        vision = SimpleNamespace(
+            tool_tab_ready=True, rod_action_ready=False, is_tool_visible=lambda _: False,
+            detect_red_line=lambda _f, region=None: (600, 400, 820, 300) if adapter.now >= 1.3 else None,
+        )
+        res = fv_mod.run_reel_loop(
+            adapter, vision,
+            capture_frame=lambda: np.full((4, 4, 3), adapter.now >= 1.6 and 0 in adapter.buttons, np.uint8),
+            sleep_fn=sleep, is_stopped=lambda: False, now_fn=lambda: adapter.now,
+            detect_reticle=lambda img: object() if img[0, 0, 0] else None,
+            reel_timeout=2.1, hdr_guard=False, guard_recast=True,
+        )
+        self.assertFalse([ts for ts, event in adapter.events if event == "down" and ts >= 1.6])
+        self.assertLess(adapter.now, 2.0)
+        self.assertEqual(res.outcome, "recast")
+        self.assertNotIn(0, adapter.buttons)
+
+    def test_pond_rechecks_rod_on_release_before_repressing(self) -> None:
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                adapter = self._FakeClockAdapter()
+
+                def sleep(sec):
+                    adapter.now += sec
+                    return True
+
+                def capture():
+                    if missing and not adapter.buttons:
+                        return None
+                    return np.full((4, 4, 3), not adapter.buttons, np.uint8)
+
+                vision = SimpleNamespace(
+                    tool_tab_ready=True, rod_action_ready=True, is_tool_visible=lambda _: False,
+                    is_fishing_rod_equipped=lambda _: False, is_fishing_rod_active=lambda img: bool(img[0, 0, 0]),
+                    detect_red_line=lambda _f, region=None: None,
+                )
+                res = fv_mod.run_reel_loop(
+                    adapter, vision, capture_frame=capture, sleep_fn=sleep, is_stopped=lambda: False,
+                    now_fn=lambda: adapter.now, reel_timeout=3.0, hdr_guard=True, guard_recast=True,
+                )
+                self.assertEqual(res.outcome, "missing_frame" if missing else "recast")
+                self.assertEqual([kind for _, kind in adapter.events], ["down", "up"])
+
+    def test_pond_reel_waits_for_idle_without_pulses_after_gain_toast(self) -> None:
+        adapter = self._FakeClockAdapter()
+
+        def sleep(sec):
+            adapter.now += sec
+            return True
+
+        vision = SimpleNamespace(
+            tool_tab_ready=True, rod_action_ready=False, is_tool_visible=lambda _: adapter.now >= 3.6,
+            detect_red_line=lambda _f, region=None: (600, 400, 820, 300) if adapter.now >= 1.3 else None,
+        )
+        with patch.object(fv_mod, "score_catch_toast_frame", side_effect=lambda _: float(1.4 <= adapter.now <= 2.2)):
+            res = fv_mod.run_reel_loop(
+                adapter, vision, capture_frame=lambda: np.zeros((4, 4, 3), np.uint8),
+                sleep_fn=sleep, is_stopped=lambda: False, now_fn=lambda: adapter.now,
+                reel_timeout=5.0, hdr_guard=False, guard_recast=True,
+            )
+        self.assertEqual(res.outcome, "caught")
+        self.assertGreaterEqual(adapter.now, 3.6)
+        self.assertFalse([ts for ts, event in adapter.events if event == "down" and ts >= 1.8])
+        self.assertNotIn(0, adapter.buttons)
+
     def test_accidental_aim_reticle_aborts_reel_loop_immediately(self) -> None:
         """If a cast-aiming reticle appears while holding LMB in run_reel_loop, abort immediately."""
         adapter = self._FakeClockAdapter()

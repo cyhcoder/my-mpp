@@ -909,7 +909,7 @@
     "InlandLakeFishing_CastStrategy": {
       "type": "select",
       "label": "$option.CoastalFishing_CastStrategy.label",
-      "description": "$option.CoastalFishing_CastStrategy.description",
+      "description": "$option.InlandLakeFishing_CastStrategy.description",
       "default_case": "center_recheck",
       "cases": [
         {

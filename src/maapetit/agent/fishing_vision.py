@@ -1074,7 +1074,7 @@ class BiteHit:
 
 @dataclass(frozen=True)
 class ReelResult:
-    outcome: str  # "caught" | "new_catch" | "timeout" | "focus_lost" | "stopped"
+    outcome: str  # caught / new_catch, recast, timeout, missing_frame, focus_lost, stopped or network status
     red_events: int
     used_background: bool
     dialogue_frame: Frame | None = None
@@ -2301,6 +2301,10 @@ class _ReelToastBuffer:
     def detected(self) -> bool:
         return bool(self._scored)
 
+    @property
+    def confirmed(self) -> bool:
+        return len(self._scored) >= 2 and self._scored[-1][0] - self._scored[-2][0] <= 0.45
+
     def observe(self, img: Frame, ts: float) -> None:
         if (ts - self._reel_start) < 0.35:
             return
@@ -2358,6 +2362,7 @@ def run_reel_loop(
     red_tap_interval: float = RED_TAP_INTERVAL_S,
     red_tap_pulse: float = RED_TAP_PULSE_S,
     red_line_bounds: tuple[int, int, int, int] = RED_LINE_ROI,
+    guard_recast: bool = False,
     hdr_guard: bool | None = None,
     heartbeat_hold_s: float = HDR_HEARTBEAT_HOLD_S,
     heartbeat_release_s: float = HDR_HEARTBEAT_RELEASE_S,
@@ -2383,7 +2388,8 @@ def run_reel_loop(
       releases or post-catch recasts.
     - Anti-recast guards: never re-press LMB after a micro-release if the idle HUD (`Tab` or idle
       rod icon) or catch dialogue has returned, and immediately abort if a cast-aiming reticle
-      appears during a non-red hold.
+      appears during a non-red hold. Pond casts also check red pulses and stop input as soon
+      as the gain toast is confirmed, before the idle HUD returns.
     """
     eff_red_hold = max(0.04, float(red_tap_pulse))
     eff_red_release = max(0.035, float(red_tap_interval) - eff_red_hold)
@@ -2417,6 +2423,8 @@ def run_reel_loop(
     # (~1.7–2.1s *before* idle `Tab` returns, lasting ~0.85–0.95s).
     toast_buf = _ReelToastBuffer(reel_start)
     _observe_toast = toast_buf.observe
+    landed_at: float | None = None
+    next_aim_check_at = reel_start + initial_lift_s
 
     def _detect_red(
         img: Frame,
@@ -2490,10 +2498,25 @@ def run_reel_loop(
             hold_started_at = now_fn()
         return ok
 
-    def _flush_and_rehold(release_s: float) -> bool:
-        """Drop LMB for a crisp `release_s`, verify not back in idle/dialogue, then re-hold."""
-        nonlocal outcome, dialogue_frame
+    def _cast_restarted(img: Frame) -> bool:
+        # A shifted rod means the new cast may already be in the water. Never
+        # infer this just from a hidden Tab: side-view reeling hides it too.
+        if vision.rod_action_ready and vision.is_fishing_rod_active(img):
+            return True
+        return detect_reticle is not None and detect_reticle(img) is not None
+
+    def _flush_and_rehold(release_s: float, held_frame: Frame) -> bool:
+        """Check the last held frame and then the live HUD before pressing again."""
+        nonlocal outcome, dialogue_frame, landed_at
         _hold(False)
+        if guard_recast:
+            # The aiming ring can disappear on mouse-up. Inspect the held frame
+            # before capture reuses its buffer, while the button is safely up.
+            released_at = now_fn()
+            if _cast_restarted(held_frame):
+                outcome = "recast"
+                return False
+            release_s = max(0.0, release_s - (now_fn() - released_at))
         if sleep_fn(release_s) is False:
             outcome = "stopped"
             return False
@@ -2501,6 +2524,9 @@ def run_reel_loop(
             outcome = "stopped"
             return False
         chk = capture_frame()
+        if guard_recast and chk is None:
+            outcome = "missing_frame"
+            return False
         if chk is not None:
             if check_network_disconnect is not None:
                 from maapetit.agent.network_recovery import detect_center_prompt_modal
@@ -2524,6 +2550,16 @@ def run_reel_loop(
             if hud_checkable and (now_fn() - reel_start) >= 0.80 and _is_idle_hud(vision, chk):
                 outcome = "caught"
                 return False
+            if guard_recast:
+                if toast_buf.confirmed:
+                    landed_at = now_fn()
+                    return True  # Stay released through the landing animation.
+                if vision.rod_action_ready and vision.is_fishing_rod_active(chk):
+                    outcome = "recast"
+                    return False
+                if is_stopped():
+                    outcome = "stopped"
+                    return False
         if not _can_drive() or not _hold(True):
             outcome = "focus_lost"
             return False
@@ -2611,6 +2647,20 @@ def run_reel_loop(
                         break
                 else:
                     tab_visible_streak = 0
+
+            # The gain toast precedes idle by about two seconds. Once confirmed,
+            # stop sending pulses but keep watching for new-catch dialogue and HUD.
+            if guard_recast and (landed_at is not None or toast_buf.confirmed):
+                if landed_at is None:
+                    landed_at = now
+                    _hold(False)
+                if now - landed_at >= 3.0:
+                    outcome = "caught"
+                    break
+                if sleep_fn(0.05) is False:
+                    outcome = "stopped"
+                    break
+                continue
 
             # Priority 2.5: Blocking social/guide modal occluding the water during reeling.
             # Note: the game hides both the idle Tab badge and active cast-rod icon during
@@ -2704,7 +2754,7 @@ def run_reel_loop(
                             red_seg=red_seg,
                             force=True,
                         )
-                        if not _flush_and_rehold(eff_red_release):
+                        if not _flush_and_rehold(eff_red_release, frame):
                             break
                         if sleep_fn(min(0.05, eff_red_hold)) is False:
                             outcome = "stopped"
@@ -2721,7 +2771,7 @@ def run_reel_loop(
                         red_seg=red_seg,
                         force=True,
                     )
-                    if not _flush_and_rehold(eff_red_release):
+                    if not _flush_and_rehold(eff_red_release, frame):
                         break
                     if sleep_fn(min(0.05, eff_red_hold)) is False:
                         outcome = "stopped"
@@ -2750,13 +2800,19 @@ def run_reel_loop(
                 elif bg_model is not None:
                     bg_model.observe_safe(now, frame)
 
+                # SDR has no heartbeat to notice a new cast during a continuous hold.
+                if guard_recast and not use_hdr_heartbeat and now >= next_aim_check_at:
+                    next_aim_check_at = now + eff_hb_hold
+                    if _cast_restarted(frame):
+                        outcome = "recast"
+                        break
                 if use_hdr_heartbeat:
                     held_s = (now - hold_started_at) if hold_started_at is not None else 0.0
                     if held_s >= eff_hb_hold:
                         # A cast-aiming reticle never exists while reeling a hooked fish; if one
                         # is visible while LMB is held, we accidentally started aiming from idle
                         # -> release and exit immediately instead of looping cast/retract.
-                        if detect_reticle is not None and detect_reticle(frame) is not None:
+                        if not guard_recast and detect_reticle is not None and detect_reticle(frame) is not None:
                             _hold(False)
                             outcome = "caught"
                             break
@@ -2766,7 +2822,7 @@ def run_reel_loop(
                             lmb_down=False,
                             force=True,
                         )
-                        if not _flush_and_rehold(eff_hb_release):
+                        if not _flush_and_rehold(eff_hb_release, frame):
                             break
                         if sleep_fn(0.05) is False:
                             outcome = "stopped"

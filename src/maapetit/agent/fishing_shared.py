@@ -665,6 +665,7 @@ class CastReelPolicy:
     incomplete_reel_log_fmt: str
     red_line_bounds: tuple[int, int, int, int]
     recheck_before_retract: bool = False
+    guard_recast: bool = False
 
 
 @dataclass(frozen=True)
@@ -940,6 +941,7 @@ def finish_cast_and_reel(
                 now_fn=task_time.monotonic,
                 detect_dialogue=detector.detect,
                 detect_reticle=detect_reticle,
+                guard_recast=policy.guard_recast,
                 reel_timeout=reel_timeout,
                 allow_background=False,
                 red_line_bounds=policy.red_line_bounds,

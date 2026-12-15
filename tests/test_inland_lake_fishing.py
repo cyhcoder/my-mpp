@@ -914,6 +914,8 @@ class InlandControlTests(unittest.TestCase):
         self.assertFalse(ilf._has_direct_cast_margin(_shadow(865, 410), None))
         self.assertFalse(ilf._has_direct_cast_margin(_shadow(865, 410), _right_bank(800).water_mask))
         self.assertFalse(ilf._has_direct_cast_margin(_shadow(770, 445), water))
+        self.assertFalse(ilf._has_direct_cast_margin(_shadow(885, 410), water))
+        self.assertFalse(ilf._has_direct_cast_margin(_shadow(865, 410), _right_bank(780).water_mask))
         self.assertFalse(ilf._has_direct_cast_margin(_shadow(950, 440), water))
         self.assertFalse(ilf._has_direct_cast_margin(_shadow(805, 300), water))
         water[400:420, 860:870] = 0
@@ -1284,6 +1286,50 @@ class InlandControlTests(unittest.TestCase):
             )
         return result, steps, waits, zones
 
+    def test_pond_turn_tap_requires_live_target_and_water_and_never_repeats(self) -> None:
+        target = _shadow(735, 430)
+        for scene in ("lip", "lost", "other", "dry", "focus"):
+            with self.subTest(scene=scene):
+                self.world.generation = 0
+                hits = {"lost": [], "other": [_shadow(830, 430)]}.get(scene, [target])
+
+                def capture():
+                    if scene == "focus":
+                        self.world.generation += 1
+                    return self.frame.copy()
+
+                with (
+                    patch.object(self.world, "capture", side_effect=capture),
+                    patch.object(ilf, "_hold_keys_pulse") as press,
+                    patch.object(ilf, "_measure_ground_shift_px", return_value=(0.0, 0.0)),
+                ):
+                    result = ilf._approach_shore_airwall(
+                        self.world, self.world, target, self.frame, detect_fish=lambda _: hits,
+                        plan_line_fn=lambda _: LineContour2DPlan(True, False), target_quality="all",
+                        skip_zones=[], water_mask=_right_bank(710).water_mask,
+                        segment_frame=lambda _: None if scene == "dry" else _right_bank(710),
+                        face_fish=scene != "lip",
+                    )
+                press.assert_called_once_with(self.world, ("right",), ilf.SHORE_FACE_TAP_S)
+                self.assertEqual(result.target, target if scene == "lip" else None)
+                if scene == "focus":
+                    self.assertFalse(result.keys)
+
+    def test_pond_lip_fish_gets_safe_bank_trim_even_when_in_range(self) -> None:
+        result, steps, _, _ = self._adaptive_approach(start=810, first=790, second=775, edge=770)
+        self.assertEqual(len(steps), 2)
+        self.assertEqual(result.target, _shadow(775, 405))
+        self.assertLess(steps[1][1], steps[0][1])
+
+    def test_trim_closes_remaining_gap_only_with_safe_progress_on_original_fish(self) -> None:
+        result, steps, _, _ = self._adaptive_approach(first=965, second=950, start=985)
+        self.assertEqual(result.target, _shadow(950, 405))
+        self.assertEqual(steps, [(("right",), 0.24), (("right",), 0.16)])
+        for case in ({"edge": 745}, {"plan": LineContour2DPlan(True, True)}, {"shift": (0, 20)}):
+            with self.subTest(case=case):
+                _, steps, _, _ = self._adaptive_approach(first=965, start=985, **case)
+                self.assertEqual(len(steps), 1)
+
     def test_adaptive_approach_only_trims_a_reachable_shortfall(self) -> None:
         result, steps, waits, zones = self._adaptive_approach()
         self.assertEqual(result.target, _shadow(1030, 405))
@@ -1486,6 +1532,64 @@ class InlandControlTests(unittest.TestCase):
             pond.send_single(None, ret, 420, 0, move_fn=lambda *_a, **_kw: True)
             self.assertGreaterEqual(pond.approach_move(ret, 390, 400, 110)[0], -160)
 
+    def test_pond_flick_profile_rejects_invalid_values_and_tolerates_write_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "profile.json"
+            for content in ("{", "[]", '{"version": 2, "x": 4}', '{"version": 1, "x": true, "y": 11}'):
+                path.write_text(content, encoding="utf-8")
+                tracker = CoastalAdaptiveTracker()
+                ilf._PondFlickProfile(path).restore(tracker, self.world)
+                self.assertIsNone(tracker.reticle_gain)
+            profile = ilf._PondFlickProfile(path)
+            tracker.record_reticle_gain(4.0, 4.0)
+            tracker.record_reticle_gain(4.0, 4.0)
+            with patch.object(ilf, "write_json", side_effect=PermissionError) as save:
+                tracker.record_flick_result(overshot=True)
+                profile.save_confirmed(tracker, self.world)
+                save.assert_not_called()
+                tracker.record_flick_result(overshot=False)
+                profile.save_confirmed(tracker, self.world)
+                save.assert_called_once()
+            self.assertEqual(tracker.reticle_gain, (4.0, 4.0))
+            self.assertIsNone(profile.x)
+
+    def test_pond_solid_ring_on_target_stops_steering(self) -> None:
+        target = _shadow(850, 400)
+        start = CastReticle("miss", 640, 370, 0.9, 0.45, 8, 60)
+        solid = CastReticle("hit", 810, 400, 0.99, 0.98, 0, 190)
+        for direct in (False, True):
+            rings = iter([start])
+            moves_after_hit = []
+            locked = False
+
+            def ring(*_a, **_kw):
+                nonlocal locked
+                ret = next(rings, solid)
+                locked = ret is solid
+                return ret
+
+            def move(_controller, dx, dy, **_kw):
+                if locked:
+                    moves_after_hit.append((dx, dy))
+                return True
+
+            with (
+                self.subTest(direct=direct), _patrol_clock(self.world) as clock,
+                patch.object(self.world, "sleep", side_effect=clock.sleep),
+                patch.object(self.world, "capture", side_effect=self.frame.copy),
+                patch("maapetit.agent.fishing_vision.set_left_hold", return_value=True),
+                patch("maapetit.agent.navigation.controller.relative_camera", side_effect=move),
+                patch("maapetit.agent.coastal_vision.detect_runtime_reticle", side_effect=ring),
+            ):
+                result = aim_and_cast_reticle(
+                    self.world, self.world, _DummyCoastalVision(), _DummyFishingVision(),
+                    initial_target=target, fish_detector=lambda _: [target], direct_first_move=direct,
+                    verify_fish_before_release=True, predictive_lead=direct, approach_tuning=ilf._INLAND_AIM_TUNING,
+                )
+                self.assertEqual(moves_after_hit, [])
+                self.assertEqual(result.status, "hit_cast")
+                self.assertEqual(result.drop_xy, (810, 400))
+
     def test_pond_flick_rejects_solid_ring_in_front_of_player_for_side_fish(self) -> None:
         target = _shadow(850, 400)
         front = CastReticle("hit", 640, 310, 0.95, 0.97, 0, 195)
@@ -1596,13 +1700,17 @@ class InlandControlTests(unittest.TestCase):
         hit = CastReticle("hit", 850, 400, 0.95, 0.97, 0, 195)
         red = CastReticle("red", 640, 440, 0.9, 0.4, 8, 50)
         for direct in (False, True):
-            for scene in ("changed", "missing", "flicker"):
-                scans = iter([[fish], [] if scene == "missing" else [large]])
+            for scene in ("changed", "missing", "flicker", "neighbour"):
+                neighbour = _shadow(915, 400)
+                single = [] if scene == "missing" else [neighbour] if scene == "neighbour" else [large]
+                scans = iter([[fish], single])
                 reads = []
 
                 def detect(_frame):
                     clock.sleep(0.1)
                     reads.append(1)
+                    if scene == "neighbour":
+                        return next(scans, [fish, neighbour])
                     return next(scans, [large] if scene == "changed" else [fish])
 
                 with (
@@ -1625,7 +1733,7 @@ class InlandControlTests(unittest.TestCase):
                         self.assertEqual(result.status, "hit_cast")
                         self.assertEqual(len(reads), 5 if direct else 4)
 
-    def test_pond_flick_tracks_motion_and_rechecks_after_a_last_frame_slip(self) -> None:
+    def test_pond_flick_holds_through_motion_but_rechecks_a_real_last_frame_slip(self) -> None:
         for moving in (False, True):
             scans = iter([850, 860, 870] if moving else [850, 850, 915])
             final_x = 885 if moving else 915
@@ -1653,9 +1761,15 @@ class InlandControlTests(unittest.TestCase):
                     approach_tuning=ilf._INLAND_AIM_TUNING, initial_evidence_frame=self.frame,
                 )
                 self.assertEqual(result.status, "hit_cast")
-                self.assertEqual(result.drop_xy, (final_x, 400))
-                self.assertGreaterEqual(capture.call_count, 6)
-                self.assertGreater(moves[0][0], 0)
+                if moving:
+                    # The moving fish remains inside the solid ring.
+                    self.assertEqual(result.drop_xy, (850, 400))
+                    self.assertEqual(capture.call_count, 3)
+                    self.assertFalse(moves)
+                else:
+                    self.assertEqual(result.drop_xy, (final_x, 400))
+                    self.assertGreaterEqual(capture.call_count, 6)
+                    self.assertGreater(moves[0][0], 0)
 
     def test_pond_flick_waits_for_live_target_and_keeps_shared_defaults(self) -> None:
         target = _shadow(800, 400)
@@ -2074,6 +2188,31 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                 if state != "tab_only":
                     self.assertFalse(patrol.walking)
 
+    def test_school_does_not_aim_at_neighbour_over_an_accidental_cast(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-6, 1)}, route_style="line")
+        attempts = []
+
+        def idle(_frame):
+            return len(attempts) != 1 or world.swings > 0
+
+        def aim(*_args, **kw):
+            attempts.append((kw["initial_target"].cx, world.swings))
+            return AimResult("hit_cast", world.capture(), drop_xy=(attempts[-1][0], 405))
+
+        vision = FakeFishingVision(
+            tool_tab_ready=True, rod_action_ready=True, tool_visible_fn=idle,
+            rod_equipped_fn=idle, rod_active_fn=lambda frame: not idle(frame),
+        )
+        with _patrol_clock(world) as clock, patch.object(world, "sleep", side_effect=clock.sleep):
+            result = self._run_world(
+                world, params={"max_grid_steps": 1, "max_catches": 2, "approach_shore": False},
+                fishing_vision=vision, fish_detector_fn=lambda _: [_shadow(875 if not attempts else 935, 405)],
+                aim_side_effect=aim, reel_side_effect=lambda *_a, **_kw: CastCaught(name="test"),
+            )
+        self.assertEqual(attempts, [(875, 0), (935, 1)])
+        self.assertEqual(result.catches, 2)
+        self.assertEqual(result.grid_steps, 0)
+
     def test_escape_without_idle_hud_does_not_recast_over_an_active_line(self) -> None:
         world = _VirtualTileWorld({(0, y): "path" for y in range(-6, 1)}, route_style="line")
         attempts = []
@@ -2440,8 +2579,105 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             )
         self.assertEqual(attempts, [shifted])
 
+    def test_school_rechecks_bank_when_next_fish_is_farther_out(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 1)}, route_style="line")
+        aims = []
+
+        def scan(_frame):
+            if not aims:
+                return [_shadow(850, 410)]
+            return [_shadow(910 if world.stand_lateral else 955, 410)]
+
+        def aim(*_a, **kw):
+            aims.append(kw["initial_target"].cx)
+            return AimResult("hit_cast", world.capture(), drop_xy=(aims[-1], 410))
+
+        result = self._run_world(
+            world, params={"max_catches": 2, "max_grid_steps": 1}, fish_detector_fn=scan,
+            aim_side_effect=aim, reel_side_effect=lambda *_a, **_kw: CastCaught(name="test"),
+            inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: _right_bank(
+                710 if world.stand_lateral else 755)),
+        )
+        self.assertEqual(aims, [850, 910])
+        self.assertEqual(result.catches, 2)
+        self.assertEqual(world.stand_lateral.count(ord("D")), 1)
+
+    def test_pond_flick_turns_for_changed_bearing_but_not_every_catch(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 1)}, route_style="line")
+        holds = []
+
+        def scan(_frame):
+            return [_shadow(850, 410) if not holds else _shadow(795, 300)]
+
+        def aim(*_args, **kw):
+            holds.append(list(world.key_holds))
+            self.assertFalse(world._active_key_codes)
+            target = kw["initial_target"]
+            return AimResult("hit_cast", world.capture(), drop_xy=(target.cx, target.cy))
+
+        with patch.object(ilf, "_measure_ground_shift_px", return_value=(0.0, 0.0)):
+            result = self._run_world(
+                world, params={"max_catches": 3, "max_grid_steps": 1, "cast_strategy": "flick_cast"},
+                fish_detector_fn=scan, aim_side_effect=aim,
+                reel_side_effect=lambda *_a, **_kw: CastCaught(name="test"),
+                inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: _right_bank(700)),
+            )
+        self.assertEqual(result.catches, 3)
+        self.assertEqual(holds[0], [(ord("D"), ilf.SHORE_FACE_TAP_S)])
+        self.assertCountEqual(holds[1][1:], [(ord("D"), ilf.SHORE_FACE_TAP_S), (ord("W"), ilf.SHORE_FACE_TAP_S)])
+        self.assertEqual(holds[1], holds[2])
+
+    def test_pond_flick_faces_side_fish_before_holding_and_uses_new_position(self) -> None:
+        for edge in (755, 705):
+            with self.subTest(edge=edge):
+                world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 1)}, route_style="line")
+                world._facing = ord("W")
+                attempts = []
+
+                def scan(_frame):
+                    return [_shadow(850 if world._facing == ord("D") else 865, 410)]
+
+                def aim(*_args, **kw):
+                    attempts.append((chr(world._facing), kw["initial_target"].cx))
+                    self.assertFalse(world._active_key_codes)
+                    return AimResult("hit_cast", world.capture(), drop_xy=(850, 410))
+
+                result = self._run_world(
+                    world, params={"max_catches": 1, "max_grid_steps": 1, "cast_strategy": "flick_cast"},
+                    fish_detector_fn=scan, aim_side_effect=aim,
+                    reel_side_effect=lambda *_a, **_kw: CastCaught(name="test"),
+                    inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: _right_bank(edge)),
+                )
+                self.assertEqual(attempts, [("D", 850)])
+                duration = ilf.SHORE_FACE_TAP_S if edge == 705 else ilf.SHORE_APPROACH_PULSE_S
+                self.assertIn((ord("D"), duration), world.key_holds)
+                self.assertEqual(result.catches, 1)
+                self.assertEqual(world.stand_lateral.count(ord("D")), 1)
+                self.assertEqual(world.camera_yaw_deg, 0.0)
+
+    def test_pond_steps_towards_distant_bank_before_first_cast(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 1)}, route_style="line")
+        distances = []
+
+        def scan(_frame):
+            return [_shadow(835 if ord("D") in world.stand_lateral else 885, 410)]
+
+        def aim(*_a, **kw):
+            fish = kw["initial_target"]
+            distances.append(fish.cx)
+            return AimResult("hit_cast", world.capture(), drop_xy=(fish.cx, fish.cy))
+
+        result = self._run_world(
+            world, params={"max_catches": 1, "max_grid_steps": 1}, fish_detector_fn=scan,
+            aim_side_effect=aim, reel_side_effect=lambda *_a, **_kw: CastCaught(name="test"),
+            inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: _right_bank(
+                730 if ord("D") in world.stand_lateral else 780)),
+        )
+        self.assertEqual(distances, [835])
+        self.assertEqual(result.catches, 1)
+
     def test_one_pixel_bank_jitter_inside_direct_margin_does_not_cause_a_step(self) -> None:
-        for edge in (781, 782, 790):
+        for edge in (756, 757, 790):
             with self.subTest(edge=edge):
                 world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 1)}, route_style="line")
                 target = _shadow(865, 410)
@@ -2908,6 +3144,41 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         self.assertEqual(aim_calls[0]["ocean_side"], "left")
         self.assertEqual(aim_calls[1]["ocean_side"], "right")
 
+    def test_pond_flick_reuses_only_confirmed_axes_for_the_same_account(self) -> None:
+        from maapetit.agent.coastal_vision import _ReticleServo
+
+        def session(account, *, learn=False, strategy="flick_cast", scale=1.0):
+            world = _VirtualTileWorld({(0, y): "path" for y in range(-6, 1)}, route_style="line")
+            world.capture_vertical_scale = scale
+            stats = FishingSessionTracker("inland_lake", root=root, record_harvest=False, account_key=account)
+            initial = []
+
+            def aim(*_a, **kw):
+                tracker = kw["tracker"]
+                servo = _ReticleServo(tracker, scale, flick=True, tuning=ilf._INLAND_AIM_TUNING)
+                initial.append((servo.gain_x, servo.gain_y, tracker.direct_confidence(0, 120)))
+                if learn:
+                    tracker.record_reticle_gain(6.5, 4.0)
+                    tracker.record_reticle_gain(6.5, 4.2, observed=(False, True))
+                return AimResult("hit_cast", world.capture(), drop_xy=(875, 405))
+
+            result = self._run_world(
+                world, params={"max_grid_steps": 1, "approach_shore": False, "max_catches": 1,
+                               "cast_strategy": strategy}, stats_tracker=stats,
+                fish_detector_fn=lambda _: [_shadow(875, 405)], aim_side_effect=aim,
+                reel_side_effect=lambda *_a, **_kw: CastCaught(name="test"),
+            )
+            self.assertEqual(result.catches, 1)
+            return initial[0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(session("CN:123456789", learn=True), (3.2, 3.2, 0))
+            self.assertEqual(session("CN:123456789", scale=0.9), (3.2, 4.2 / 0.9, 1))
+            self.assertEqual(session("CN:123456789", strategy="center_recheck"), (3.2, 3.2, 0))
+            self.assertEqual(session("CN:987654321"), (3.2, 3.2, 0))
+            self.assertEqual(session("CN:123456789"), (3.2, 4.2, 1))
+
     def test_cast_strategy_option_forwards_direct_first_move_and_logs(self) -> None:
         cells = {(0, y): "path" for y in range(0, -5, -1)}
         for raw_strategy, expected_direct, expected_label in (
@@ -2971,7 +3242,8 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                 self.assertEqual(len(aim_calls), 1)
                 self.assertEqual(aim_calls[0]["direct_first_move"], expected_direct)
                 self.assertTrue(aim_calls[0]["verify_fish_before_release"])
-                self.assertEqual(aim_calls[0]["predictive_lead"], expected_direct)
+                self.assertFalse(aim_calls[0]["predictive_lead"])
+                self.assertEqual(aim_calls[0]["approach_tuning"].flick_lead_s, 0.0)
                 self.assertTrue(any(f"抛竿策略：{expected_label}" in msg for msg in world.logs))
 
     def test_auto_radiant_screenshot_option_forwards_directory_uid_mask_and_invalid_dir(self) -> None:

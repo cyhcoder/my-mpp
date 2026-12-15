@@ -140,6 +140,7 @@ _CAST_DIRECT_MAX_SAMPLES = 8
 _CAST_RESPONSE_TIMEOUT_S = 0.45
 _CAST_CHUNK_GAP_S = 0.012
 _CAST_DIRECT_MIN_DISTANCE = 75.0
+_DEFAULT_RETICLE_GAIN = 3.2
 _CAST_DIRECT_NEAR_PX = 50.0
 _CAST_DIRECT_DRIFT_PX = 8.0
 
@@ -496,6 +497,22 @@ class CoastalAdaptiveTracker:
     def reticle_gain(self) -> tuple[float, float] | None:
         gain = self._reticle_gain
         return (gain.x, gain.y) if gain is not None else None
+
+    def seed_reticle_gain(self, x: float | None, y: float | None) -> None:
+        """Prior runs count as one observation; verify locally before using full travel."""
+        if x is not None or y is not None:
+            self.record_reticle_gain(
+                x if x is not None else _DEFAULT_RETICLE_GAIN,
+                y if y is not None else _DEFAULT_RETICLE_GAIN,
+                observed=(x is not None, y is not None),
+            )
+
+    def confirmed_reticle_gain(self) -> tuple[float | None, float | None]:
+        gain = self._reticle_gain
+        if gain is None or self.flick_overran:
+            return None, None
+        sx, sy = self._reticle_samples
+        return gain.x if sx >= 2 else None, gain.y if sy >= 2 else None
 
     def record_reticle_gain(
         self, gain_x: float, gain_y: float, *, observed: tuple[bool, bool] = (True, True),
@@ -3623,14 +3640,13 @@ class _PondCastLock:
     required_frames: int
     anchor: tuple[int, int] | None = None
     frames: int = 0
-    centered_once: bool = False
 
     def reset(self) -> None:
         self.anchor = None
         self.frames = 0
 
     def observe(
-        self, ret: CastReticle, target: _TrackedFish, now: float, *, lead_s: float,
+        self, ret: CastReticle, target: _TrackedFish, now: float,
     ) -> Literal["steer", "wait", "release", "lost"]:
         if not target.live_synced:
             return "lost" if target.first_snap_miss_streak >= 3 else "wait"
@@ -3644,13 +3660,10 @@ class _PondCastLock:
         if target.last_seen_at != now:
             self.reset()
             return "wait"
-        dx, dy = target.x - ret.cx, target.y - ret.cy
-        lead_x, lead_y = target.lead_offset(enabled=lead_s > 0, horizon_s=lead_s)
-        distance = max(math.hypot(dx, dy), math.hypot(dx + lead_x, dy + lead_y))
-        if distance > _CAST_DIRECT_NEAR_PX or (not self.centered_once and distance >= _COASTAL_CAST_CENTER_MIN_OFFSET):
+        # Lead is useful on a dashed ring, but moving an already valid lock can
+        # hand it to a neighbour. Only a live fish outside the ring warrants steering.
+        if math.hypot(target.x - ret.cx, target.y - ret.cy) > _CAST_DIRECT_NEAR_PX:
             self.reset()
-            if distance <= _CAST_DIRECT_NEAR_PX:
-                self.centered_once = True
             return "steer"
         if self.anchor is None or math.dist(self.anchor, (ret.cx, ret.cy)) > 2 * _CAST_DIRECT_DRIFT_PX:
             self.anchor = (ret.cx, ret.cy)
@@ -3742,8 +3755,8 @@ class _ReticleServo:
             self.gain_y = float(saved_gain[1]) / self._vertical_scale
             self.calibrated = True
         else:
-            self.gain_x = 3.2
-            self.gain_y = 3.2 / self._vertical_scale
+            self.gain_x = _DEFAULT_RETICLE_GAIN
+            self.gain_y = _DEFAULT_RETICLE_GAIN / self._vertical_scale
             self.calibrated = False
 
     def predict_hint(self) -> tuple[int, int] | None:
@@ -5245,6 +5258,10 @@ def aim_and_cast_reticle(
                              or math.copysign(1, dx) * (f.cx - PLAYER_SCREEN_CENTER[0]) >= 40)
                         # Zoom can change size on the first snap, not between locked-camera frames.
                         and (cur_target.first_live_snap or cur_target.area * 0.5 <= f.area_px <= cur_target.area * 2)
+                        # A single occluded frame must not transfer a solid lock to a neighbour.
+                        # A miss resets the anchor, so a real slip can be tracked on the next scan.
+                        and (pond_lock.anchor is None or ret.state != "hit"
+                             or math.hypot(f.cx - ret.cx, f.cy - ret.cy) <= _CAST_DIRECT_NEAR_PX)
                     ]
                 phase = _refresh_phase_from_scan(
                     phase,
@@ -5258,7 +5275,7 @@ def aim_and_cast_reticle(
 
             if pond_lock is not None and isinstance(phase, (_ApproachTarget, _MicroProbing)):
                 target = phase.target
-                decision = pond_lock.observe(ret, target, now_t, lead_s=lead_s)
+                decision = pond_lock.observe(ret, target, now_t)
                 if decision == "lost":
                     loop_exit = _ExitNeedCancelPull(reason="target_lost", abort_triggered=ret.state == "red", target=target)
                     break

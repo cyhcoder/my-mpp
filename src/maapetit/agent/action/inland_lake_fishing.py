@@ -59,6 +59,7 @@ from maapetit.agent.coastal_vision import (
 )
 from maapetit.agent.daily.exploration import DialogueDetector
 from maapetit.agent.daily.runtime import Runtime
+from maapetit.agent.file_io import read_json, write_json
 from maapetit.agent.fishing_shared import (
     CastCaught,
     CastDurationReached,
@@ -80,7 +81,7 @@ from maapetit.agent.fishing_shared import (
     finish_cast_and_reel,
     try_fallback_eat,
 )
-from maapetit.agent.fishing_stats import FishingSessionTracker
+from maapetit.agent.fishing_stats import FishingSessionTracker, normalize_account_key
 from maapetit.agent.fishing_stop import (
     FishingStopController,
     format_stop_reason_tag,
@@ -184,6 +185,7 @@ from maapetit.agent.tree_chopping_line import (
     set_line_light,
 )
 from maapetit.agent.tree_chopping_vision import GRID_STEP_Y, PLAYER_TILE_CENTER_XY
+from maapetit.paths import app_root
 
 PATROL_TICK_S: float = 0.12
 STEP_UNIT_S: float = 0.24
@@ -198,8 +200,9 @@ PATROL_FISH_PERIOD_S: float = 0.060
 PATROL_MIN_WAIT_S: float = 0.015
 SPRINT_PX_PER_TICK: float = 52.0
 SHORE_APPROACH_REACH_PX: float = 45.0
-DIRECT_CAST_MAX_SHORE_PX: float = 145.0
-DIRECT_CAST_MAX_DISTANCE_PX: float = 260.0
+DIRECT_CAST_MAX_SHORE_PX: float = 120.0
+DIRECT_CAST_MAX_DISTANCE_PX: float = 240.0
+SHORE_POST_STEP_CLOSE_PX: float = 260.0
 FLOAT_WATCH_AFTER_S: float = 1.0
 ESCAPE_CHECK_AFTER_S: float = 2.6
 ESCAPE_CLEAR_EMPTY_AFTER_S: float = 6.0
@@ -227,6 +230,8 @@ FROZEN_PATROL_S: float = 4.0
 FROZEN_PATROL_FRAMES: int = 6
 DEAD_END_CONFIRM_TICKS: int = 3
 SHORE_APPROACH_PULSE_S: float = 0.24
+SHORE_FACE_TAP_S: float = 0.07
+SHORE_LIP_CLEARANCE_PX: float = 40.0
 SHORE_APPROACH_SETTLE_S: float = 0.12
 SHORE_TRIM_MIN_S: float = 0.08
 SHORE_TRIM_MAX_S: float = 0.16
@@ -261,7 +266,6 @@ _INLAND_AIM_TUNING = ReticleApproachTuning(
     step_settle_s=0.055,
     track_initial_target=True,
     red_stall_frames=3,
-    flick_lead_s=0.18,
 )
 
 _INLAND_MODE_CONFIG = FishingModeConfig(
@@ -277,6 +281,7 @@ _INLAND_CAST_REEL_POLICY = CastReelPolicy(
     incomplete_reel_log_fmt="第 {cast_idx} 竿收线未完成（{reel_outcome}），继续沿白线巡逻。",
     red_line_bounds=COAST_RED_LINE_ROI,
     recheck_before_retract=True,
+    guard_recast=True,
 )
 
 
@@ -322,6 +327,47 @@ class _SessionCounters:
 
 
 @dataclass
+class _PondFlickProfile:
+    """Only normalized, confirmed mouse gains persist; never targets or movement history."""
+
+    path: Path
+    x: float | None = None
+    y: float | None = None
+
+    @staticmethod
+    def _gain(value: object) -> float | None:
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and 0.5 <= value <= 10.0:
+            return float(value)
+        return None
+
+    def restore(self, tracker: CoastalAdaptiveTracker, runtime: Runtime) -> None:
+        try:
+            data: object = read_json(self.path)
+        except (OSError, RecursionError):
+            return
+        if not isinstance(data, dict) or data.get("version") != 1:
+            return
+        self.x = self._gain(data.get("x"))
+        self.y = self._gain(data.get("y"))
+        if self.x is not None or self.y is not None:
+            tracker.seed_reticle_gain(self.x, self.y)
+            runtime.log("已加载本机鱼塘甩狙校准。", detail=True)
+
+    def save_confirmed(self, tracker: CoastalAdaptiveTracker, runtime: Runtime) -> None:
+        x, y = tracker.confirmed_reticle_gain()
+        x = self.x if x is None else x
+        y = self.y if y is None else y
+        if (x, y) == (self.x, self.y):
+            return
+        try:
+            write_json(self.path, {"version": 1, "x": x, "y": y})
+        except OSError:
+            runtime.log("无法保存鱼塘甩狙校准，本次任务仍会继续学习。", detail=True)
+            return
+        self.x, self.y = x, y
+        runtime.log("已更新本机鱼塘甩狙校准。", detail=True)
+
+@dataclass
 class _PatrolPopupState:
     """Per-session popup and HUD-occlusion guard state aligned with coastal patrol."""
 
@@ -352,6 +398,7 @@ class _ShoreApproachResult:
     cum_dy: float
     hit_airwall: bool
     trim_s: float = 0.0
+    first_s: float = SHORE_APPROACH_PULSE_S
 
 
 def _frame_crc(frame: Frame) -> int:
@@ -405,6 +452,31 @@ def _hold_keys_pulse(adapter: ForegroundInput, keys: tuple[str, ...], duration_s
     finally:
         for b in reversed(held):
             release_binding(adapter, b)
+
+
+def _cast_facing_keys(fish: FishShadow) -> tuple[str, ...]:
+    """Face the fish from the player's feet without rotating the patrol camera."""
+    dx, dy = fish.cx - PLAYER_TILE_CENTER_XY[0], fish.cy - PLAYER_TILE_CENTER_XY[1]
+    horizontal = "right" if dx > 0 else "left"
+    vertical = "backward" if dy > 0 else "forward"
+    # Split the eight movement directions halfway between their bearings.
+    slope = math.tan(math.pi / 8)
+    if abs(dy) <= abs(dx) * slope:
+        return (horizontal,)
+    if abs(dx) <= abs(dy) * slope:
+        return (vertical,)
+    return (horizontal, vertical)
+
+
+def _facing_matches(keys: tuple[str, ...], fish: FishShadow) -> bool:
+    # Allow some drift across the 22.5-degree sector boundary between catches.
+    ux, uy = _shore_direction(keys)
+    dx, dy = fish.cx - PLAYER_TILE_CENTER_XY[0], fish.cy - PLAYER_TILE_CENTER_XY[1]
+    return dx * ux + dy * uy >= math.hypot(dx, dy) * math.cos(math.radians(32))
+
+
+def _at_shore_lip(fish: FishShadow, shore: float) -> bool:
+    return math.dist(PLAYER_TILE_CENTER_XY, (fish.cx, fish.cy)) - shore < SHORE_LIP_CLEARANCE_PX
 
 
 def _choose_shore_approach_keys(
@@ -528,7 +600,7 @@ def _has_direct_cast_margin(fish: FishShadow, water: Frame | None) -> bool:
     x, y = int(fish.cx * w / 1280), int(fish.cy * h / 720)
     if not (0 <= x < w and 0 <= y < h and water[y, x] > 0):
         return False
-    return math.hypot(fish.cx - 640, fish.cy - 450) - shore >= 40.0
+    return not _at_shore_lip(fish, shore)
 
 
 def _brake_for_fish(fishes: list[FishShadow], *, scan_s: float, approach_shore: bool) -> bool:
@@ -576,7 +648,7 @@ def _straight_for_trim(plan: LineContour2DPlan) -> bool:
 
 def _shore_trim_seconds(
     fish: FishShadow, keys: tuple[str, ...], shift: tuple[float, float],
-    original_shore: float, water: Frame, plan: LineContour2DPlan,
+    original_shore: float, water: Frame, plan: LineContour2DPlan, *, face_fish: bool,
 ) -> float:
     direction = _shore_direction(keys)
     advance = -(shift[0] * direction[0] + shift[1] * direction[1])
@@ -587,21 +659,32 @@ def _shore_trim_seconds(
     if not (0 <= x < w and 0 <= y < h and water[y, x] > 0):
         return 0.0
     shore = _measure_shore_distance_px((fish.cx, fish.cy), water)
+    desired_keys = _cast_facing_keys(fish) if face_fish else _choose_shore_approach_keys(fish, water)
     if (shore is None or shore <= SHORE_NEAR_EDGE_PX or original_shore - shore < SHORE_MIN_PROGRESS_PX
-            or _choose_shore_approach_keys(fish, water) != keys or is_fish_separated_by_land_barrier(fish, water)
+            or desired_keys != keys or is_fish_separated_by_land_barrier(fish, water)
             or not _straight_for_trim(plan)):
         return 0.0
-    # Use the first step's measured speed. A short tap must fit on land and
-    # bring the fish into its actual casting band without changing direction.
+    # When barely out of range, stop at the first viable tap. For an already
+    # reachable but distant fish, use the spare room up to the near-bank margin.
+    reachable = fish.dist_to_player <= inland_cast_limit_px(fish.cy)
+    # A fish just inside the water can be in range while the bank hides the hook.
+    at_lip = _at_shore_lip(fish, shore)
+    if (reachable and not at_lip
+            and (shore <= DIRECT_CAST_MAX_SHORE_PX or fish.dist_to_player <= DIRECT_CAST_MAX_DISTANCE_PX)):
+        return 0.0
     speed = advance / SHORE_APPROACH_PULSE_S
-    room = min(SHORE_TRIM_REACH_PX, shore - SHORE_ALREADY_AT_EDGE_PX)
+    margin = SHORE_NEAR_EDGE_PX if reachable and not at_lip else SHORE_ALREADY_AT_EDGE_PX
+    room = min(SHORE_TRIM_REACH_PX, shore - margin)
+    best = 0.0
     for ms in range(round(SHORE_TRIM_MIN_S * 1000), round(SHORE_TRIM_MAX_S * 1000) + 1, 10):
         travel = speed * ms / 1000
         if travel > room:
             break
         if _in_range_after_step(fish, direction, travel):
-            return ms / 1000
-    return 0.0
+            best = ms / 1000
+            if not reachable:
+                break
+    return best
 
 
 @timed_fn("shore")
@@ -618,18 +701,26 @@ def _approach_shore_airwall(
     water_mask: Frame | None = None,
     segment_frame: Callable[[Frame], InlandSegResult | None] | None = None,
     scan_bank: BankScanFn | None = None,
+    face_fish: bool = False,
+    turn_only: bool = False,
 ) -> _ShoreApproachResult:
     """Take a measured step, then at most one shorter correction for the same fish."""
     if runtime.stopped:
         return _ShoreApproachResult(None, frame, (), 0, 0.0, 0.0, False)
     init_shore_dist = _measure_shore_distance_px((target.cx, target.cy), water_mask)
     if init_shore_dist is not None:
+        face_fish = face_fish or _at_shore_lip(target, init_shore_dist)
         if init_shore_dist <= SHORE_ALREADY_AT_EDGE_PX:
-            return _ShoreApproachResult(target, frame, (), 0, 0.0, 0.0, True)
-    elif target.dist_to_player <= SHORE_APPROACH_CLOSE_FISH_PX:
-        return _ShoreApproachResult(target, frame, (), 0, 0.0, 0.0, False)
+            if not face_fish:
+                return _ShoreApproachResult(target, frame, (), 0, 0.0, 0.0, True)
+            turn_only = True
+    elif turn_only or target.dist_to_player <= SHORE_APPROACH_CLOSE_FISH_PX:
+        return _ShoreApproachResult(None if turn_only else target, frame, (), 0, 0.0, 0.0, False)
 
-    keys = _choose_shore_approach_keys(target, water_mask=water_mask)
+    # The walk itself sets facing. At the air wall tap only, then reacquire
+    # on a fresh frame even if the character turned without translating.
+    keys = _cast_facing_keys(target) if face_fish else _choose_shore_approach_keys(target, water_mask)
+    first_s = SHORE_FACE_TAP_S if turn_only else SHORE_APPROACH_PULSE_S
     started = wall_time.perf_counter()
     generation = getattr(adapter, "generation", 0)
     moved = 0
@@ -640,7 +731,7 @@ def _approach_shore_airwall(
         if runtime.stopped or getattr(adapter, "generation", 0) != generation:
             return _ShoreApproachResult(None, frame, (), moved, cum_dx, cum_dy, False)
         before_step = np.copy(frame)
-        _hold_keys_pulse(adapter, keys, trim_s if trimming else SHORE_APPROACH_PULSE_S)
+        _hold_keys_pulse(adapter, keys, trim_s if trimming else first_s)
         runtime.sleep(SHORE_TRIM_SETTLE_S if trimming else SHORE_APPROACH_SETTLE_S)
         settled = None if runtime.stopped else runtime.capture()
         if settled is None or getattr(adapter, "generation", 0) != generation:
@@ -698,11 +789,10 @@ def _approach_shore_airwall(
                 f for f in nearby if similar_inland_fish(expected, f)
                 and math.hypot(f.cx - expected.cx, f.cy - expected.cy) <= SCHOOL_MATCH_PX
             ]
-            # Prefer any ready neighbour to another step. After the trim only
-            # the re-observed original target can authorize a cast.
-            if trimming and len(same_target) != 1:
+            # Do not transfer a deliberate turn to a nearby fish on the same bank.
+            if (trimming or turn_only) and len(same_target) != 1:
                 continue
-            choices = same_target if trimming else nearby
+            choices = same_target if trimming or turn_only else nearby
             if post_water is None:
                 choices = choices[:1]
             for candidate in choices:
@@ -712,32 +802,36 @@ def _approach_shore_airwall(
                     shore = _measure_shore_distance_px((candidate.cx, candidate.cy), post_water)
                     if shore is None:
                         continue
-                    if shore > SHORE_NEAR_EDGE_PX and candidate.dist_to_player > DIRECT_CAST_MAX_DISTANCE_PX:
+                    if not turn_only and shore > SHORE_NEAR_EDGE_PX and candidate.dist_to_player > SHORE_POST_STEP_CLOSE_PX:
                         if not progressed or init_shore_dist is None or init_shore_dist - shore < SHORE_MIN_PROGRESS_PX:
                             continue
                     hit_airwall = shore <= SHORE_ALREADY_AT_EDGE_PX
                 matched = candidate
                 break
-            if matched is not None:
-                break
-            if (not trimming and not attempt and len(same_target) == 1 and post_water is not None
+            if (not turn_only and not trimming and not attempt and len(same_target) == 1 and post_water is not None
                     and init_shore_dist is not None and shift is not None
-                    and same_target[0].dist_to_player > inland_cast_limit_px(same_target[0].cy)):
-                trim_s = _shore_trim_seconds(same_target[0], keys, shift, init_shore_dist, post_water, plan)
+                    and (matched is None or matched is same_target[0])):
+                trim_s = _shore_trim_seconds(
+                    same_target[0], keys, shift, init_shore_dist, post_water, plan, face_fish=face_fish,
+                )
                 if trim_s:
                     target = same_target[0]
+                    matched = None  # Only a post-trim scan can authorize the cast.
                     break
+            if matched is not None:
+                break
         if matched is not None or not trim_s:
             break
 
     if getattr(adapter, "generation", 0) != generation:
         return _ShoreApproachResult(None, frame, (), moved, cum_dx, cum_dy, False)
     runtime.log(
-        f"鱼塘靠岸：短按 {1 + int(bool(trim_s))} 次，位移 {math.hypot(cum_dx, cum_dy):.0f}px，"
+        f"鱼塘{'转身' if turn_only else '靠岸'}：方向 {'+'.join(keys)}，短按 {1 + int(bool(trim_s))} 次，"
+        f"位移 {math.hypot(cum_dx, cum_dy):.0f}px，"
         f"耗时 {(wall_time.perf_counter() - started) * 1000:.0f}ms，{'已确认可抛' if matched else '未重新锁定可达鱼影'}。",
         detail=True,
     )
-    return _ShoreApproachResult(matched, frame, keys, moved, cum_dx, cum_dy, hit_airwall, trim_s)
+    return _ShoreApproachResult(matched, frame, keys, moved, cum_dx, cum_dy, hit_airwall, trim_s, first_s)
 
 
 @timed_fn("return")
@@ -771,9 +865,11 @@ def _return_to_white_line(
     # Aim inside the steering tolerance, not past the center of the road.
     generation = getattr(adapter, "generation", 0)
     distance = math.hypot(approach.cum_dx, approach.cum_dy)
-    duration = SHORE_RETURN_PULSE_S
+    duration = min(SHORE_RETURN_PULSE_S, approach.first_s + approach.trim_s)
+    if approach.first_s == SHORE_FACE_TAP_S and not approach.moved_pulses:
+        return
     if plan.found and distance >= SHORE_MOVE_MIN_PX:
-        speed = distance / (SHORE_APPROACH_PULSE_S + approach.trim_s)
+        speed = distance / (approach.first_s + approach.trim_s)
         desired = min(distance, plan.dist_to_line_px - SHORE_RETURN_DONE_LINE_DIST_PX / 2)
         duration = min(duration, max(SHORE_TRIM_MIN_S, desired / speed))
 
@@ -1685,6 +1781,7 @@ def _fish_confirmed_target(
     sampler: CoastalSampleCollector | None = None,
     cast_strategy_key: str = "",
     allow_shore_retry: bool = False,
+    flick_facing: tuple[str, ...] = (),
 ) -> _FishAttemptOutcome:
     """Run strict reticle aim -> cast -> bite wait -> reel -> settle for one confirmed inland fish."""
     exhausted_recoveries = 0
@@ -1706,6 +1803,7 @@ def _fish_confirmed_target(
         return [
             fish for fish in candidates
             if is_ready_to_cast_inland(fish, water_mask=water) and _same_school_bank(cur_target, fish, water)
+            and (not flick_facing or _facing_matches(flick_facing, fish))
         ]
 
     gold_tag = "金边高品质" if cur_target.is_gold else ""
@@ -2561,10 +2659,12 @@ def _run_confirmed_school_session(
     footprints_state: HudFootprintsClaimState,
     sampler: CoastalSampleCollector | None = None,
     cast_strategy_key: str = "",
+    flick_profile: _PondFlickProfile | None = None,
 ) -> tuple[Literal["continue", "stop", "stopped", "network_disconnected", "rod_equip_failed", "overlay_blocked"], float]:
     """Share one bounded shore approach and return across the entire school."""
     cur_target, cur_frame = initial_target, initial_frame
     approach_res: _ShoreApproachResult | None = None
+    facing: tuple[str, ...] = ()
     next_skip_until = 0.0
 
     ready = is_ready_to_cast_inland(cur_target, water_mask=water_mask)
@@ -2572,7 +2672,8 @@ def _run_confirmed_school_session(
         until = task_time.monotonic() + 1.2
         skip_zones.append(FishCooldown.from_fish(cur_target, until, detect_fish(cur_frame)))
         return ("continue", until)
-    direct = approach_shore and ready and _has_direct_cast_margin(cur_target, water_mask)
+    # The first long flick depends on the avatar's facing, not just cast range.
+    direct = approach_shore and ready and not direct_first_move and _has_direct_cast_margin(cur_target, water_mask)
     if direct:
         if counters.diagnostics is not None:
             counters.diagnostics["direct_ready"] += 1
@@ -2586,32 +2687,58 @@ def _run_confirmed_school_session(
             break
         if need_approach:
             need_approach = False
+            if idle_ready is not None and not idle_ready(cur_frame):
+                return ("continue", next_skip_until)
             before_approach = detect_fish(cur_frame)
-            approach_res = _approach_shore_airwall(
+            step = _approach_shore_airwall(
                 runtime, adapter, cur_target, cur_frame,
                 detect_fish=detect_fish, plan_line_fn=plan_frame, target_quality=target_quality,
                 skip_zones=skip_zones, water_mask=water_mask, segment_frame=segment_frame, scan_bank=scan_bank,
+                face_fish=direct_first_move, turn_only=approach_res is not None,
             )
             if runtime.stopped:
                 counters.stop_reason = "手动停止"
                 return ("stopped", next_skip_until)
             if counters.diagnostics is not None:
                 counters.diagnostics["shore_checks"] += 1
-                counters.diagnostics["shore_pulses"] += int(bool(approach_res.keys)) + int(approach_res.trim_s > 0)
-                counters.diagnostics["shore_lost"] += int(approach_res.target is None)
-            if approach_res.target is None:
+                counters.diagnostics["shore_pulses"] += int(bool(step.keys)) + int(step.trim_s > 0)
+                counters.diagnostics["shore_lost"] += int(step.target is None)
+            facing = step.keys
+            if approach_res is None:
+                approach_res = step
+            elif not step.keys:
+                return ("continue", next_skip_until)  # Lost input focus: no reverse movement.
+            else:
+                # A change of bearing consumes the unused second pulse. Return
+                # along the original approach, not opposite the final facing tap.
+                approach_res = replace(
+                    approach_res, trim_s=step.first_s, moved_pulses=approach_res.moved_pulses + step.moved_pulses,
+                    cum_dx=approach_res.cum_dx + step.cum_dx, cum_dy=approach_res.cum_dy + step.cum_dy,
+                )
+            if step.target is None:
                 until = task_time.monotonic() + 1.2
                 failed = FishCooldown.from_fish(cur_target, until, before_approach)
-                failed.cx += approach_res.cum_dx
-                failed.cy += approach_res.cum_dy
+                failed.cx += step.cum_dx
+                failed.cy += step.cum_dy
                 skip_zones.append(failed)
                 _return_to_white_line(
                     runtime, adapter, approach_res, plan_line_fn=plan_frame,
                     skip_zones=skip_zones, diagnostics=counters.diagnostics,
                 )
                 return ("continue", until)
-            cur_target, cur_frame = approach_res.target, approach_res.frame
+            cur_target, cur_frame = step.target, step.frame
+            if idle_ready is not None and not idle_ready(cur_frame):
+                return ("continue", next_skip_until)
             anchor = cur_target
+
+        if direct_first_move and facing and approach_res is not None and not _facing_matches(facing, cur_target):
+            water_mask = _water_mask(segment_frame(cur_frame))
+            if approach_res.trim_s or water_mask is None:
+                # Don't start the same two-step approach again on the next patrol frame.
+                next_skip_until = task_time.monotonic() + 1.2
+                break
+            need_approach = True
+            continue
 
         outcome = _fish_confirmed_target(
             runtime,
@@ -2647,6 +2774,7 @@ def _run_confirmed_school_session(
             sampler=sampler,
             cast_strategy_key=cast_strategy_key,
             allow_shore_retry=direct,
+            flick_facing=facing if direct_first_move else (),
         )
         direct = False
         if outcome.cancel_reason == "input_interrupted":
@@ -2664,6 +2792,22 @@ def _run_confirmed_school_session(
             skip_zones.clear()
             patrol.restore_pitch_quick(runtime, adapter)
             break
+        if outcome.status == "caught" and flick_profile is not None:
+            flick_profile.save_confirmed(adaptive_tracker, runtime)
+        if outcome.status in ("caught", "miss") and f_vision.rod_action_ready:
+            # Recover even on the last fish, before changing pitch or leaving the bank.
+            after_reel = runtime.capture()
+            if after_reel is not None and is_cast_line_active(f_vision, after_reel):
+                guard, _ = _guard_patrol_frame(
+                    runtime, adapter, patrol, after_reel, f_vision=f_vision, fd_vision=fd_vision,
+                    detector=detector, net_guard=net_guard, counters=counters, skip_zones=skip_zones,
+                    auto_eat=auto_eat, popup_state=popup_state,
+                )
+                if guard not in ("ok", "continue"):
+                    return (guard, next_skip_until)
+                idle = None if runtime.stopped else runtime.capture()
+                if idle is None or not is_idle_hud(f_vision, idle):
+                    return ("continue", next_skip_until)
         patrol.restore_pitch_quick(runtime, adapter)
         if runtime.stopped or stop_ctrl.check(counters.catches) is not None or stop_ctrl.timed_stop() is not None:
             break
@@ -2720,8 +2864,17 @@ def _run_confirmed_school_session(
         if next_confirmed is None:
             break
         cur_target, cur_frame = next_confirmed
-        if failures and idle_ready is not None and not idle_ready(cur_frame):
-            break
+        if idle_ready is not None and not idle_ready(cur_frame):
+            # A just-landed fish can leave a second line in the water. Return
+            # to the patrol guard for a fresh rod check before any more input.
+            return ("continue", next_skip_until)
+        if approach_shore and approach_res is None:
+            # A near first fish can be cast directly from the line. Its more
+            # distant neighbour still gets the school's one bank approach.
+            water_mask = _water_mask(segment_frame(cur_frame))
+            if water_mask is not None:
+                direct = _has_direct_cast_margin(cur_target, water_mask)
+                need_approach = not direct and _can_approach_inland(cur_target, water_mask)
 
     if approach_res is not None:
         _return_to_white_line(
@@ -3040,7 +3193,13 @@ def run_inland_lake_fishing(
         )
 
         stop_ctrl.start()
-        tracker.try_detect_account(runtime, frame=start_frame)
+        account = tracker.try_detect_account(runtime, frame=start_frame)
+        flick_profile = None
+        if cast_strategy.direct_first_move:
+            key = normalize_account_key(account).replace(":", "_")
+            path = (tracker.root or app_root()) / "config" / "inland_flick" / f"{key}.json"
+            flick_profile = _PondFlickProfile(path)
+            flick_profile.restore(adaptive_tracker, runtime)
         end_mode_zh = "终点自动掉头往返" if route_end_mode == "turnaround" else "到达白线终点停止"
         quality_zh = {
             "all": "全部鱼影",
@@ -3233,7 +3392,8 @@ def run_inland_lake_fishing(
                             skip_zones=skip_zones,
                             target_quality=target_quality,
                             verify_fish_before_release=cast_strategy.verify_fish_before_release,
-                            predictive_lead=cast_strategy.direct_first_move or cast_strategy.predictive_lead,
+                            # Flick controls only first-move speed; aim at the measured fish, not its projected path.
+                            predictive_lead=False,
                             direct_first_move=cast_strategy.direct_first_move,
                             bite_timeout=bite_timeout,
                             reel_timeout=reel_timeout,
@@ -3245,6 +3405,7 @@ def run_inland_lake_fishing(
                             footprints_state=footprints_state,
                             sampler=sampler,
                             cast_strategy_key=cast_strategy.key,
+                            flick_profile=flick_profile,
                         )
                         cooldown_until = max(cooldown_until, new_skip_until)
                         if school_status == "stop":

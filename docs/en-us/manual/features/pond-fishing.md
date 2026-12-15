@@ -16,7 +16,7 @@ Patrols automatically along a white-line soil road around home ponds or inland l
 ![Not recommended: stepping back 1 road tile creates a 1.5-tile gap](../../../images/pond-fishing/shore-gap1-en.png)
 
 - In game, the **terrain (dug pond)** grid and the **road-paving** grid are offset by **0.5 tiles**, so there is no integer 0-, 1-, or 2-tile spacing—simply pave the white-line road right against the pond edge to leave the natural **0.5-tile** grass lip.
-- Ponds on the left, right, or both sides are supported. Nearby fish to the side can be targeted directly from the white line if they are safely in range and the water is clear. If needed, the character steps toward the bank and checks again. A second, shorter step is allowed only on a straight stretch if the first step made progress and the same fish is still just out of reach. No extra step is taken near bends, at the water's edge, or after losing the target.
+- Ponds on either or both sides are supported. Center Recheck can cast directly from the line at a nearby fish in clear water. Flick Cast steps toward the fish first, or taps a direction key at the bank to turn the character without rotating the patrol camera. The task then checks the fish again. For a fish just inside the water, it may take a second short step even within casting range, but only on a straight path with verified progress and room to move. It skips this step near bends, at the water's edge or after losing the target.
 
 ## What You Need
 
@@ -136,7 +136,7 @@ When fishing from only one bank, fish more than ~5 tiles out may exceed cast ran
 
 The task equips the rod, tilts into top-down view, patrols along the white line, and records catches under **Pond Fishing**.
 
-- **Fishing from one spot**: The character keeps fishing while more shadows are within reach on the same bank. If aiming fails, the task can try another fish. Patrol resumes after two consecutive failed targets or when no more targets can be confirmed.
+- **Fishing from one spot**: After a direct cast from the white line, the character can still approach the bank for a more distant fish. Before aiming again, it checks that the rod is idle and tries to retract any confirmed accidental cast. It can try another fish if aiming fails. Patrol resumes after two consecutive failed targets or when no more targets can be confirmed.
 - **Retracting early**: The task can retract early when the bobber stays in place and repeated checks show clear, empty water. An empty frame alone does not shorten the usual wait in dim light, at dusk, when the bobber is unstable, or after a fish has approached and briefly disappeared.
 
 The task stops when reaching the target catch count or custom stop limit, when the no-catch timer expires, when an open line reaches its end in "Stop at dead end" mode, when the backpack is full, stamina food runs out, multiplayer vitality is exhausted, or when you click **Stop Tasks** (or press `F11`).
@@ -150,7 +150,7 @@ The task stops when reaching the target catch count or custom stop limit, when t
 | **Interval notifications** | `Off` | When enabled, lets you configure an interval (default `30` minutes) to send periodic pond fishing progress updates through your configured external notification channels only while Pond Auto-Fishing is running; stops automatically when the task ends, fails, or is stopped manually. |
 | **Stop When No Fish Are Caught** | `5 minutes` | Stops automatically if no fish is caught for the given number of minutes; set `0` to disable. |
 | **Fish Shadow Priority** | `All fish shadows (Default)` | Choose between catching all fish, prioritizing golden-rim shadows, or catching golden-rim shadows only. |
-| **Cast Strategy** | `Center Recheck` | Defaults to Center Recheck for steady smaller steps; can be switched to Flick Cast to move quickly toward a confirmed distant fish and wait for the reticle to settle before correcting. Both strategies verify the landing point before release. |
+| **Cast Strategy** | `Center Recheck` | Center Recheck approaches in steps. Flick Cast starts with a quick move. Both aim at the observed position without predicting the fish's path or recentering a solid lock. After a catch, Flick Cast saves verified horizontal and vertical mouse sensitivity per account for later runs. |
 | **Route Dead-End Behavior** | `Turn 180° and patrol back and forth (Recommended)` | Controls what happens at the end of an open line (180° turnaround or stop cleanly). Closed loops naturally follow corners forever and ignore this setting. |
 | **Auto-Sprint on Patrol** | `On` | When enabled, automatically presses `Shift` to sprint on straight white-line stretches and slows down for corners, dead ends, or fish shadows; turn off to walk normally throughout the patrol. |
 | **In-game Daylight (Sunrise / Sunset)** | `07:00` / `16:00` | Enter the sunrise/sunset from Weather Clock → Daylight (server time UTC+8). Keep default if unchanged; see [Setting the Daylight Hours](#setting-the-daylight-hours). |
@@ -158,6 +158,8 @@ The task stops when reaching the target catch count or custom stop limit, when t
 | **Log Caught Fish Names** | `On (Recommended)` | Recognizes caught species names and rarity and writes them to the dedicated Pond Fishing report. |
 | **Auto-save Radiant Catch Screenshots** | `Off` | Saves one PNG per detected Radiant catch (independent of species-name logging), with a customizable folder and bottom-right UID masking (on by default). |
 | **Auto-Claim Loomi Footprints** | `Off` | Periodically claims ready Loomi Footprints rewards during the run. |
+
+**Reset Flick Cast calibration**: Stop the task and move the matching `CN_account-number.json` out of `config/inland_flick/` in the installation folder. If no account was recognized at startup, the file is `default.json`. Flick Cast will learn again on the next run without affecting catch statistics.
 
 ### Setting the Daylight Hours
 
