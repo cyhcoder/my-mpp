@@ -33,6 +33,17 @@ _SOIL_CV_W = 480
 _SOIL_CV_H = 270
 
 
+def intensity_percentile(pixels: Frame, pct: int) -> float:
+    """Linear percentile of nonempty, single-channel samples without partitioning the full array."""
+    if pixels.dtype != np.uint8:
+        return float(np.percentile(pixels, pct))
+    counts = cv2.calcHist([pixels], [0], None, [256], [0, 256]).cumsum()
+    rank = (pixels.size - 1) * (pct / 100)
+    lower = int(rank)
+    lo, hi = counts.searchsorted([lower, min(lower + 1, pixels.size - 1)], side="right")
+    return float(lo + (hi - lo) * (rank - lower))
+
+
 def _shift_bool(mask: MaskBool, dx: int, dy: int) -> MaskBool:
     h, w = mask.shape[:2]
     out = np.zeros_like(mask)
@@ -93,19 +104,18 @@ def _extract_thin_ribbons_in_corridor(
     min_area: int,
     min_span: int,
     min_halo_soil_ratio: float,
+    luminance: Frame | None = None,
 ) -> Frame:
     """Extract thin bright white-line ribbons strictly inside a verified tilled-soil corridor."""
     h, w = im_bgr.shape[:2]
-    lab = cv2.cvtColor(im_bgr, cv2.COLOR_BGR2LAB)
-    hsv = cv2.cvtColor(im_bgr, cv2.COLOR_BGR2HSV)
-    L = lab[:, :, 0]
-    S = hsv[:, :, 1]
+    L = luminance if luminance is not None else cv2.cvtColor(im_bgr, cv2.COLOR_BGR2LAB)[:, :, 0]
+    S = cv2.cvtColor(im_bgr, cv2.COLOR_BGR2HSV)[:, :, 1]
 
     soil_pixels = L[soil_b]
     if soil_pixels.size < 120:
         return np.zeros((h, w), dtype=np.uint8)
     # Use lower-middle soil median (45th pct) so embedded white-line pixels don't lift the baseline.
-    soil_L_ref = float(np.percentile(soil_pixels, 45))
+    soil_L_ref = intensity_percentile(soil_pixels, 45)
 
     # Separable rectangular morphological opening (~3x faster than elliptical on CPU).
     k_th = cv2.getStructuringElement(cv2.MORPH_RECT, (19, 19))
@@ -230,13 +240,21 @@ def extract_soil_sandwich_white_line(
 
     # Use 22nd percentile (not 42nd) so large-water scenes where tilled soil occupies ~45% of remaining
     # land still anchor cleanly on cooler green grass rather than pulling the baseline up into soil.
-    grass_a = float(np.percentile(a_ch[valid_land], 22))
-    L_p88 = float(np.percentile(L[valid_land], 88))
+    grass_a = intensity_percentile(a_ch[valid_land], 22)
+    L_p88 = intensity_percentile(L[valid_land], 88)
     if L_p88 < 20.0:
         return np.zeros((oh, ow), dtype=np.uint8)
 
     soil_a_margin = 9.0 if L_p88 < 145.0 else 11.5
-    soil_raw = (valid_land & (a_ch >= grass_a + soil_a_margin) & (L <= L_p88)).astype(np.uint8) * 255
+    # At dusk the brown verge can be slightly brighter than the surrounding grass.
+    # Keep the colour contrast, opposing soil and thin-ridge checks even in shadow.
+    soil_ceiling = L_p88 + min(18.0, L_p88 * 0.20) if L_p88 < 145.0 else L_p88
+    soil = (a_ch >= grass_a + soil_a_margin) & (L <= soil_ceiling)
+    if L_p88 < 78.0:
+        # Moonlight can compress the red/green difference to a few Lab levels.
+        # Also require darker shoulders, not just a pale stripe on plain grass.
+        soil |= (a_ch >= grass_a + 3.0) & (L <= L_p88 - 4.0)
+    soil_raw = (valid_land & soil).astype(np.uint8) * 255
     soil_clean = cv2.morphologyEx(soil_raw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
     soil_clean = cv2.morphologyEx(soil_clean, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
 
@@ -281,7 +299,17 @@ def extract_soil_sandwich_white_line(
         min_area=50,
         min_span=15,
         min_halo_soil_ratio=0.26,
+        luminance=L,
     )
+    if cv2.countNonZero(wl):
+        # Faded print can split a verified ribbon. Join aligned ends only
+        # across the same soil, at most ~27px at 720p (well under one tile).
+        fill = np.zeros_like(wl)
+        for size in ((1, 11), (11, 1)):
+            kernel = cv2.getStructuringElement(cv2.MORPH_RECT, size)
+            closed = cv2.morphologyEx(wl, cv2.MORPH_CLOSE, kernel, borderValue=(0,))
+            cv2.bitwise_or(fill, closed, dst=fill)
+        wl[(fill > 0) & corridor & soil_b & valid_land] = 255
     return cv2.resize(wl, (ow, oh), interpolation=cv2.INTER_NEAREST) if (oh, ow) != (h, w) else wl
 
 
@@ -365,7 +393,9 @@ class InlandSegmenterAI:
         water_thr: float = 0.50,
         soil_thr: float = 0.45,
         refine_white_line_cv: bool = True,
+        water_only: bool = False,
     ) -> InlandSegResult | None:
+        """For a stationary cast, water_only leaves line and soil empty without changing water scores."""
         if self._net is None or bgr.size == 0:
             return None
 
@@ -381,27 +411,28 @@ class InlandSegmenterAI:
             out = _infer_net(net, blob)
 
         logits = out[0] if out.ndim == 4 else out  # (C, H, W), C=3 or 4
-        logits = logits - np.max(logits, axis=0, keepdims=True)
-        ex = np.exp(logits)
-        probs = ex / np.sum(ex, axis=0, keepdims=True)
-
-        wl_s = (probs[1] >= float(white_line_thr)).astype(np.uint8) * 255
-        wa_s = (probs[2] >= float(water_thr)).astype(np.uint8) * 255
-
+        # Keep the model output untouched. Only materialize the probabilities
+        # and full-size masks needed by this stage of the cast.
+        ex = logits - np.max(logits, axis=0, keepdims=True)
+        np.exp(ex, out=ex)
+        total = np.sum(ex, axis=0)
         k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        wa_s = (ex[2] / total >= water_thr).astype(np.uint8) * 255
         wa_s = cv2.morphologyEx(wa_s, cv2.MORPH_OPEN, k3)
-
-        wl_full = cv2.resize(wl_s, (w, h), interpolation=cv2.INTER_NEAREST)
         wa_full = cv2.resize(wa_s, (w, h), interpolation=cv2.INTER_NEAREST)
+        if water_only:
+            return InlandSegResult(np.zeros_like(wa_full), wa_full, 0, cv2.countNonZero(wa_full))
 
+        wl_s = (ex[1] / total >= white_line_thr).astype(np.uint8) * 255
+        wl_full = cv2.resize(wl_s, (w, h), interpolation=cv2.INTER_NEAREST)
         soil_full: Frame | None = None
         soil_px = 0
-        if probs.shape[0] >= 4:
-            so_s = (probs[3] >= float(soil_thr)).astype(np.uint8) * 255
+        if ex.shape[0] >= 4:
+            so_s = (ex[3] / total >= soil_thr).astype(np.uint8) * 255
             so_s = cv2.morphologyEx(so_s, cv2.MORPH_OPEN, k3)
             soil_full = cv2.resize(so_s, (w, h), interpolation=cv2.INTER_NEAREST)
-            soil_full[wa_full > 0] = 0
-            soil_px = int(np.count_nonzero(soil_full))
+            cv2.subtract(soil_full, wa_full, dst=soil_full)
+            soil_px = cv2.countNonZero(soil_full)
 
         if refine_white_line_cv and bgr.ndim == 3:
             nn_wl_px = int(np.count_nonzero(wl_full))

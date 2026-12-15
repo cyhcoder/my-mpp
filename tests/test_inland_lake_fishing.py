@@ -615,6 +615,33 @@ class InlandControlTests(unittest.TestCase):
         self.assertEqual(counts["extra_merged"], 1)
         self.assertEqual(counts["extra_cross_grade"], 1)
 
+    def test_pond_water_only_pass_preserves_pixels_and_does_not_refine_a_route(self) -> None:
+        from maapetit.agent import inland_ai
+
+        rng = np.random.default_rng(20)
+        for classes in (3, 4):
+            scores = rng.normal(size=(1, classes, 48, 80)).astype(np.float32)
+            scores[0, 2, :, 44:] = 2.1  # A contiguous bank must survive the 3x3 opening.
+            original = scores.copy()
+            with (
+                self.subTest(classes=classes),
+                patch.object(inland_ai, "_load_onnx_net", return_value=object()),
+                patch.object(inland_ai, "_infer_net", return_value=scores),
+                patch.object(inland_ai, "extract_soil_guided_white_line") as refine,
+            ):
+                model = inland_ai.InlandSegmenterAI()
+                full = model.segment(self.frame, refine_white_line_cv=False)
+                water = model.segment(self.frame, water_only=True)
+                np.testing.assert_array_equal(water.water_mask, full.water_mask)
+                self.assertEqual(water.water_px, full.water_px)
+                self.assertGreater(water.water_px, 0)
+                self.assertGreater(full.white_line_px, 0)
+                self.assertIsNone(water.soil_mask)
+                self.assertEqual(water.white_line_px, 0)
+                self.assertFalse(np.any(water.white_line_mask))
+                np.testing.assert_array_equal(scores, original)
+                refine.assert_not_called()
+
     def test_pond_parallel_predictions_use_only_the_current_frame_and_keep_dark_pass(self) -> None:
         import threading
         from maapetit.agent import inland_fishing_vision as vision
@@ -725,6 +752,21 @@ class InlandControlTests(unittest.TestCase):
                         self.assertEqual(bool(points[pos]), excluded, pos)
             road.assert_called_once()
 
+    def test_pond_lighting_keeps_sampling_origin_and_exact_cutoffs(self) -> None:
+        from maapetit.agent.inland_fishing_vision import _classify_water_lighting
+
+        for h, w in ((180, 180), (181, 185)):
+            water = np.zeros((h, w), np.uint8)
+            water[::4, ::4] = 255
+            water[0, 0] = 0
+            frame = np.zeros((h, w, 3), np.uint8)
+            for color, expected in (
+                ((88, 88, 88), (False, False)), ((87, 87, 87), (False, True)),
+                ((39, 50, 44), (False, True)), ((38, 50, 44), (True, True)),
+            ):
+                frame[::4, ::4] = color
+                self.assertEqual(_classify_water_lighting(frame, water), expected)
+
     def test_pond_normalization_keeps_original_float_truncation(self) -> None:
         from maapetit.agent.inland_fishing_vision import _normalize_water_for_fish_det
 
@@ -789,6 +831,37 @@ class InlandControlTests(unittest.TestCase):
                                                   target_quality="all", skip_zones=[])
             self.assertEqual(result is not None, success)
             self.assertEqual(capture.call_count, 2)
+
+    def test_braking_projects_weak_target_before_filtering_or_selecting_neighbour(self) -> None:
+        from maapetit.agent.coastal_vision import TrackingFishDetector
+
+        rng = np.random.default_rng(481)
+        moving = rng.integers(40, 200, self.frame.shape, dtype=np.uint8)  # Daylight: one model pass.
+        stopped = np.roll(moving, 86, axis=0)
+        seg = _right_bank(710)
+        initial = _shadow(864, 315)
+        for present, neighbour in ((True, False), (True, True), (False, True)):
+            output = np.zeros((1, 10, 6), np.float32)
+            if present:
+                output[0, 0] = (432, 212.5, 24, 16, 0.27, 0.02)
+            if neighbour:
+                output[0, 1] = (432, 169.5, 24, 16, 0.79, 0.02)
+            with (
+                self.subTest(present=present, neighbour=neighbour),
+                patch.object(self.world, "capture", side_effect=stopped.copy),
+                patch("maapetit.agent.coastal_ai._load_onnx_net", return_value=object()),
+                patch("maapetit.agent.coastal_ai._infer_net", return_value=output) as infer,
+                patch("maapetit.agent.inland_fishing_vision.get_fish_detector", return_value=FishDetectorAI()),
+            ):
+                detect = TrackingFishDetector(lambda f, refs: detect_inland_fish_shadows(
+                    f, water_mask=seg.water_mask, tracked=refs,
+                ))
+                result = ilf._confirm_inland_fish(
+                    self.world, initial, detect, target_quality="all", skip_zones=[], moving_frame=moving,
+                    segment_frame=lambda _: seg,
+                )
+                self.assertEqual(result[0].cy if result else None, 401 if present else None)
+                self.assertEqual(infer.call_count, 1 if present else 2)
 
     def test_stopping_motion_compensation_requires_matching_ground_and_grade(self) -> None:
         target = _shadow(890, 310, gold=True)
@@ -1000,6 +1073,135 @@ class InlandControlTests(unittest.TestCase):
                 for t in (3.0, 3.4, 3.8, 4.2, 11.6, 12.0, 12.4, 12.8, 13.2):
                     self.assertFalse(check(self.frame, t, 0.0), t)
 
+    def test_pond_keeps_waiting_after_early_or_partial_float_contact(self) -> None:
+        frame = np.full_like(self.frame, (110, 135, 75))
+        seg = _right_bank(710)
+        for times, xs in [([1.2], [866]), ([2.7], [923]), ([2.7, 3.1], [982, 948])]:
+            for later in ([], [_shadow(1090, 400)]):
+                with self.subTest(xs=xs, later=later), patch.object(ilf, "detect_inland_bobber", return_value=(860, 400)):
+                    check, _ = ilf._make_inland_escape_checker(
+                        lambda img: current, (860, 400), segment_frame=lambda _: seg,
+                    )
+                    for t, x in zip(times, xs):
+                        current = [_shadow(x, 400)]
+                        self.assertFalse(check(frame, t, 0.0))
+                    current = later
+                    for t in (3.5, 3.9, 4.3, 6.2, 6.6, 7.0, 7.4, 11.6, 12.0, 12.4, 12.8, 13.2):
+                        self.assertFalse(check(frame, t, 0.0), t)
+
+    def test_pond_large_fish_reaches_float_behind_a_closer_small_shadow(self) -> None:
+        from dataclasses import replace
+
+        seg = _right_bank(710)
+        # The nearest center is not the nearest head.
+        big = replace(_shadow(940, 400), box=(898, 380, 84, 40), area_px=1800)
+        fish = iter([[_shadow(790, 400), big]])
+        with patch.object(ilf, "detect_inland_bobber", return_value=(860, 400)):
+            check, _ = ilf._make_inland_escape_checker(
+                lambda _: self.fail("paired scan expected"), (860, 400),
+                scan_escape=lambda _: (seg, next(fish, [_shadow(1090, 400)])),
+            )
+            for t in (2.7, 3.1, 3.5, 3.9):
+                self.assertFalse(check(self.frame, t, 0.0))
+
+    def test_pond_bobber_crop_preserves_coordinates_and_water_cutout(self) -> None:
+        import cv2
+
+        for height in (720, 800):
+            frame = np.full((height, 1280, 3), (110, 135, 75), np.uint8)
+            water = np.zeros(frame.shape[:2], np.uint8)
+            water[180:620, 690:1120] = 255
+            pos = (921, 387)
+            cv2.circle(frame, pos, 14, (225, 225, 225), 2)
+            cv2.circle(frame, pos, 7, (50, 75, 195), -1)
+            cv2.circle(water, pos, 10, 0, -1)
+            original = water.copy()
+            self.assertEqual(detect_inland_bobber(frame, water), pos)
+            np.testing.assert_array_equal(water, original)
+
+    def test_repeated_pond_capture_does_not_count_as_fresh_empty_water(self) -> None:
+        import cv2
+
+        frame = np.full_like(self.frame, (110, 135, 75))
+        bobber = (860, 400)
+        cv2.circle(frame, bobber, 14, (225, 225, 225), 2)
+        cv2.circle(frame, bobber, 7, (50, 75, 195), -1)
+        seg = _right_bank(710)
+        calls = []
+
+        def scan(img):
+            calls.append(int(img[350, 900, 0]))
+            return seg, []
+
+        check, reset = ilf._make_inland_escape_checker(lambda _: [], bobber, scan_escape=scan)
+        for i in range(6):
+            self.assertFalse(check(frame.copy(), 6.1 + i * 0.4, 0))
+        self.assertEqual(calls, [110])
+        for i in range(4):
+            frame[350, 900, 0] += 1
+            self.assertEqual(check(frame, 8.5 + i * 0.4, 0), i == 3)
+        reset()
+        self.assertFalse(check(frame, 10.2, 0))
+        self.assertEqual(calls, [110, 111, 112, 113, 114, 114])
+
+    def test_only_a_continuous_retreat_can_cancel_an_approach(self) -> None:
+        seg = _right_bank(710)
+        for name, xs, expected in (
+            ("turn away", [1000, 965, 950, 966, 984, 1004, 1026, 1052, 1079], True),
+            ("touched", [1000, 965, 900, 933, 960, 984, 1004, 1026, 1052], False),
+            ("other fish", [1000, 965, 950, 1100, 1115, 1130, 1145], False),
+            ("occluded", [1000, 965, 950, None, 984, 1004, 1026, 1052], False),
+            ("turn back", [1000, 965, 950, 966, 984, 960, 935, 900], False),
+        ):
+            with self.subTest(scene=name), patch.object(ilf, "detect_inland_bobber", return_value=(860, 400)):
+                scans = iter([[_shadow(x, 400)] if x else [] for x in xs])
+                check, _ = ilf._make_inland_escape_checker(
+                    lambda _: next(scans, [_shadow(1100, 400)]), (860, 400), segment_frame=lambda _: seg,
+                )
+                pull = next((i for i in range(30) if check(self.frame, 2.7 + i * 0.4, 0)), None)
+                if expected:
+                    self.assertIsNotNone(pull)
+                    self.assertTrue(5 <= pull <= 9, pull)
+                else:
+                    self.assertIsNone(pull)
+
+    def test_pond_does_not_pull_when_bobber_disappears_during_bite(self) -> None:
+        seg = _right_bank(710)
+        fixes = iter([(860, 400)])
+        with patch.object(ilf, "detect_inland_bobber", side_effect=lambda *_: next(fixes, None)):
+            check, _ = ilf._make_inland_escape_checker(
+                lambda _: [], (860, 400), segment_frame=lambda _: seg,
+            )
+            for t in (2.7, 11.6, 12.0, 12.4, 12.8, 13.2):
+                self.assertFalse(check(self.frame, t, 0.0))
+
+    def test_slow_approach_survives_a_missed_frame_and_disappearing_shadow(self) -> None:
+        seg = _right_bank(710)
+        for offsets in (
+            [150, 139, 128, 117, 106, 95],
+            [117, 109, 101, 93, 85, 77],
+            [108, 100, None, 89, 83, 78],
+        ):
+            with self.subTest(offsets=offsets), patch.object(ilf, "detect_inland_bobber", return_value=(860, 400)):
+                scans = iter([[_shadow(860 + dx, 400)] if dx is not None else [] for dx in offsets])
+                check, _ = ilf._make_inland_escape_checker(
+                    lambda _: next(scans, [_shadow(1100, 400)]), (860, 400), segment_frame=lambda _: seg,
+                )
+                for i in range(22):
+                    self.assertFalse(check(self.frame, 6.3 + i * 0.4, 0.0), i)
+
+    def test_unrelated_shadows_do_not_fake_an_approach(self) -> None:
+        # Switching sides, changing size or jitter at a fixed radius is not a bite.
+        from dataclasses import replace
+
+        still = _shadow(950, 400)
+        for first in (_shadow(720, 400), replace(_shadow(990, 400), area_px=3000), _shadow(952, 400)):
+            with self.subTest(first=first):
+                scans = iter([[first], [still], [_shadow(952, 400)], [still]])
+                check, _ = ilf._make_inland_escape_checker(lambda _: next(scans), (860, 400))
+                self.assertEqual([check(self.frame, t, 0.0) for t in (7.2, 7.6, 8.0, 8.4)],
+                                 [False, False, False, True])
+
     def test_approaching_fish_and_popup_interrupt_fast_empty_streak(self) -> None:
         seg = _right_bank(710)
         frame = np.full_like(self.frame, (110, 135, 75))
@@ -1048,6 +1250,115 @@ class InlandControlTests(unittest.TestCase):
     def test_sliding_along_bank_does_not_trigger_another_step(self) -> None:
         _, durations = self._approach([(0, 15)], [780, 780], [[_shadow(910, 490)]])
         self.assertEqual(durations, [ilf.SHORE_APPROACH_PULSE_S])
+
+    def _adaptive_approach(self, *, first=1045, second=1030, shift=(-20, 0), edge=770,
+                           plan=None, neighbour=None, start=1065, on_capture=None):
+        plan = plan or LineContour2DPlan(True, False, reach_px=360, dist_to_line_px=20)
+        steps = []
+        waits = []
+        zones = [(810, 360, float("inf"))]
+
+        def capture():
+            if on_capture:
+                on_capture()
+            return self.frame.copy()
+
+        def scan(_):
+            x = first if len(steps) == 1 else second
+            hits = [] if x is None else [_shadow(x, 405)]
+            if neighbour is not None:
+                hits.append(_shadow(neighbour, 405))
+            return hits
+
+        with (
+            patch.object(self.world, "capture", side_effect=capture),
+            patch.object(self.world, "sleep", side_effect=waits.append),
+            patch.object(ilf, "_measure_ground_shift_px", side_effect=[shift, (-15, 0)]),
+            patch.object(ilf, "_hold_keys_pulse", side_effect=lambda _a, keys, t: steps.append((keys, t))),
+        ):
+            result = ilf._approach_shore_airwall(
+                self.world, self.world, _shadow(start, 405), self.frame,
+                detect_fish=scan, plan_line_fn=lambda _: plan, target_quality="all", skip_zones=zones,
+                water_mask=_right_bank(790).water_mask,
+                segment_frame=lambda _: _right_bank(edge if len(steps) == 1 else edge - 15),
+            )
+        return result, steps, waits, zones
+
+    def test_adaptive_approach_only_trims_a_reachable_shortfall(self) -> None:
+        result, steps, waits, zones = self._adaptive_approach()
+        self.assertEqual(result.target, _shadow(1030, 405))
+        self.assertEqual((result.moved_pulses, result.cum_dx, result.cum_dy), (2, -35, 0))
+        self.assertEqual(steps[0], (("right",), 0.24))
+        self.assertEqual(steps[1][0], ("right",))
+        self.assertTrue(0.08 <= steps[1][1] <= 0.16)
+        self.assertTrue(0.08 <= waits[1] <= 0.10)
+        self.assertEqual(zones[0][0], 775)
+        closer, shorter, _, _ = self._adaptive_approach(first=1037, second=1022, start=1057)
+        self.assertEqual(closer.target, _shadow(1022, 405))
+        self.assertLess(shorter[1][1], steps[1][1])
+
+    def test_adaptive_approach_rejects_unsafe_trim_and_prefers_a_ready_neighbour(self) -> None:
+        for options in (
+            {"first": None}, {"first": 1080}, {"first": 1060}, {"shift": None},
+            {"shift": (0, 20)}, {"shift": (20, 0)}, {"edge": 790}, {"edge": 735},
+            {"plan": SimpleNamespace(found=True, dist_to_line_px=20)},
+            {"plan": LineContour2DPlan(False, False)}, {"plan": LineContour2DPlan(True, True)},
+            {"plan": LineContour2DPlan(True, False, reach_px=350, preview_bearing_deg=35)},
+            {"plan": LineContour2DPlan(True, False, reach_px=350, bearing_deg=50)},
+            {"plan": LineContour2DPlan(True, False, reach_px=100)},
+        ):
+            with self.subTest(options=options):
+                result, steps, _, _ = self._adaptive_approach(**options)
+                self.assertIsNone(result.target)
+                self.assertEqual(len(steps), 1)
+        result, steps, _, _ = self._adaptive_approach(neighbour=960)
+        self.assertEqual(result.target, _shadow(960, 405))
+        self.assertEqual(len(steps), 1)
+
+    def test_adaptive_approach_never_uses_a_third_step_or_a_stale_target(self) -> None:
+        for x in (None, 1042, 940):
+            with self.subTest(last=x):
+                result, steps, _, zones = self._adaptive_approach(second=x)
+                self.assertEqual(len(steps), 2)
+                self.assertIsNone(result.target)
+                self.assertEqual(zones[0][0], 775)
+
+    def test_adaptive_approach_drops_pending_input_after_focus_loss_or_stop(self) -> None:
+        for attr in ("generation", "stopped"):
+            with self.subTest(event=attr):
+                self.world.generation = 0
+                self.world.stopped = False
+                result, steps, _, _ = self._adaptive_approach(on_capture=lambda: setattr(self.world, attr, 1))
+                self.assertIsNone(result.target)
+                self.assertEqual(len(steps), 1)
+                self.assertFalse(result.keys)
+
+    def test_adaptive_return_remeasures_instead_of_mirroring_both_steps(self) -> None:
+        approach = ilf._ShoreApproachResult(None, self.frame, ("right",), 2, -82, 0, False)
+        for after, shift, expected in ((40, 41, 1), (68, 32, 2), (100, 0, 1), (76, -15, 1), (None, 25, 1)):
+            with self.subTest(offset=after, shift=shift):
+                plans = iter([100, after, 30])
+                steps = []
+                zones = [(840, 360, float("inf"))]
+                counts = Counter()
+
+                def plan(_):
+                    offset = next(plans)
+                    return LineContour2DPlan(offset is not None, False, dist_to_line_px=offset or 0, reach_px=350)
+
+                with (
+                    patch.object(self.world, "capture", side_effect=self.frame.copy),
+                    patch.object(ilf, "_measure_ground_shift_px", side_effect=[(shift, 0), (22, 0)]),
+                    patch.object(ilf, "_hold_keys_pulse", side_effect=lambda _a, keys, t: steps.append((keys, t))),
+                ):
+                    ilf._return_to_white_line(self.world, self.world, approach, plan_line_fn=plan,
+                                              skip_zones=zones, diagnostics=counts)
+                self.assertEqual(len(steps), expected)
+                self.assertEqual(counts["return_pulses"], expected)
+                self.assertTrue(all(keys == ("left",) for keys, _ in steps))
+                if expected == 2:
+                    self.assertTrue(0.08 <= steps[1][1] <= 0.16)
+                    self.assertEqual(zones[0][0], 894)
 
     def test_return_only_takes_one_reverse_step_even_if_line_is_still_offset(self) -> None:
         approach = ilf._ShoreApproachResult(None, self.frame, ("right",), 1, -50, 0, False)
@@ -1204,6 +1515,116 @@ class InlandControlTests(unittest.TestCase):
                 self.assertEqual(result.status, "cancelled")
                 self.assertEqual(result.red_xy, (640, 440))
 
+    def test_pond_aim_recovers_two_missing_scans_but_never_casts_at_an_empty_ring(self) -> None:
+        target = _shadow(850, 400)
+        for direct in (False, True):
+            for returns in (False, True):
+                scans = iter([[], []])
+                hit = CastReticle("hit", 850 if returns else 640, 400 if returns else 310, 0.95, 0.97, 0, 195)
+                red = CastReticle("red", 640, 440, 0.9, 0.4, 8, 50)
+
+                def ring(*_args, **_kw):
+                    return red if move.called and move.call_args.args[2] > 0 else hit
+
+                with (
+                    self.subTest(direct=direct, returns=returns), _patrol_clock(self.world) as clock,
+                    patch.object(self.world, "sleep", side_effect=clock.sleep),
+                    patch.object(self.world, "capture", side_effect=self.frame.copy),
+                    patch("maapetit.agent.fishing_vision.set_left_hold", return_value=True),
+                    patch("maapetit.agent.navigation.controller.relative_camera", return_value=True) as move,
+                    patch("maapetit.agent.coastal_vision.detect_runtime_reticle", side_effect=ring),
+                ):
+                    result = aim_and_cast_reticle(
+                        self.world, self.world, _DummyCoastalVision(), _DummyFishingVision(), initial_target=target,
+                        fish_detector=lambda _: next(scans, [target] if returns else []), cancel_direction="down",
+                        direct_first_move=direct, verify_fish_before_release=True, approach_tuning=ilf._INLAND_AIM_TUNING,
+                    )
+                    self.assertEqual(result.status, "hit_cast" if returns else "cancelled")
+                    if returns:
+                        self.assertEqual(result.drop_xy, (850, 400))
+
+    def test_slow_aim_tracks_a_swimming_fish_beside_a_dashed_ring_not_its_glow(self) -> None:
+        for direct in (False, True):
+            for glow_only in (False, True):
+                moves = []
+                rings = []
+
+                def ring(*_args, **_kw):
+                    if moves and moves[-1][1] > 120:
+                        return CastReticle("red", 640, 440, 0.9, 0.4, 8, 50)
+                    i = len(rings)
+                    if i < 5 or glow_only:
+                        ret = CastReticle("miss", 830 + 15 * i, 400, 0.92, 0.48, 8, 50)
+                    else:
+                        ret = CastReticle("hit", 925, 400, 0.95, 0.97, 0, 195)
+                    rings.append(ret)
+                    return ret
+
+                def fish(_img):
+                    clock.sleep(0.085)
+                    if glow_only and len(rings) > 1:
+                        return [_shadow(rings[-1].cx, 400)]
+                    return [_shadow(min(925, 850 + 15 * (len(rings) - 1)), 400)]
+
+                with (
+                    self.subTest(direct=direct, glow_only=glow_only), _patrol_clock(self.world) as clock,
+                    patch.object(self.world, "sleep", side_effect=clock.sleep),
+                    patch.object(self.world, "capture", side_effect=self.frame.copy),
+                    patch("maapetit.agent.fishing_vision.set_left_hold", return_value=True),
+                    patch("maapetit.agent.navigation.controller.relative_camera",
+                          side_effect=lambda _, dx, dy, **kw: moves.append((dx, dy)) or True),
+                    patch("maapetit.agent.coastal_vision.detect_runtime_reticle", side_effect=ring),
+                ):
+                    result = aim_and_cast_reticle(
+                        self.world, self.world, _DummyCoastalVision(), _DummyFishingVision(),
+                        initial_target=_shadow(850, 400), fish_detector=fish, cancel_direction="down",
+                        direct_first_move=direct, verify_fish_before_release=True, predictive_lead=direct,
+                        approach_tuning=ilf._INLAND_AIM_TUNING,
+                    )
+                    if glow_only:
+                        self.assertEqual(result.cancel_reason, "target_lost")
+                    else:
+                        self.assertEqual(result.status, "hit_cast")
+                        self.assertEqual(result.drop_xy, (925, 400))
+                        self.assertTrue(all(0 < dx < 120 and dy == 0 for dx, dy in moves), moves)
+
+    def test_pond_lock_requires_consecutive_matches_of_similar_size(self) -> None:
+        from dataclasses import replace
+
+        fish = _shadow(850, 400)
+        large = replace(fish, area_px=3500, box=(810, 360, 80, 80))
+        hit = CastReticle("hit", 850, 400, 0.95, 0.97, 0, 195)
+        red = CastReticle("red", 640, 440, 0.9, 0.4, 8, 50)
+        for direct in (False, True):
+            for scene in ("changed", "missing", "flicker"):
+                scans = iter([[fish], [] if scene == "missing" else [large]])
+                reads = []
+
+                def detect(_frame):
+                    clock.sleep(0.1)
+                    reads.append(1)
+                    return next(scans, [large] if scene == "changed" else [fish])
+
+                with (
+                    self.subTest(direct=direct, scene=scene), _patrol_clock(self.world) as clock,
+                    patch.object(self.world, "sleep", side_effect=clock.sleep),
+                    patch.object(self.world, "capture", side_effect=self.frame.copy),
+                    patch("maapetit.agent.fishing_vision.set_left_hold", return_value=True),
+                    patch("maapetit.agent.navigation.controller.relative_camera", return_value=True) as move,
+                    patch("maapetit.agent.coastal_vision.detect_runtime_reticle",
+                          side_effect=lambda *_a, **_kw: red if move.called else hit),
+                ):
+                    result = aim_and_cast_reticle(
+                        self.world, self.world, _DummyCoastalVision(), _DummyFishingVision(), initial_target=fish,
+                        fish_detector=detect, cancel_direction="down", direct_first_move=direct,
+                        verify_fish_before_release=True, approach_tuning=ilf._INLAND_AIM_TUNING,
+                    )
+                    if scene == "changed":
+                        self.assertEqual(result.cancel_reason, "target_lost")
+                    else:
+                        self.assertEqual(result.status, "hit_cast")
+                        self.assertEqual(len(reads), 5 if direct else 4)
+
     def test_pond_flick_tracks_motion_and_rechecks_after_a_last_frame_slip(self) -> None:
         for moving in (False, True):
             scans = iter([850, 860, 870] if moving else [850, 850, 915])
@@ -1355,6 +1776,107 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                     inland_segmenter=inland_segmenter,
                     stats_tracker=stats_tracker or tracker,
                 )
+
+    def test_mutating_capture_buffer_refreshes_both_water_and_fish(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-7, 1)}, route_style="line", axe_equipped=True)
+        frame = np.full((720, 1280, 3), (110, 135, 75), np.uint8)
+        seg = _right_bank(755)
+        seg.white_line_mask[:, 632:649] = 255
+        route = InlandSegResult(seg.white_line_mask, seg.water_mask, 720 * 17, seg.water_px)
+        masks, scans = [], []
+
+        def capture():
+            frame[313, 871, 1] += 1
+            return frame
+
+        def segment(img, **kwargs):
+            masks.append(int(img[313, 871, 1]))
+            return route
+
+        def detect(img):
+            scans.append(int(img[313, 871, 1]))
+            return [_shadow(860 + len(scans), 400)]
+
+        def aim(*args, **kwargs):
+            xs = [kwargs["fish_detector"](world.capture())[0].cx for _ in range(3)]
+            self.assertEqual(xs, [863, 864, 865])
+            self.assertEqual(masks[-5:], scans)
+            return AimResult("hit_cast", frame, drop_xy=(865, 400))
+
+        with _patrol_clock(world), patch.object(world, "capture", side_effect=capture):
+            result = self._run_world(
+                world, params={"max_grid_steps": 1, "max_catches": 1}, fish_detector_fn=detect,
+                inland_segmenter=SimpleNamespace(backend="test", segment=segment),
+                aim_side_effect=aim, reel_side_effect=lambda *_a, **_kw: CastCaught(name="test"),
+            )
+        self.assertEqual(result.catches, 1)
+
+    def test_pond_weak_water_shadow_only_continues_an_existing_target(self) -> None:
+        import threading
+        from maapetit.agent import inland_fishing_vision as vision
+
+        for phase in ("confirm", "shore", "aim", "camera", "unrelated", "wrong size", "weak only"):
+            world = _VirtualTileWorld({(0, y): "path" for y in range(-7, 1)}, route_style="line", axe_equipped=True)
+            frame = np.full((720, 1280, 3), (135, 140, 65), np.uint8)
+            at_shore = phase == "shore"
+            x = 960 if at_shore else 864
+            strong_frames = {"weak only": 0, "shore": 2, "aim": 2, "camera": 3}.get(phase, 1)
+            live_x = 900 if at_shore else 944 if phase == "camera" else x
+            workers = []
+            attempts = []
+
+            def infer(*_args):
+                workers.append(threading.current_thread())
+                calls = len(workers)
+                weak = calls > strong_frames
+                cx = live_x if calls > 2 else x
+                if phase == "unrelated" and weak:
+                    cx += 80
+                width = 60 if phase == "wrong size" and weak else 24
+                output = np.zeros((1, 10, 6), np.float32)
+                output[0, 0] = (cx / 2, 212, width, 16, 0.27 if weak else 0.80, 0.03)
+                return output
+
+            def segment(*_args, **_kwargs):
+                seg = _right_bank(720 if world.stand_lateral else 755)
+                seg.white_line_mask[:, 632:649] = 255
+                return InlandSegResult(seg.white_line_mask, seg.water_mask, 720 * 17, seg.water_px)
+
+            def aim(*args, **kw):
+                attempts.append(kw["initial_target"].cx)
+                hit = CastReticle("hit", live_x, 400, 0.95, 0.97, 0, 195)
+                with (
+                    patch.object(world, "sleep", side_effect=clock.sleep),
+                    patch("maapetit.agent.fishing_vision.set_left_hold", return_value=True),
+                    patch("maapetit.agent.coastal_vision.detect_runtime_reticle", return_value=hit),
+                ):
+                    result = aim_and_cast_reticle(*args, **kw)
+                self.assertEqual(result.status, "hit_cast")
+                self.assertEqual(result.drop_xy, (live_x, 400))
+                return result
+
+            with (
+                self.subTest(phase=phase), _patrol_clock(world) as clock,
+                patch.object(ilf.PondInference, "_can_overlap", return_value=True),
+                patch.object(world, "capture", side_effect=frame.copy),
+                patch.object(ilf, "_measure_ground_shift_px", return_value=(-60, 0)),
+                patch("maapetit.agent.coastal_ai._load_onnx_net", return_value=object()),
+                patch("maapetit.agent.coastal_ai._infer_net", side_effect=infer),
+                patch.object(ilf, "get_fish_detector", return_value=FishDetectorAI()) as get,
+                patch.object(vision, "get_fish_detector", return_value=get.return_value),
+            ):
+                result = self._run_world(
+                    world, params={"max_catches": 1, "max_grid_steps": 1}, fish_detector_fn=None,
+                    inland_segmenter=SimpleNamespace(backend="test", segment=segment),
+                    aim_side_effect=aim, reel_side_effect=lambda *_a, **_kw: CastCaught(name="test"),
+                )
+                expected = phase in ("confirm", "shore", "aim", "camera")
+                self.assertEqual(result.catches, int(expected))
+                self.assertEqual(attempts, [900 if at_shore else x] if expected else [])
+                self.assertEqual(world.stand_lateral.count(ord("D")), int(at_shore))
+                if at_shore:
+                    self.assertEqual(len(workers), 5)  # Patrol, stop, bank, two live locks.
+                    self.assertNotIn(threading.current_thread(), workers)
 
     def test_pond_parallel_school_one_prediction_per_frame_and_active_catch_rate(self) -> None:
         from maapetit.agent import inland_fishing_vision as vision
@@ -1810,6 +2332,46 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                 )
                 self.assertEqual(attempted, [edge] if expected else [])
                 self.assertEqual(result.catches, expected)
+
+    def test_adaptive_bank_steps_are_shared_by_the_school_on_either_side(self) -> None:
+        texture = np.random.default_rng(504).integers(40, 200, (720, 1280, 3), np.uint8)
+        for sign, outward, back in ((1, "D", "A"), (-1, "A", "D")):
+            world = _VirtualTileWorld({(0, y): "path" for y in range(-7, 1)}, route_style="line", axe_equipped=True)
+            attempts = []
+
+            def displacement():
+                return (0, 45, 60, 0)[len(world.stand_lateral)]
+
+            def capture():
+                return np.roll(texture, -sign * displacement(), axis=1)
+
+            def segment(_img, **_kw):
+                dx = displacement()
+                water = _right_bank(805 - dx).water_mask
+                if sign < 0:
+                    water = np.fliplr(water).copy()
+                line = np.zeros_like(water)
+                line[:, 632 - sign * dx:649 - sign * dx] = 255
+                return InlandSegResult(line, water, 720 * 17, int(np.count_nonzero(water)))
+
+            def detect(_img):
+                distance = 305 if attempts else 450 - displacement()
+                return [_shadow(640 + sign * distance, 405)]
+
+            def aim(*_args, **kw):
+                attempts.append(kw["initial_target"].cx)
+                return AimResult("hit_cast", capture(), drop_xy=(int(attempts[-1]), 405))
+
+            with self.subTest(bank=sign), patch.object(world, "capture", side_effect=capture):
+                result = self._run_world(
+                    world, params={"max_catches": 2, "max_grid_steps": 2}, fish_detector_fn=detect,
+                    inland_segmenter=SimpleNamespace(backend="test", segment=segment),
+                    aim_side_effect=aim, reel_side_effect=lambda *_a, **_kw: CastCaught(name="test"),
+                )
+                self.assertEqual(result.catches, 2)
+                self.assertEqual(attempts, [640 + sign * 390, 640 + sign * 305])
+                self.assertEqual(world.stand_lateral, [ord(outward), ord(outward), ord(back)])
+                self.assertFalse(world._active_key_codes)
 
     def test_unreachable_nearest_after_step_does_not_hide_same_bank_fish(self) -> None:
         world = _VirtualTileWorld({(0, y): "path" for y in range(-6, 1)}, route_style="line")
@@ -3033,6 +3595,67 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                 if scene == "shadow":
                     frame[270:465, 575:705] = (35, 105, 92)  # A little taller than the default sprite mask.
                 self.assertEqual(self._start_on_pond_frame(frame, mask, empty), ("max_steps_reached", [0.0]))
+
+    def test_dim_pond_recovers_low_contrast_shoulders_and_short_ai_stub(self) -> None:
+        empty = np.zeros((720, 1280), np.uint8)
+        stub = empty.copy()
+        stub[249:306, 632:649] = 255
+        for name, mask in (("missing", empty), ("stub", stub)):
+            with self.subTest(scene=name), patch.object(ilf, "game_hour_now", return_value=12.0):
+                frame = np.full((720, 1280, 3), (48, 47, 34), np.uint8)
+                frame[:, 602:679] = (43, 41, 37)
+                frame[:, 632:649] = (120, 100, 80)
+                seg = InlandSegResult(mask, empty, int(np.count_nonzero(mask)), 0)
+                plan = ilf._plan_pond_line(frame, seg, 0)
+                self.assertTrue(plan.found and not plan.at_dead_end)
+                self.assertGreater(plan.reach_px, 300)
+                self.assertAlmostEqual(plan.bearing_deg, 0.0, delta=2)
+        # The ribbon alone is not a road. Neither are reflections in adjacent water.
+        frame[:, 602:632] = frame[:, 649:679] = (48, 47, 34)
+        self.assertFalse(np.any(extract_soil_sandwich_white_line(frame)))
+        frame[:, 602:632] = frame[:, 649:679] = (43, 41, 37)
+        water = empty.copy()
+        water[:, 620:665] = 255
+        self.assertFalse(np.any(extract_soil_sandwich_white_line(frame, water_mask=water)))
+
+    def test_pond_recovers_warm_road_and_occluded_inline_route(self) -> None:
+        empty = np.zeros((720, 1280), np.uint8)
+        parallel = empty.copy()
+        parallel[:, 832:849] = 255
+        for scene, mask, grass, road, ribbon, top in (
+            ("warm", empty, (44, 61, 30), (31, 53, 72), (120, 149, 175), 310),
+            ("occluded", empty, (24, 71, 30), (19, 44, 79), (104, 107, 110), 250),
+            ("wrong lane", parallel, (24, 71, 30), (19, 44, 79), (104, 107, 110), 310),
+        ):
+            with self.subTest(scene=scene):
+                frame = np.full((720, 1280, 3), grass, np.uint8)
+                frame[:, 602:679] = road
+                frame[:, 632:649] = ribbon
+                frame[top:465, 575:705] = (35, 105, 92)
+                self.assertEqual(self._start_on_pond_frame(frame, mask, empty), ("max_steps_reached", [0.0]))
+                if scene == "occluded":
+                    frame[465:] = grass  # No matching rear track to justify a longer hidden span.
+                    self.assertEqual(self._start_on_pond_frame(frame, mask, empty), ("no_start_line", []))
+
+    def test_pond_short_gap_needs_aligned_ribbons_and_continuous_soil(self) -> None:
+        rear = np.zeros((720, 1280), np.uint8)
+        rear[470:, 632:649] = 255
+        for scene in ("shadow", "grass", "water", "missing tile", "offset"):
+            with self.subTest(scene=scene):
+                frame = np.full((720, 1280, 3), (24, 71, 30), np.uint8)
+                frame[:, 602:679] = (19, 44, 79)
+                frame[:, 632:649] = (104, 107, 110)
+                top = 170 if scene == "missing tile" else 221
+                frame[top:245, 630:650] = (19, 44, 79)
+                water = np.zeros_like(rear)
+                if scene == "water":
+                    water[top:245, 600:680] = 255
+                elif scene == "grass":
+                    frame[top:245, 600:680] = (24, 71, 30)
+                elif scene == "offset":
+                    frame[:top] = np.roll(frame[:top], 45, axis=1)
+                result, _ = self._start_on_pond_frame(frame, rear, water)
+                self.assertEqual(result, "max_steps_reached" if scene == "shadow" else "no_start_line")
 
     def test_pond_line_recovery_rejects_water_parallel_track_and_real_end(self) -> None:
         rear = np.zeros((720, 1280), np.uint8)

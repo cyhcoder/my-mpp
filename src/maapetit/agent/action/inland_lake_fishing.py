@@ -15,14 +15,15 @@ Combines two high-cohesion subsystems without requiring inland water segmentatio
 """
 from __future__ import annotations
 
-from collections import Counter
-from collections.abc import Callable
+from collections import Counter, deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 import math
 import os
 from pathlib import Path
 from typing import Any, Literal, assert_never
 import time as wall_time
+import zlib
 
 import cv2
 import numpy as np
@@ -42,11 +43,13 @@ from maapetit.agent.coastal_ai import FishPrediction, get_fish_detector
 from maapetit.agent.coastal_samples import CoastalSampleCollector, submit_aim_samples
 from maapetit.agent.coastal_vision import (
     COAST_RED_LINE_ROI,
+    PLAYER_SCREEN_CENTER,
     AimResult,
     CoastalAdaptiveTracker,
     CoastalVision,
     FishShadow,
     ReticleApproachTuning,
+    TrackingFishDetector,
     aim_and_cast_reticle,
     detect_runtime_reticle,
     match_fish_shadow,
@@ -115,6 +118,7 @@ from maapetit.agent.inland_ai import (
     InlandSegResult,
     extract_soil_sandwich_white_line,
     get_inland_segmenter,
+    intensity_percentile,
 )
 from maapetit.agent.inland_fishing_vision import (
     INLAND_AI_CONF_FISH,
@@ -196,6 +200,7 @@ SPRINT_PX_PER_TICK: float = 52.0
 SHORE_APPROACH_REACH_PX: float = 45.0
 DIRECT_CAST_MAX_SHORE_PX: float = 145.0
 DIRECT_CAST_MAX_DISTANCE_PX: float = 260.0
+FLOAT_WATCH_AFTER_S: float = 1.0
 ESCAPE_CHECK_AFTER_S: float = 2.6
 ESCAPE_CLEAR_EMPTY_AFTER_S: float = 6.0
 ESCAPE_CLEAR_EMPTY_STREAK: int = 4
@@ -223,6 +228,10 @@ FROZEN_PATROL_FRAMES: int = 6
 DEAD_END_CONFIRM_TICKS: int = 3
 SHORE_APPROACH_PULSE_S: float = 0.24
 SHORE_APPROACH_SETTLE_S: float = 0.12
+SHORE_TRIM_MIN_S: float = 0.08
+SHORE_TRIM_MAX_S: float = 0.16
+SHORE_TRIM_SETTLE_S: float = 0.09
+SHORE_TRIM_REACH_PX: float = 30.0
 SHORE_MOVE_MIN_PX: float = 9.0
 SHORE_ALREADY_AT_EDGE_PX: float = 90.0
 SHORE_NEAR_EDGE_PX: float = 105.0
@@ -342,6 +351,12 @@ class _ShoreApproachResult:
     cum_dx: float
     cum_dy: float
     hit_airwall: bool
+    trim_s: float = 0.0
+
+
+def _frame_crc(frame: Frame) -> int:
+    # Some capture backends write the next screenshot into the same ndarray.
+    return zlib.crc32(np.ascontiguousarray(frame))
 
 
 def _measure_ground_shift_px(prev_frame: Frame, cur_frame: Frame) -> tuple[float, float] | None:
@@ -357,11 +372,12 @@ def _measure_ground_shift_px(prev_frame: Frame, cur_frame: Frame) -> tuple[float
     def _prep(img: Frame) -> npt.NDArray[np.float32]:
         crop = img[y0:y1, x0:x1]
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
-        small = cv2.resize(gray, (440, 240), interpolation=cv2.INTER_AREA).astype(np.float32)
-        # Mask out the center player body so running-in-place leg/hair animation doesn't read as motion.
-        med = float(np.median(small))
-        small[92:182, 182:258] = med
-        return small
+        small = cv2.resize(gray, (440, 240), interpolation=cv2.INTER_AREA)
+        # Preserve fractional medians when suppressing the player's animated silhouette.
+        med = intensity_percentile(small, 50)
+        signal = small.astype(np.float32)
+        signal[92:182, 182:258] = med
+        return signal
 
     p1 = _prep(prev_frame)
     p2 = _prep(cur_frame)
@@ -472,18 +488,32 @@ def _water_mask(seg: InlandSegResult | None) -> Frame | None:
     return seg.water_mask if seg is not None and seg.water_px >= INLAND_MIN_WATER_PX else None
 
 
+def _shore_direction(keys: tuple[str, ...]) -> tuple[float, float]:
+    scale = math.sqrt(len(keys))
+    return ((int("right" in keys) - int("left" in keys)) / scale,
+            (int("backward" in keys) - int("forward" in keys)) / scale)
+
+
+def _in_range_after_step(fish: FishShadow, direction: tuple[float, float], travel: float) -> bool:
+    # A vertical step can change casting bands, not just the radial distance.
+    x = fish.cx - direction[0] * travel
+    y = fish.cy - direction[1] * travel
+    return math.dist((x, y), PLAYER_SCREEN_CENTER) <= inland_cast_limit_px(y)
+
+
 def _can_approach_inland(fish: FishShadow, water: Frame | None) -> bool:
-    """Stop early only if a short step toward this bank can put the fish in range."""
+    """Shortlist a reachable bank; only a live post-step check can authorize a trim."""
     if water is None or fish.cy < INLAND_READY_MIN_Y - 25 or is_fish_separated_by_land_barrier(fish, water):
         return False
     shore = _measure_shore_distance_px((fish.cx, fish.cy), water)
     if shore is None or shore <= SHORE_ALREADY_AT_EDGE_PX:
         return False
-    keys = _choose_shore_approach_keys(fish, water)
-    travel = min(SHORE_APPROACH_REACH_PX, shore - SHORE_ALREADY_AT_EDGE_PX) / math.sqrt(len(keys))
-    x = fish.cx - travel * (("right" in keys) - ("left" in keys))
-    y = fish.cy - travel * (("backward" in keys) - ("forward" in keys))
-    return math.hypot(x - 640, y - 420) <= inland_cast_limit_px(y)
+    direction = _shore_direction(_choose_shore_approach_keys(fish, water))
+    room = shore - SHORE_ALREADY_AT_EDGE_PX
+    first = min(SHORE_APPROACH_REACH_PX, room)
+    if _in_range_after_step(fish, direction, first):
+        return True
+    return room > first and _in_range_after_step(fish, direction, min(room, first + SHORE_TRIM_REACH_PX))
 
 
 def _has_direct_cast_margin(fish: FishShadow, water: Frame | None) -> bool:
@@ -506,7 +536,7 @@ def _brake_for_fish(fishes: list[FishShadow], *, scan_s: float, approach_shore: 
     # Keep the original braking margin even at high FPS; budget another slow scan on loaded machines.
     next_period = max(PATROL_TICK_S, scan_s + PATROL_MIN_WAIT_S)
     travel = SPRINT_PX_PER_TICK * (next_period + max(0.0, scan_s)) / PATROL_TICK_S
-    extra = SHORE_APPROACH_REACH_PX if approach_shore else 0.0
+    extra = SHORE_APPROACH_REACH_PX + SHORE_TRIM_REACH_PX if approach_shore else 0.0
     for fish in fishes:
         # The forward key stays down during inference. Braking too late can skip the entire upper band.
         y = fish.cy + travel
@@ -533,6 +563,47 @@ def _recheck_wait(period: float, last_frame_at: float | None) -> float:
     return max(PATROL_MIN_WAIT_S, period - (task_time.monotonic() - last_frame_at))
 
 
+def _straight_for_trim(plan: LineContour2DPlan) -> bool:
+    # A distance-only line estimate is enough to stop, never enough to take another step.
+    if not isinstance(plan, LineContour2DPlan):
+        return False
+    return (
+        plan.found and not plan.at_dead_end and plan.reach_px >= DEFAULT_LOOKAHEAD_PX
+        and plan.dist_to_line_px <= 100.0 and abs(plan.bearing_deg) <= 24.0
+        and abs(plan.preview_bearing_deg) <= 20.0 and abs(plan.bearing_deg - plan.preview_bearing_deg) <= 12.0
+    )
+
+
+def _shore_trim_seconds(
+    fish: FishShadow, keys: tuple[str, ...], shift: tuple[float, float],
+    original_shore: float, water: Frame, plan: LineContour2DPlan,
+) -> float:
+    direction = _shore_direction(keys)
+    advance = -(shift[0] * direction[0] + shift[1] * direction[1])
+    if advance < SHORE_MOVE_MIN_PX or advance < 0.8 * math.hypot(*shift):
+        return 0.0  # Turning in place or sliding along the bank.
+    h, w = water.shape[:2]
+    x, y = int(fish.cx * w / 1280), int(fish.cy * h / 720)
+    if not (0 <= x < w and 0 <= y < h and water[y, x] > 0):
+        return 0.0
+    shore = _measure_shore_distance_px((fish.cx, fish.cy), water)
+    if (shore is None or shore <= SHORE_NEAR_EDGE_PX or original_shore - shore < SHORE_MIN_PROGRESS_PX
+            or _choose_shore_approach_keys(fish, water) != keys or is_fish_separated_by_land_barrier(fish, water)
+            or not _straight_for_trim(plan)):
+        return 0.0
+    # Use the first step's measured speed. A short tap must fit on land and
+    # bring the fish into its actual casting band without changing direction.
+    speed = advance / SHORE_APPROACH_PULSE_S
+    room = min(SHORE_TRIM_REACH_PX, shore - SHORE_ALREADY_AT_EDGE_PX)
+    for ms in range(round(SHORE_TRIM_MIN_S * 1000), round(SHORE_TRIM_MAX_S * 1000) + 1, 10):
+        travel = speed * ms / 1000
+        if travel > room:
+            break
+        if _in_range_after_step(fish, direction, travel):
+            return ms / 1000
+    return 0.0
+
+
 @timed_fn("shore")
 def _approach_shore_airwall(
     runtime: Runtime,
@@ -546,8 +617,9 @@ def _approach_shore_airwall(
     skip_zones: list[SkipZone],
     water_mask: Frame | None = None,
     segment_frame: Callable[[Frame], InlandSegResult | None] | None = None,
+    scan_bank: BankScanFn | None = None,
 ) -> _ShoreApproachResult:
-    """Take one short step toward the bank and recheck the fish without chasing it."""
+    """Take a measured step, then at most one shorter correction for the same fish."""
     if runtime.stopped:
         return _ShoreApproachResult(None, frame, (), 0, 0.0, 0.0, False)
     init_shore_dist = _measure_shore_distance_px((target.cx, target.cy), water_mask)
@@ -559,77 +631,113 @@ def _approach_shore_airwall(
 
     keys = _choose_shore_approach_keys(target, water_mask=water_mask)
     started = wall_time.perf_counter()
-    _hold_keys_pulse(adapter, keys, SHORE_APPROACH_PULSE_S)
-    runtime.sleep(SHORE_APPROACH_SETTLE_S)
-    settled = None if runtime.stopped else runtime.capture()
-    if settled is None:
-        return _ShoreApproachResult(None, frame, keys, 0, 0.0, 0.0, False)
-
-    last_frame_at = task_time.monotonic()
-    shift = _measure_ground_shift_px(frame, settled)
-    dx, dy = shift if shift is not None else (0.0, 0.0)
-    distance = math.hypot(dx, dy)
-    moved = int(distance >= SHORE_MOVE_MIN_PX)
-    skip_zones[:] = shift_skip_zones(skip_zones, shift_dx=dx, shift_dy=dy, now=task_time.monotonic())
-    plan = plan_line_fn(settled)
-    if distance >= SHORE_APPROACH_MAX_DISPLACEMENT_PX or (
-        plan.found and plan.dist_to_line_px > SHORE_APPROACH_MAX_LINE_DIST_PX
-    ):
-        return _ShoreApproachResult(None, settled, keys, moved, dx, dy, False)
-    expected = replace(target, cx=target.cx + dx, cy=target.cy + dy)
-    prev_frame = settled
-    hit_airwall = False
+    generation = getattr(adapter, "generation", 0)
+    moved = 0
+    cum_dx = cum_dy = trim_s = 0.0
     matched = None
-    for attempt in range(3 if at_inland_frame_edge(target.cx, target.cy) else 2):
-        if attempt:
-            runtime.sleep(_recheck_wait(SHORE_RECHECK_S, last_frame_at))
-            if runtime.stopped:
-                break
-            fresh = runtime.capture()
-            if fresh is None:
-                break
-            last_frame_at = task_time.monotonic()
-            prev_frame = fresh
-        fishes = filter_castable_inland_fishes(
-            detect_fish(prev_frame), target_quality=target_quality, skip_zones=skip_zones, now=task_time.monotonic(),
-        )
-        nearby = [
-            f for f in fishes if f.is_gold == target.is_gold
-            and math.hypot(f.cx - expected.cx, f.cy - expected.cy) <= SHORE_REACQUIRE_PX
-        ]
-        if not nearby:
-            continue
-        post_water = _water_mask(segment_frame(prev_frame)) if segment_frame is not None else None
-        if water_mask is not None and post_water is None:
-            continue
-        # A closer but unreachable shadow must not hide a fish on the same bank.
-        nearby.sort(key=lambda f: math.hypot(f.cx - expected.cx, f.cy - expected.cy))
-        for index, candidate in enumerate(nearby):
-            if index and post_water is None:
-                break
-            if not _same_school_bank(expected, candidate, post_water):
+    hit_airwall = False
+    for trimming in (False, True):
+        if runtime.stopped or getattr(adapter, "generation", 0) != generation:
+            return _ShoreApproachResult(None, frame, (), moved, cum_dx, cum_dy, False)
+        before_step = np.copy(frame)
+        _hold_keys_pulse(adapter, keys, trim_s if trimming else SHORE_APPROACH_PULSE_S)
+        runtime.sleep(SHORE_TRIM_SETTLE_S if trimming else SHORE_APPROACH_SETTLE_S)
+        settled = None if runtime.stopped else runtime.capture()
+        if settled is None or getattr(adapter, "generation", 0) != generation:
+            return _ShoreApproachResult(None, frame, (), moved, cum_dx, cum_dy, False)
+
+        frame = settled
+        last_frame_at = task_time.monotonic()
+        shift = _measure_ground_shift_px(before_step, settled)
+        dx, dy = shift if shift is not None else (0.0, 0.0)
+        distance = math.hypot(dx, dy)
+        progressed = distance >= (SHORE_MIN_PROGRESS_PX if trimming else SHORE_MOVE_MIN_PX)
+        moved += int(progressed)
+        cum_dx += dx
+        cum_dy += dy
+        skip_zones[:] = shift_skip_zones(skip_zones, shift_dx=dx, shift_dy=dy, now=task_time.monotonic())
+        if math.hypot(cum_dx, cum_dy) >= SHORE_APPROACH_MAX_DISPLACEMENT_PX:
+            break
+        expected = replace(target, cx=target.cx + dx, cy=target.cy + dy)
+        if scan_bank is not None:
+            plan, settled_hits = scan_bank(settled, expected)
+        else:
+            plan, settled_hits = plan_line_fn(settled), None
+        if plan.found and plan.dist_to_line_px > SHORE_APPROACH_MAX_LINE_DIST_PX:
+            break
+
+        for attempt in range(3 if at_inland_frame_edge(target.cx, target.cy) else 2):
+            if attempt:
+                runtime.sleep(_recheck_wait(SHORE_RECHECK_S, last_frame_at))
+                fresh = None if runtime.stopped else runtime.capture()
+                if fresh is None:
+                    break
+                last_frame_at = task_time.monotonic()
+                frame = fresh
+            if not attempt and settled_hits is not None:
+                hits = settled_hits
+            elif isinstance(detect_fish, TrackingFishDetector):
+                hits = detect_fish.scan(frame, (expected,))
+            else:
+                hits = detect_fish(frame)
+            fishes = filter_castable_inland_fishes(
+                hits, target_quality=target_quality, skip_zones=skip_zones, now=task_time.monotonic(),
+            )
+            if not fishes:
                 continue
-            if not is_ready_to_cast_inland(candidate, water_mask=post_water):
+            post_water = _water_mask(segment_frame(frame)) if segment_frame is not None else None
+            if water_mask is not None and post_water is None:
                 continue
-            if post_water is not None:
-                final_shore = _measure_shore_distance_px((candidate.cx, candidate.cy), post_water)
-                if final_shore is None:
+            nearby = [
+                f for f in fishes if f.is_gold == target.is_gold
+                and math.hypot(f.cx - expected.cx, f.cy - expected.cy) <= SHORE_REACQUIRE_PX
+                and _same_school_bank(expected, f, post_water)
+            ]
+            nearby.sort(key=lambda f: math.hypot(f.cx - expected.cx, f.cy - expected.cy))
+            same_target = [
+                f for f in nearby if similar_inland_fish(expected, f)
+                and math.hypot(f.cx - expected.cx, f.cy - expected.cy) <= SCHOOL_MATCH_PX
+            ]
+            # Prefer any ready neighbour to another step. After the trim only
+            # the re-observed original target can authorize a cast.
+            if trimming and len(same_target) != 1:
+                continue
+            choices = same_target if trimming else nearby
+            if post_water is None:
+                choices = choices[:1]
+            for candidate in choices:
+                if not is_ready_to_cast_inland(candidate, water_mask=post_water):
                     continue
-                # A slide along the bank is not proof that a distant fish is closer.
-                if final_shore > SHORE_NEAR_EDGE_PX and candidate.dist_to_player > DIRECT_CAST_MAX_DISTANCE_PX:
-                    if not moved or init_shore_dist is None or init_shore_dist - final_shore < SHORE_MIN_PROGRESS_PX:
+                if post_water is not None:
+                    shore = _measure_shore_distance_px((candidate.cx, candidate.cy), post_water)
+                    if shore is None:
                         continue
-                hit_airwall = final_shore <= SHORE_ALREADY_AT_EDGE_PX
-            matched = candidate
+                    if shore > SHORE_NEAR_EDGE_PX and candidate.dist_to_player > DIRECT_CAST_MAX_DISTANCE_PX:
+                        if not progressed or init_shore_dist is None or init_shore_dist - shore < SHORE_MIN_PROGRESS_PX:
+                            continue
+                    hit_airwall = shore <= SHORE_ALREADY_AT_EDGE_PX
+                matched = candidate
+                break
+            if matched is not None:
+                break
+            if (not trimming and not attempt and len(same_target) == 1 and post_water is not None
+                    and init_shore_dist is not None and shift is not None
+                    and same_target[0].dist_to_player > inland_cast_limit_px(same_target[0].cy)):
+                trim_s = _shore_trim_seconds(same_target[0], keys, shift, init_shore_dist, post_water, plan)
+                if trim_s:
+                    target = same_target[0]
+                    break
+        if matched is not None or not trim_s:
             break
-        if matched is not None:
-            break
+
+    if getattr(adapter, "generation", 0) != generation:
+        return _ShoreApproachResult(None, frame, (), moved, cum_dx, cum_dy, False)
     runtime.log(
-        f"鱼塘靠岸：短按 1 次，位移 {distance:.0f}px，"
+        f"鱼塘靠岸：短按 {1 + int(bool(trim_s))} 次，位移 {math.hypot(cum_dx, cum_dy):.0f}px，"
         f"耗时 {(wall_time.perf_counter() - started) * 1000:.0f}ms，{'已确认可抛' if matched else '未重新锁定可达鱼影'}。",
         detail=True,
     )
-    return _ShoreApproachResult(matched, prev_frame, keys, moved, dx, dy, hit_airwall)
+    return _ShoreApproachResult(matched, frame, keys, moved, cum_dx, cum_dy, hit_airwall, trim_s)
 
 
 @timed_fn("return")
@@ -660,69 +768,115 @@ def _return_to_white_line(
     back_keys = tuple(_OPPOSITE_MOVE_KEY[k] for k in approach.keys if k in _OPPOSITE_MOVE_KEY)
     if not back_keys:
         return
-    # One reverse step at most; normal line steering handles any residual offset.
-    dur = SHORE_RETURN_PULSE_S
-    if plan.found:
-        dur = min(dur, 0.16 + (plan.dist_to_line_px - SHORE_RETURN_DONE_LINE_DIST_PX) * 0.002)
-    _hold_keys_pulse(adapter, back_keys, dur)
-    if diagnostics is not None:
-        diagnostics["return_pulses"] += 1
-    runtime.sleep(SHORE_APPROACH_SETTLE_S)
-    nxt = None if runtime.stopped else runtime.capture()
-    if nxt is not None and skip_zones:
-        shift = _measure_ground_shift_px(frame, nxt)
-        # A reverse step cannot keep moving the ground in the approach direction.
-        # Undo the projection only if the new frame confirms we are back on the line.
-        if approach.moved_pulses and (
-            shift is None or shift[0] * approach.cum_dx + shift[1] * approach.cum_dy >= 0
-        ):
+    # Aim inside the steering tolerance, not past the center of the road.
+    generation = getattr(adapter, "generation", 0)
+    distance = math.hypot(approach.cum_dx, approach.cum_dy)
+    duration = SHORE_RETURN_PULSE_S
+    if plan.found and distance >= SHORE_MOVE_MIN_PX:
+        speed = distance / (SHORE_APPROACH_PULSE_S + approach.trim_s)
+        desired = min(distance, plan.dist_to_line_px - SHORE_RETURN_DONE_LINE_DIST_PX / 2)
+        duration = min(duration, max(SHORE_TRIM_MIN_S, desired / speed))
+
+    undone_x = undone_y = 0.0
+    for step in range(2):
+        if runtime.stopped or getattr(adapter, "generation", 0) != generation:
+            return
+        may_trim = not step and approach.moved_pulses >= 2 and _straight_for_trim(plan)
+        before = frame.copy() if skip_zones or may_trim else frame
+        _hold_keys_pulse(adapter, back_keys, duration)
+        if diagnostics is not None:
+            diagnostics["return_pulses"] += 1
+        runtime.sleep(SHORE_TRIM_SETTLE_S if step else SHORE_APPROACH_SETTLE_S)
+        nxt = None if runtime.stopped else runtime.capture()
+        if nxt is None or getattr(adapter, "generation", 0) != generation or not (skip_zones or may_trim):
+            return
+        shift = _measure_ground_shift_px(before, nxt)
+        # Do not undo a measured displacement twice if the second reading fails.
+        if shift is None or (approach.moved_pulses and shift[0] * approach.cum_dx + shift[1] * approach.cum_dy >= 0):
             returned = plan_line_fn(nxt)
-            if returned.found and returned.dist_to_line_px <= SHORE_RETURN_DONE_LINE_DIST_PX:
-                shift = (-approach.cum_dx, -approach.cum_dy)
-            else:
-                shift = None
-        if shift is not None:
+            if not (approach.moved_pulses and returned.found and returned.dist_to_line_px <= SHORE_RETURN_DONE_LINE_DIST_PX):
+                return
+            shift = (-approach.cum_dx - undone_x, -approach.cum_dy - undone_y)
+            may_trim = False
+        if skip_zones:
             skip_zones[:] = shift_skip_zones(
                 skip_zones, shift_dx=shift[0], shift_dy=shift[1], now=task_time.monotonic()
             )
+        if not may_trim or distance < SHORE_MOVE_MIN_PX:
+            return
+        returned = plan_line_fn(nxt)
+        offset = returned.dist_to_line_px
+        progress = -(shift[0] * approach.cum_dx + shift[1] * approach.cum_dy) / distance
+        remaining = distance - progress
+        if (not _straight_for_trim(returned) or offset <= SHORE_RETURN_DONE_LINE_DIST_PX
+                or plan.dist_to_line_px - offset < SHORE_MIN_PROGRESS_PX
+                or progress < SHORE_MIN_PROGRESS_PX or remaining < SHORE_MIN_PROGRESS_PX
+                or progress < 0.8 * math.hypot(*shift)
+                or (plan.seed_xy[0] - PLAYER_TILE_CENTER_XY[0]) * (returned.seed_xy[0] - PLAYER_TILE_CENTER_XY[0]) < 0):
+            return
+        desired = min(remaining, offset - SHORE_RETURN_DONE_LINE_DIST_PX / 2)
+        duration = min(SHORE_TRIM_MAX_S, max(SHORE_TRIM_MIN_S, desired * duration / progress))
+        undone_x, undone_y = shift
+        frame = nxt
 
 
 FishDetectorFn = Callable[[Frame], list[FishShadow]]
+PondScanFn = Callable[[Frame], tuple[InlandSegResult | None, list[FishShadow]]]
+BankScanFn = Callable[[Frame, FishShadow], tuple[LineContour2DPlan, list[FishShadow]]]
 PlanLineFn = Callable[[Frame], LineContour2DPlan]
 RouteEndMode = Literal["turnaround", "stop"]
 
 
 def _plan_pond_line(frame: Frame, seg: InlandSegResult | None, preferred_side_sign: int) -> LineContour2DPlan:
     ai_mask = seg.white_line_mask if seg is not None and seg.white_line_px >= 600 else None
-    plan = plan_white_line_contour_2d(frame, seg_white_line_mask=ai_mask, preferred_side_sign=preferred_side_sign)
-    if plan.found and not plan.at_dead_end:
-        return plan
+    water = seg.water_mask if seg is not None else None
+
+    def contour(mask: Frame) -> LineContour2DPlan:
+        return plan_white_line_contour_2d(frame, line_mask=mask, preferred_side_sign=preferred_side_sign)
+
+    # A partial neural ribbon can report a long reach just from the hidden
+    # span under the player. Check that a tile is actually visible ahead.
+    primary = detect_route_line(frame) if seg is None else ai_mask
+    plan = contour(primary) if primary is not None else None
+    if plan is not None and plan.found and not plan.at_dead_end and plan.dist_to_line_px <= 90.0:
+        if ai_mask is None or abs(plan.bearing_deg) > 30.0 or math.dist(plan.seed_xy, plan.preview_xy) >= GRID_STEP_Y:
+            return plan
 
     def nearby_route(mask: Frame) -> LineContour2DPlan | None:
-        candidate = plan_white_line_contour_2d(frame, line_mask=mask, preferred_side_sign=preferred_side_sign)
+        candidate = contour(mask)
+        px, py = PLAYER_TILE_CENTER_XY
+        sx, sy = candidate.seed_xy
+        gap = py - sy
+        if gap > DEFAULT_LOOKAHEAD_PX:
+            # A taller sprite can hide the seed. Only extend the gap when a full
+            # tile behind the feet agrees with the straight track ahead.
+            if (gap > DEFAULT_LOOKAHEAD_PX + GRID_STEP_Y / 2 or abs(sx - px) > 40
+                    or abs(candidate.bearing_deg) > 12):
+                return None
+            x = round(sx)
+            rear = mask[py + 24:py + 24 + GRID_STEP_Y, x - 24:x + 25]
+            if np.count_nonzero(np.count_nonzero(rear, axis=1) >= 6) < GRID_STEP_Y * 0.8:
+                return None
         # reach_px credits the hidden span under the player. Require a visible tile as well,
         # so a short reflection beyond the end or a distant parallel track cannot restart patrol.
         if (
             candidate.found and not candidate.at_dead_end
             and candidate.mask_px >= 600 and candidate.dist_to_line_px <= 90.0
-            and abs(candidate.seed_xy[1] - PLAYER_TILE_CENTER_XY[1]) <= DEFAULT_LOOKAHEAD_PX
             and math.dist(candidate.seed_xy, candidate.preview_xy) >= GRID_STEP_Y
         ):
             return candidate
         return None
 
-    # A rear-only or remote AI fragment can suppress the normal colour detector entirely.
-    water = seg.water_mask if seg is not None else None
-    if ai_mask is not None:
-        visible = detect_route_line(frame)
-        if water is not None and water.shape == visible.shape:
-            visible = cv2.subtract(visible, water)
-        recovered = nearby_route(visible)
-        if recovered is not None:
-            return recovered
-
-    # In shadow both neural classes (line and soil) can be empty. Check the soil on both sides independently.
-    return nearby_route(extract_soil_sandwich_white_line(frame, water_mask=water)) or plan
+    # Try the smaller, soil-verified image before a full-frame HSV pass.
+    recovered = nearby_route(extract_soil_sandwich_white_line(frame, water_mask=water))
+    if recovered is not None:
+        return recovered
+    if seg is None and plan is not None:
+        return plan
+    visible = detect_route_line(frame)
+    if water is not None and water.shape == visible.shape:
+        visible = cv2.subtract(visible, water)
+    return contour(visible) if plan is None else nearby_route(visible) or plan
 
 
 def _normalize_route_end_mode(raw: object) -> RouteEndMode:
@@ -1192,8 +1346,18 @@ def _confirm_inland_fish(
         last_frame_at = task_time.monotonic()
         if frame is None:
             continue
+        # Project before filtering weak proposals. Once the ground has moved,
+        # the only strong detection at the old coordinates may be a neighbour.
+        shift = _measure_ground_shift_px(moving_frame, frame) if moving_frame is not None else None
+        if shift is not None and abs(shift[0]) <= 40.0 and 15.0 <= shift[1] <= 120.0:
+            dx, dy = shift
+            expected = [replace(f, cx=f.cx + dx, cy=f.cy + dy) for f in candidates]
+        else:
+            shift = None
+            expected = candidates
+        hits = detect_fish.scan(frame, expected) if isinstance(detect_fish, TrackingFishDetector) else detect_fish(frame)
         fishes = filter_castable_inland_fishes(
-            detect_fish(frame), target_quality=target_quality, skip_zones=skip_zones, now=task_time.monotonic(),
+            hits, target_quality=target_quality, skip_zones=skip_zones, now=task_time.monotonic(),
         )
         if fishes and segment_frame is not None:
             water = _water_mask(segment_frame(frame))
@@ -1211,25 +1375,70 @@ def _confirm_inland_fish(
                 )
         if not fishes:
             continue
-        # W was held through inference. Measure the common ground shift at most once per frame.
-        shift = None
-        for index, fish in enumerate(candidates):
+        for fish in expected:
             matched = match_fish_shadow(
-                fishes, (fish.cx, fish.cy), max_distance=FISH_CONFIRM_MATCH_PX, is_gold=fish.is_gold,
+                fishes if shift is None else [f for f in fishes if similar_inland_fish(fish, f)],
+                (fish.cx, fish.cy), max_distance=FISH_CONFIRM_MATCH_PX if shift is None else SCHOOL_MATCH_PX,
+                is_gold=fish.is_gold,
             )
-            if matched is not None and len(fishes) == 1:
-                return matched, frame
-            if index == 0 and moving_frame is not None:
-                shift = _measure_ground_shift_px(moving_frame, frame)
-            if shift is not None and abs(shift[0]) <= 40.0 and 15.0 <= shift[1] <= 120.0:
-                projected = match_fish_shadow(
-                    fishes, (fish.cx + shift[0], fish.cy + shift[1]), max_distance=35.0, is_gold=fish.is_gold,
-                )
-                if projected is not None and (matched is None or similar_inland_fish(fish, projected)):
-                    return projected, frame
             if matched is not None:
                 return matched, frame
     return None
+
+
+def _closing_on_float(
+    fish: FishShadow, distance: float, ref: tuple[int, int], now: float,
+    history: deque[tuple[float, list[FishShadow]]],
+) -> bool:
+    """Follow one compatible shadow, not the minimum distance of a changing school."""
+    if distance > ESCAPE_APPROACHING_MAX_RADIUS_PX:
+        return False
+    previous, radius = fish, distance
+    for timestamp, scan in reversed(history):
+        if now - timestamp > 1.1:
+            break
+        match = match_fish_shadow(
+            (f for f in scan if similar_inland_fish(previous, f)),
+            (previous.cx, previous.cy), max_distance=65.0,
+        )
+        if match is None:
+            continue  # One missed observation is allowed.
+        older_radius = math.dist((match.cx, match.cy), ref)
+        if older_radius - radius < 3.0:
+            break  # A reversal or detector jitter breaks the trend.
+        gain = older_radius - distance
+        if gain >= ESCAPE_APPROACHING_MIN_STEP_PX or (gain >= 8.0 and now - timestamp >= 0.65):
+            return True
+        previous, radius = match, older_radius
+    return False
+
+
+@dataclass(slots=True)
+class _FloatApproach:
+    """A near approach is not contact. Only continuous outward travel can disprove it."""
+
+    fish: FishShadow
+    started: float
+    retreat: int = 0
+
+    def update(
+        self, fishes: list[FishShadow], ref: tuple[int, int], now: float,
+    ) -> Literal["watch", "protect", "left"]:
+        # Never infer a departure from a ripple, a second fish, or a jump.
+        if now - self.started > 2.4:
+            return "protect"
+        matches = [f for f in fishes if similar_inland_fish(self.fish, f)
+                   and math.hypot(f.cx - self.fish.cx, f.cy - self.fish.cy) <= 40.0]
+        if len(matches) != 1:
+            return "protect"
+        current = matches[0]
+        if any(f is not current and math.dist((f.cx, f.cy), ref) <= ESCAPE_CHECK_RADIUS_PX for f in fishes):
+            return "protect"
+        distance = math.dist((current.cx, current.cy), ref)
+        before = math.dist((self.fish.cx, self.fish.cy), ref)
+        self.retreat = self.retreat + 1 if distance - before >= 6.0 else 0
+        self.fish = current
+        return "left" if self.retreat >= 3 and distance >= 140.0 else "watch"
 
 
 def _make_inland_escape_checker(
@@ -1238,6 +1447,7 @@ def _make_inland_escape_checker(
     *,
     segment_frame: Callable[[Frame], InlandSegResult | None] | None = None,
     detect_fish_with_water: Callable[[Frame, Frame | None], list[FishShadow]] | None = None,
+    scan_escape: PondScanFn | None = None,
     runtime: Runtime | None = None,
 ) -> tuple[Callable[[Frame, float, float], bool], Callable[[], None]]:
     """Build `(check_escape, reset_escape)` for `finish_cast_and_reel` on an inland lake.
@@ -1248,63 +1458,81 @@ def _make_inland_escape_checker(
     bite timeout. Tightens the required proximity radius after `ESCAPE_STALE_CHECK_AFTER_S` so
     unalerted fish lingering ~80–105 px away also retract cleanly.
     """
+    uses_water = segment_frame is not None or scan_escape is not None
     no_fish_streak = empty_streak = clear_streak = 0
     fish_was_close = False
     contact_xy: tuple[int, int] | None = None
+    approach: _FloatApproach | None = None
     last_check_at: float | None = None
-    prev_nearest_dist: float | None = None
+    last_scan_crc: int | None = None
+    history: deque[tuple[float, list[FishShadow]]] = deque(maxlen=2)
     anchored_bobber_xy: tuple[int, int] | None = None
     pending_bobber_xy: tuple[int, int] | None = None
 
     def _reset() -> None:
-        nonlocal no_fish_streak, empty_streak, clear_streak, prev_nearest_dist, anchored_bobber_xy, pending_bobber_xy
+        nonlocal no_fish_streak, empty_streak, clear_streak, anchored_bobber_xy, pending_bobber_xy, last_scan_crc
+        last_scan_crc = None
         no_fish_streak = empty_streak = clear_streak = 0
-        prev_nearest_dist = anchored_bobber_xy = pending_bobber_xy = None
+        history.clear()
+        anchored_bobber_xy = pending_bobber_xy = None
 
     def _check(frame: Frame, now_b: float, bite_start: float) -> bool:
-        nonlocal no_fish_streak, last_check_at, prev_nearest_dist, anchored_bobber_xy, pending_bobber_xy
-        nonlocal empty_streak, clear_streak, fish_was_close, contact_xy
-        if contact_xy is not None and (anchored_bobber_xy is not None or segment_frame is None):
+        nonlocal no_fish_streak, last_check_at, anchored_bobber_xy, pending_bobber_xy
+        nonlocal empty_streak, clear_streak, fish_was_close, contact_xy, approach, last_scan_crc
+        if contact_xy is not None and (anchored_bobber_xy is not None or not uses_water):
             return False
-        if drop_xy is None and anchored_bobber_xy is None and segment_frame is None:
+        if drop_xy is None and anchored_bobber_xy is None and not uses_water:
             return False
         elapsed = now_b - bite_start
-        if elapsed < ESCAPE_CHECK_AFTER_S:
+        # Watch the first approach before escape decisions are allowed: ripples
+        # can already hide the entire shadow by the time the grace period ends.
+        if elapsed < FLOAT_WATCH_AFTER_S:
             return False
         if last_check_at is not None and (now_b - last_check_at) < ESCAPE_CHECK_INTERVAL_S:
             return False
         if last_check_at is not None and now_b - last_check_at > 1.0:
             no_fish_streak = empty_streak = clear_streak = 0
-            prev_nearest_dist = None
+            history.clear()
         last_check_at = now_b
 
-        water_mask: Frame | None = None
-        water_px = 0
-        cand: tuple[int, int] | None = None
-        if segment_frame is not None:
-            seg = segment_frame(frame)
-            if seg is not None and seg.water_px >= INLAND_MIN_WATER_PX:
-                water_mask = seg.water_mask
-                water_px = int(seg.water_px)
-                if anchored_bobber_xy is None:
-                    cand = detect_inland_bobber(frame, water_mask)
-                    if cand is not None:
-                        near_drop = drop_xy is not None and math.hypot(cand[0] - drop_xy[0], cand[1] - drop_xy[1]) <= 90.0
-                        confirmed_static = (
-                            pending_bobber_xy is not None
-                            and math.hypot(cand[0] - pending_bobber_xy[0], cand[1] - pending_bobber_xy[1]) <= 30.0
-                        )
-                        if near_drop or confirmed_static:
-                            anchored_bobber_xy = cand
-                            prev_nearest_dist = None
-                            no_fish_streak = empty_streak = clear_streak = 0
-                            if runtime is not None and drop_xy is not None and not near_drop:
-                                runtime.log(
-                                    f"实测浮标位置 ({cand[0]},{cand[1]}) 与瞄准落点 ({drop_xy[0]},{drop_xy[1]}) 偏差较大，已改用真实浮标监控脱钩。",
-                                    detail=True,
-                                )
-                        else:
-                            pending_bobber_xy = cand
+        if scan_escape is not None:
+            # A frozen capture is neither another empty observation nor a
+            # second fix of a moving float. Still check the bite icon upstream.
+            crc = _frame_crc(frame)
+            if crc == last_scan_crc:
+                no_fish_streak = empty_streak = clear_streak = 0
+                pending_bobber_xy = None
+                history.clear()
+                return False
+            last_scan_crc = crc
+            seg, detected = scan_escape(frame)
+        else:
+            seg = segment_frame(frame) if segment_frame is not None else None
+            water = _water_mask(seg)
+            detected = (detect_fish_with_water(frame, water)
+                        if detect_fish_with_water is not None and water is not None else detect_fish(frame))
+        water_mask = _water_mask(seg)
+        water_px = seg.water_px if seg is not None else 0
+        cand = detect_inland_bobber(frame, water_mask) if water_mask is not None else None
+        if cand is None:
+            pending_bobber_xy = None
+        elif anchored_bobber_xy is None or math.dist(cand, anchored_bobber_xy) > 20.0:
+            near_drop = drop_xy is not None and math.dist(cand, drop_xy) <= 90.0
+            confirmed_static = pending_bobber_xy is not None and math.dist(cand, pending_bobber_xy) <= 30.0
+            if (anchored_bobber_xy is None and near_drop) or confirmed_static:
+                anchored_bobber_xy = cand
+                pending_bobber_xy = None
+                history.clear()
+                no_fish_streak = empty_streak = clear_streak = 0
+                if runtime is not None and drop_xy is not None and not near_drop:
+                    runtime.log(
+                        f"实测浮标位置 ({cand[0]},{cand[1]}) 与瞄准落点 ({drop_xy[0]},{drop_xy[1]}) 偏差较大，已改用真实浮标监控脱钩。",
+                        detail=True,
+                    )
+            else:
+                pending_bobber_xy = cand
+        else:
+            pending_bobber_xy = None
 
         ref_xy = anchored_bobber_xy if anchored_bobber_xy is not None else drop_xy
         if ref_xy is None:
@@ -1317,18 +1545,34 @@ def _make_inland_escape_checker(
             contact_xy = None
             fish_was_close = False
         dx0, dy0 = ref_xy
-        detected = (
-            detect_fish_with_water(frame, water_mask)
-            if detect_fish_with_water is not None and water_mask is not None
-            else detect_fish(frame)
-        )
         if anchored_bobber_xy is not None and water_mask is not None and water_px >= ESCAPE_MIN_WATER_PX_FOR_EMPTY:
             detected = [f for f in detected if not is_fish_separated_by_land_barrier(f, water_mask, player_xy=ref_xy)]
+        # A submerged or displaced float is not evidence of an empty pond.
+        # Keep looking for contact, but never advance a miss streak on an old fix.
+        can_retract = elapsed >= ESCAPE_CHECK_AFTER_S and (
+            not uses_water or (
+                water_px >= ESCAPE_MIN_WATER_PX_FOR_EMPTY and anchored_bobber_xy is not None
+                and cand is not None and math.dist(cand, anchored_bobber_xy) <= 20.0
+            )
+        )
+        if not can_retract:
+            no_fish_streak = empty_streak = clear_streak = 0
+
+        if approach is not None:
+            # Lost evidence protects the cast, just like actual contact. Even a
+            # proven departure must pass the normal stable-float miss streak.
+            state = approach.update(detected, ref_xy, now_b) if history and can_retract else "protect"
+            if state == "protect":
+                approach = None
+                contact_xy = ref_xy
+                return False
+            if state == "left":
+                approach = None
+
         if not detected:
-            prev_nearest_dist = None
+            history.append((now_b, []))
             no_fish_streak = 0
-            if segment_frame is not None and water_px < ESCAPE_MIN_WATER_PX_FOR_EMPTY:
-                empty_streak = clear_streak = 0
+            if not can_retract:
                 return False
             # A fish that reached the float may disappear under ripples. Only shorten
             # a completely empty wait with fresh, stable float fixes in clear daylight.
@@ -1337,9 +1581,7 @@ def _make_inland_escape_checker(
                 and anchored_bobber_xy is not None and water_mask is not None
                 and clear_inland_water_for_empty_check(frame, water_mask, anchored_bobber_xy)
             ):
-                live = cand or detect_inland_bobber(frame, water_mask)
-                stable = live is not None and math.dist(live, anchored_bobber_xy) <= 20.0
-                clear_streak = clear_streak + 1 if stable else 0
+                clear_streak += 1
                 if clear_streak >= ESCAPE_CLEAR_EMPTY_STREAK:
                     if runtime is not None:
                         runtime.log("浮标位置稳定，周围水面连续未见鱼影，提前收竿。", detail=True)
@@ -1352,19 +1594,39 @@ def _make_inland_escape_checker(
             return empty_streak >= ESCAPE_EMPTY_MISS_STREAK
 
         empty_streak = clear_streak = 0
-        nearest_dist = min(math.hypot(f.cx - dx0, f.cy - dy0) for f in detected)
-        if nearest_dist <= FLOAT_CONTACT_RADIUS_PX:
-            contact_xy = ref_xy
+        # A large fish can reach the float even if a smaller fish has the
+        # nearest center. Limit the box allowance to close, same-water fish.
+        nearest_dist = math.inf
+        approaching = False
+        previous = history[-1][1] if history else []
+        for fish in detected:
+            distance = math.hypot(fish.cx - dx0, fish.cy - dy0)
+            nearest_dist = min(nearest_dist, distance)
+            if _closing_on_float(fish, distance, ref_xy, now_b, history):
+                approaching = True
+                if distance <= ESCAPE_CHECK_RADIUS_PX and approach is None:
+                    approach = _FloatApproach(fish, now_b)
+            # A newly arrived bystander gets its own three checks, not the
+            # misses accumulated while a different fish was swimming away.
+            if distance <= ESCAPE_CHECK_RADIUS_PX and no_fish_streak and not any(
+                similar_inland_fish(fish, other) and math.hypot(fish.cx - other.cx, fish.cy - other.cy) <= 65.0
+                for other in previous
+            ):
+                no_fish_streak = 0
+            if distance > 90.0:
+                continue
+            x, y, w, h = fish.box
+            edge_dist = math.hypot(max(x - dx0, dx0 - x - w, 0), max(y - dy0, dy0 - y - h, 0))
+            if distance <= FLOAT_CONTACT_RADIUS_PX or edge_dist <= 45.0:
+                contact_xy = ref_xy
+                return False
         eff_radius = ESCAPE_STALE_RADIUS_PX if elapsed >= ESCAPE_STALE_CHECK_AFTER_S else ESCAPE_CHECK_RADIUS_PX
-        approaching = (
-            nearest_dist <= ESCAPE_APPROACHING_MAX_RADIUS_PX
-            and prev_nearest_dist is not None
-            and (prev_nearest_dist - nearest_dist) >= ESCAPE_APPROACHING_MIN_STEP_PX
-        )
-        prev_nearest_dist = nearest_dist
-        if nearest_dist <= eff_radius or approaching:
+        history.append((now_b, detected))
+        if nearest_dist <= eff_radius or approaching or approach is not None:
             fish_was_close = True
             no_fish_streak = 0
+            return False
+        if not can_retract:
             return False
         no_fish_streak += 1
         return no_fish_streak >= ESCAPE_MISS_STREAK
@@ -1407,7 +1669,7 @@ def _fish_confirmed_target(
     target_frame: Frame,
     detect_fish: FishDetectorFn,
     segment_frame: Callable[[Frame], InlandSegResult | None] | None = None,
-    detect_fish_with_water: Callable[[Frame, Frame | None], list[FishShadow]] | None = None,
+    scan_escape: PondScanFn,
     target_quality: str,
     verify_fish_before_release: bool,
     predictive_lead: bool,
@@ -1458,6 +1720,7 @@ def _fish_confirmed_target(
             return _FishAttemptOutcome("stop")
 
         school = detect_fish(cur_frame)
+        cur_frame = cur_frame.copy()  # Preserve pre-aim geometry for cancellation and cooldowns.
         ocean_side, cancel_dir = infer_cancel_hint(cur_target)
         with timed("aim"):
             aim_res: AimResult = aim_and_cast_reticle(
@@ -1534,8 +1797,7 @@ def _fish_confirmed_target(
             check_escape, reset_escape = _make_inland_escape_checker(
                 detect_fish,
                 aim_res.drop_xy,
-                segment_frame=segment_frame,
-                detect_fish_with_water=detect_fish_with_water,
+                scan_escape=scan_escape,
                 runtime=runtime,
             )
             loop_outcome = finish_cast_and_reel(
@@ -2270,8 +2532,9 @@ def _run_confirmed_school_session(
     approach_shore: bool,
     segment_frame: Callable[[Frame], InlandSegResult | None],
     plan_frame: Callable[[Frame], LineContour2DPlan],
-    detect_fish: FishDetectorFn,
-    detect_fish_with_water: Callable[[Frame, Frame | None], list[FishShadow]],
+    detect_fish: TrackingFishDetector,
+    scan_bank: BankScanFn,
+    scan_escape: PondScanFn,
     c_vision: CoastalVision,
     f_vision: FishingVision,
     detector: DialogueDetector,
@@ -2299,7 +2562,7 @@ def _run_confirmed_school_session(
     sampler: CoastalSampleCollector | None = None,
     cast_strategy_key: str = "",
 ) -> tuple[Literal["continue", "stop", "stopped", "network_disconnected", "rod_equip_failed", "overlay_blocked"], float]:
-    """Fish from the line when possible; approach at most once and only return after clearing the bank."""
+    """Share one bounded shore approach and return across the entire school."""
     cur_target, cur_frame = initial_target, initial_frame
     approach_res: _ShoreApproachResult | None = None
     next_skip_until = 0.0
@@ -2327,14 +2590,14 @@ def _run_confirmed_school_session(
             approach_res = _approach_shore_airwall(
                 runtime, adapter, cur_target, cur_frame,
                 detect_fish=detect_fish, plan_line_fn=plan_frame, target_quality=target_quality,
-                skip_zones=skip_zones, water_mask=water_mask, segment_frame=segment_frame,
+                skip_zones=skip_zones, water_mask=water_mask, segment_frame=segment_frame, scan_bank=scan_bank,
             )
             if runtime.stopped:
                 counters.stop_reason = "手动停止"
                 return ("stopped", next_skip_until)
             if counters.diagnostics is not None:
                 counters.diagnostics["shore_checks"] += 1
-                counters.diagnostics["shore_pulses"] += int(bool(approach_res.keys))
+                counters.diagnostics["shore_pulses"] += int(bool(approach_res.keys)) + int(approach_res.trim_s > 0)
                 counters.diagnostics["shore_lost"] += int(approach_res.target is None)
             if approach_res.target is None:
                 until = task_time.monotonic() + 1.2
@@ -2368,7 +2631,7 @@ def _run_confirmed_school_session(
             target_frame=cur_frame,
             detect_fish=detect_fish,
             segment_frame=segment_frame,
-            detect_fish_with_water=detect_fish_with_water,
+            scan_escape=scan_escape,
             target_quality=target_quality,
             verify_fish_before_release=verify_fish_before_release,
             predictive_lead=predictive_lead,
@@ -2538,19 +2801,23 @@ def run_inland_lake_fishing(
 
     # Cache only the current frame. A water-only pass is not a refined white-line plan.
     last_image: Frame | None = None
+    segment_crc: int | None = None
     last_seg: InlandSegResult | None = None
     last_refined = False
 
     def _segment_frame(img: Frame, *, refine: bool = True) -> InlandSegResult | None:
-        nonlocal last_image, last_seg, last_refined
+        nonlocal last_image, segment_crc, last_seg, last_refined
         if inland_seg is None:
             return None
-        if img is not last_image or (refine and not last_refined):
+        crc = _frame_crc(img)
+        if img is not last_image or crc != segment_crc or (refine and not last_refined):
             with timed("segment"):
-                last_seg = inland_seg.segment(img) if refine else inland_seg.segment(img, refine_white_line_cv=False)
+                last_seg = inland_seg.segment(img) if refine else inland_seg.segment(
+                    img, refine_white_line_cv=False, water_only=True,
+                )
             if diagnostics is not None:
                 diagnostics["segment_calls"] += 1
-            last_image, last_refined = img, refine
+            last_image, segment_crc, last_refined = img, crc, refine
         return last_seg
 
     def _segment_water_only(img: Frame) -> InlandSegResult | None:
@@ -2572,26 +2839,41 @@ def run_inland_lake_fishing(
 
     # Reuse the confirmed frame's existing detections for neighbour-aware cooldowns, never run a second inference.
     fish_frame: Frame | None = None
+    fish_crc: int | None = None
     fish_hits: list[FishShadow] = []
 
     inference = PondInference(fish_ai if inland_seg is not None else None)
 
     @timed_fn("detect")
-    def _scan_frame(img: Frame, *, refine: bool) -> tuple[InlandSegResult | None, list[FishShadow]]:
+    def _scan_frame(
+        img: Frame, *, refine: bool, tracked: Sequence[FishShadow] = (), for_escape: bool = False,
+    ) -> tuple[InlandSegResult | None, list[FishShadow]]:
         segment = _segment_frame if refine else _segment_water_only
         seg, prediction = inference.scan(img, segment)
         if prediction is not None and diagnostics is not None:
             diagnostics["parallel_scans"] += 1
-        return seg, _detect_fish_with_water(img, _water_mask(seg), prediction=prediction)
+        return seg, _detect_fish_with_water(
+            img, _water_mask(seg), prediction=prediction, tracked=tracked, for_escape=for_escape,
+        )
 
-    def detect_fish(img: Frame) -> list[FishShadow]:
-        nonlocal fish_frame, fish_hits
-        if img is not fish_frame:
-            if img is last_image:
-                fish_hits = _detect_fish_with_water(img, _water_mask(last_seg))
+    def _scan_bank(img: Frame, expected: FishShadow) -> tuple[LineContour2DPlan, list[FishShadow]]:
+        # The first frame after stepping needs both a refined line and the
+        # projected fish. Share the result with cooldowns and aim setup.
+        nonlocal fish_frame, fish_crc, fish_hits
+        seg, fish_hits = _scan_frame(img, refine=True, tracked=(expected,))
+        fish_frame, fish_crc = img, _frame_crc(img)
+        return _plan_frame(img, seg), fish_hits
+
+    @TrackingFishDetector
+    def detect_fish(img: Frame, tracked: Sequence[FishShadow]) -> list[FishShadow]:
+        nonlocal fish_frame, fish_crc, fish_hits
+        crc = _frame_crc(img)
+        if img is not fish_frame or crc != fish_crc:
+            if img is last_image and crc == segment_crc:
+                fish_hits = _detect_fish_with_water(img, _water_mask(last_seg), tracked=tracked)
             else:
-                _, fish_hits = _scan_frame(img, refine=False)
-            fish_frame = img
+                _, fish_hits = _scan_frame(img, refine=False, tracked=tracked)
+            fish_frame, fish_crc = img, crc
         return fish_hits
 
     @timed_fn("detect")
@@ -2601,6 +2883,7 @@ def run_inland_lake_fishing(
         *,
         for_escape: bool = False,
         prediction: FishPrediction | None = None,
+        tracked: Sequence[FishShadow] = (),
     ) -> list[FishShadow]:
         if diagnostics is not None:
             diagnostics["detect_calls"] += 1
@@ -2613,6 +2896,7 @@ def run_inland_lake_fishing(
             water_mask=water_mask,
             use_inland_seg=False,
             prediction=prediction,
+            tracked=tracked,
             diagnostics=diagnostics,
         )
 
@@ -2899,7 +3183,7 @@ def run_inland_lake_fishing(
                     diagnostics["shortlisted"] += len(ready_fishes)
                 if ready_fishes:
                     patrol.straight_ticks = 0
-                    moving_frame = frame if patrol.walking else None
+                    moving_frame = frame.copy() if patrol.walking else None
                     patrol.stop_walk(adapter)
                     if diagnostics is not None:
                         diagnostics["stop_checks"] += 1
@@ -2933,9 +3217,8 @@ def run_inland_lake_fishing(
                             segment_frame=_segment_water_only,
                             plan_frame=_plan_frame,
                             detect_fish=detect_fish,
-                            detect_fish_with_water=lambda img, wm: _detect_fish_with_water(
-                                img, water_mask=wm, for_escape=True
-                            ),
+                            scan_bank=_scan_bank,
+                            scan_escape=lambda img: _scan_frame(img, refine=False, for_escape=True),
                             c_vision=c_vision,
                             f_vision=f_vision,
                             detector=detector,

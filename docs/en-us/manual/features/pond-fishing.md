@@ -16,7 +16,7 @@ Patrols automatically along a white-line soil road around home ponds or inland l
 ![Not recommended: stepping back 1 road tile creates a 1.5-tile gap](../../../images/pond-fishing/shore-gap1-en.png)
 
 - In game, the **terrain (dug pond)** grid and the **road-paving** grid are offset by **0.5 tiles**, so there is no integer 0-, 1-, or 2-tile spacing—simply pave the white-line road right against the pond edge to leave the natural **0.5-tile** grass lip.
-- Ponds on the left, right, or both sides are supported. For a nearby fish to the side with a clear path and ample casting range, the character casts from the white line. When a shore approach is needed, the character takes at most one short step toward the water per stop and checks the shadow again. Fish still out of reach are skipped instead of being chased. After fishing from that spot, the character takes at most one step back if off the white line, then resumes patrol.
+- Ponds on the left, right, or both sides are supported. Nearby fish to the side can be targeted directly from the white line if they are safely in range and the water is clear. If needed, the character steps toward the bank and checks again. A second, shorter step is allowed only on a straight stretch if the first step made progress and the same fish is still just out of reach. No extra step is taken near bends, at the water's edge, or after losing the target.
 
 ## What You Need
 
@@ -55,7 +55,7 @@ To adapt this layout for smooth automated runs, make one quick adjustment:
 
 ![1-tile sunken pond, grass land bridge divider, and standard pond](../../../images/pond-fishing/sunken-bridge-en.png)
 
-- **Shoreline Air-Wall Approach**: steps toward the water until touching the bank air-wall before casting so distant shadows stay in range, then returns to the white line after reeling in.
+- **Approaching and returning**: The character takes at most two steps toward the bank per stop, then stays put while fishing the same school. Patrol resumes directly if the character is still near the line. Otherwise the return step is sized to the measured offset. A second short return step is allowed only after a two-step approach, if the first return made progress but the line is still too far away and its direction is clear.
 - **1-Tile Sunken Ponds (A)**: supported out of the box. When casting upward over a sunken pond's edge where the bank grass occludes the reticle, the task sweeps upward automatically until the landing circle is exposed.
 - **Grass Land-Bridge Separation (B)**: verifies that the water path from the bank to the fish shadow is continuous, preventing casts across land dividers between separate ponds.
 - **Real Bobber Escape & Recast (C)**: if a fish swims away right as the cast lands, the task tracks the real floating bobber in water, reels in within a few seconds, and recasts once in place—while preserving a generous bite window when a school of small fish gathers around the bobber.

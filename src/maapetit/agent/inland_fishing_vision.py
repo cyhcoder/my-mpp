@@ -52,6 +52,8 @@ INLAND_MIN_WATER_PX: int = 2000
 INLAND_WATER_MAX_DIST_PX: float = 28.0
 INLAND_LAND_BARRIER_MAX_SPAN_PX: float = 180.0
 _BARRIER_RAY_SAMPLES: int = 32
+_BARRIER_T = 0.06 + 0.90 * np.arange(_BARRIER_RAY_SAMPLES) / (_BARRIER_RAY_SAMPLES - 1)
+_BARRIER_OFFSETS = np.arange(-2, 3)
 
 SKIP_ZONE_RADIUS_PX: float = 40.0
 SKIP_ZONE_TTL_S: float = 14.0
@@ -159,14 +161,23 @@ def _classify_water_lighting(bgr: Frame, water_mask: Frame | None) -> tuple[bool
         return (False, False)
     h, w = bgr.shape[:2]
     wm = water_mask if water_mask.shape[:2] == (h, w) else cv2.resize(water_mask, (w, h), interpolation=cv2.INTER_NEAREST)
-    # Subsample by 4x for <0.1 ms latency
-    sub_mask = wm[::4, ::4] > 0
-    if int(np.count_nonzero(sub_mask)) < 120:
+    # Nearest-neighbour decimation is exactly [::4, ::4] on normalized
+    # captures. Retain the same sampling origin for odd-sized crops.
+    if h % 4 == 0 and w % 4 == 0 and h and w:
+        size = (w // 4, h // 4)
+        sub_mask = cv2.resize(wm, size, interpolation=cv2.INTER_NEAREST)
+        pixels = cv2.resize(bgr, size, interpolation=cv2.INTER_NEAREST)
+    else:
+        sub_mask, pixels = wm[::4, ::4], bgr[::4, ::4]
+    if sub_mask.dtype != np.uint8:
+        sub_mask = (sub_mask > 0).astype(np.uint8)
+    count = cv2.countNonZero(sub_mask)
+    if count < 120:
         return (False, False)
-    pix = bgr[::4, ::4][sub_mask]
-    mean_b = float(pix[:, 0].mean())
-    mean_g = float(pix[:, 1].mean())
-    mean_r = float(pix[:, 2].mean())
+    # Divide exact channel sums instead of multiplying by a rounded reciprocal
+    # (cv2.mean can turn the night boundary of 88 into 87.99999999999999).
+    b, g, r, _ = cv2.sumElems(cv2.bitwise_and(pixels, pixels, mask=sub_mask))
+    mean_b, mean_g, mean_r = b / count, g / count, r / count
     is_warm_sunset = mean_b < mean_g * 0.78 and mean_b < 72.0 and mean_g >= 30.0
     is_dim_night = max(mean_b, mean_g, mean_r) < 88.0
     return (is_warm_sunset, is_dim_night)
@@ -229,6 +240,7 @@ def detect_inland_fish_shadows(
     water_mask: Frame | None = None,
     use_inland_seg: bool = True,
     prediction: FishPrediction | None = None,
+    tracked: Sequence[FishShadow] = (),
     diagnostics: Counter[str] | None = None,
 ) -> list[FishShadow]:
     """Detect fish shadows and gold-rimmed fish on an inland lake (using `inland_seg` water mask if present)."""
@@ -251,14 +263,14 @@ def detect_inland_fish_shadows(
         water_mask=eff_water,
     )
     eff_max_y = int(bgr.shape[0]) if max_y is None else int(max_y)
-    # Keep weak edge candidates from the same inference, not a second full-frame
-    # scan. Unlike normal detections they must actually be on segmented water.
-    edge_rescue = eff_water is not None and conf_fish == INLAND_AI_CONF_FISH
+    # Reuse weak proposals from this inference. Away from the frame edges
+    # they may only continue a known, similarly sized fish on actual water.
+    rescue = eff_water is not None and conf_fish == INLAND_AI_CONF_FISH
 
     def detect(img: Frame) -> list[FishDetection]:
         hits = fish_ai.detect(
             img,
-            conf_fish=INLAND_AI_EDGE_CONF_FISH if edge_rescue else conf_fish,
+            conf_fish=INLAND_AI_EDGE_CONF_FISH if rescue else conf_fish,
             conf_gold=conf_gold,
             prediction=prediction if img is bgr else None,
             class_thresholds_before_nms=True,
@@ -272,11 +284,17 @@ def detect_inland_fish_shadows(
             pier_mask=None,
             player_xy=player_xy,
         )
-        if not edge_rescue or eff_water is None:
+        if not rescue or eff_water is None:
             return hits
         return [
             d for d in hits if d.is_gold or d.confidence >= conf_fish
-            or (at_inland_frame_edge(d.cx, d.cy) and eff_water[int(d.cy), int(d.cx)] > 0)
+            or (eff_water[int(d.cy), int(d.cx)] > 0 and (
+                at_inland_frame_edge(d.cx, d.cy) or any(
+                    not prev.is_gold and prev.area_px * 0.5 <= d.area_px <= prev.area_px * 2.0
+                    and math.hypot(prev.cx - d.cx, prev.cy - d.cy) <= 45.0
+                    for prev in tracked
+                )
+            ))
         ]
 
     ai_hits = detect(bgr)
@@ -428,17 +446,15 @@ def is_fish_separated_by_land_barrier(
     if total_dist < 60.0:
         return False
 
-    samples: list[bool] = []
-    for i in range(_BARRIER_RAY_SAMPLES):
-        t = 0.06 + (0.90 * i / max(1, _BARRIER_RAY_SAMPLES - 1))
-        sx = int(round((px + (fx - px) * t) * w / 1280.0))
-        sy = int(round((py + (fy - py) * t) * h / 720.0))
-        x0, x1 = max(0, sx - 2), min(w, sx + 3)
-        y0, y1 = max(0, sy - 2), min(h, sy + 3)
-        if x1 <= x0 or y1 <= y0:
-            samples.append(False)
-            continue
-        samples.append(bool(np.any(water_mask[y0:y1, x0:x1] > 0)))
+    # Gather all 32 five-pixel neighbourhoods at once. Clipping only
+    # duplicates edge samples within a patch, which does not affect any().
+    sx = np.rint((px + (fx - px) * _BARRIER_T) * w / 1280.0).astype(np.intp)
+    sy = np.rint((py + (fy - py) * _BARRIER_T) * h / 720.0).astype(np.intp)
+    valid = (sx >= -2) & (sx < w + 2) & (sy >= -2) & (sy < h + 2)
+    xs = np.clip(sx[:, None] + _BARRIER_OFFSETS, 0, w - 1)
+    ys = np.clip(sy[:, None] + _BARRIER_OFFSETS, 0, h - 1)
+    patches = water_mask[ys[:, :, None], xs[:, None, :]]
+    samples = valid & (patches > 0).any(axis=(1, 2))
 
     # 1. Detect water -> land (>=3) -> water crossing (land bridge separating two ponds).
     state = 0  # 0=init_land, 1=first_water, 2=mid_land
@@ -475,7 +491,7 @@ def is_fish_separated_by_land_barrier(
         x, y = round(fx * w / 1280), round(fy * h / 720)
         return not (total_dist <= INLAND_LAND_BARRIER_MAX_SPAN_PX
                     and 0 <= x < w and 0 <= y < h and water_mask[y, x] > 0)
-    first_t = 0.06 + (0.90 * first_w_idx / max(1, _BARRIER_RAY_SAMPLES - 1))
+    first_t = float(_BARRIER_T[first_w_idx])
     land_span_px = first_t * total_dist
     if land_span_px > INLAND_LAND_BARRIER_MAX_SPAN_PX:
         return True
@@ -525,33 +541,42 @@ def detect_inland_bobber(
         return None
     h, w = bgr.shape[:2]
     wm = water_mask if water_mask.shape[:2] == (h, w) else cv2.resize(water_mask, (w, h), interpolation=cv2.INTER_NEAREST)
+    # Mask the HUD (including food/tool slots) and the player's sleeves.
     wm_roi = wm.copy()
-    wm_roi[: int(round(h * 110.0 / 720.0)), :] = 0
-    wm_roi[int(round(h * 635.0 / 720.0)) :, :] = 0
-    wm_roi[:, : int(round(w * 160.0 / 1280.0))] = 0
-    wm_roi[:, int(round(w * 1160.0 / 1280.0)) :] = 0
-    # Exclude bottom-right [Z] food & [Tab] tool HUD slots so food icons never match as a bobber.
-    wm_roi[int(round(h * 525.0 / 720.0)) :, int(round(w * 1005.0 / 1280.0)) :] = 0
-    # Exclude the character sprite & hands/cuffs so pinkish sleeves near the bank never match as a bobber.
-    player_excl = build_player_sprite_mask(h, w).copy()
-    pcx = int(round(float(PLAYER_TILE_CENTER_XY[0]) * w / 1280.0))
-    pcy = int(round(float(PLAYER_TILE_CENTER_XY[1]) * h / 720.0))
-    cv2.circle(player_excl, (pcx, pcy), int(round(78.0 * min(w / 1280.0, h / 720.0))), (255,), -1)
-    wm_roi[player_excl > 0] = 0
-    if int(np.count_nonzero(wm_roi)) < 1500:
+    wm_roi[:round(h * 110 / 720)] = 0
+    wm_roi[round(h * 635 / 720):] = 0
+    wm_roi[:, :round(w * 160 / 1280)] = 0
+    wm_roi[:, round(w * 1160 / 1280):] = 0
+    wm_roi[round(h * 525 / 720):, round(w * 1005 / 1280):] = 0
+    player_excl = build_player_sprite_mask(h, w)
+    pcx = round(PLAYER_TILE_CENTER_XY[0] * w / 1280)
+    pcy = round(PLAYER_TILE_CENTER_XY[1] * h / 720)
+    cv2.circle(player_excl, (pcx, pcy), round(78 * min(w / 1280, h / 720)), (255,), -1)
+    wm_roi = cv2.subtract(wm_roi, player_excl)
+    if cv2.countNonZero(wm_roi) < 1500:
         return None
 
-    # Dilate moderately so a small non-water cutout right on the bobber stays included, without reaching shore/player.
-    wm_dilated = cv2.dilate(wm_roi, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (29, 29)))
-    wm_dilated[player_excl > 0] = 0
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-    red = (
-        ((h_ch <= 15) | (h_ch >= 166))
-        & (s_ch >= 75)
-        & (v_ch >= 85)
-        & (wm_dilated > 0)
-    ).astype(np.uint8) * 255
+    # Find red first. Only dilate water around actual candidates, including the
+    # original 14px halo so a cutout in the mask cannot hide the float.
+    x, y, width, height = cv2.boundingRect(wm_roi)
+    left, top = max(0, x - 14), max(0, y - 14)
+    region = np.s_[top:y + height + 14, left:x + width + 14]
+    hsv = cv2.cvtColor(bgr[region], cv2.COLOR_BGR2HSV)
+    red = cv2.bitwise_or(
+        cv2.inRange(hsv, np.array((0, 75, 85), np.uint8), np.array((15, 255, 255), np.uint8)),
+        cv2.inRange(hsv, np.array((166, 75, 85), np.uint8), np.array((179, 255, 255), np.uint8)),
+    )
+    red = cv2.subtract(red, player_excl[region])
+    x, y, width, height = cv2.boundingRect(red)
+    if not width:
+        return None
+    rx, ry = max(0, x - 14), max(0, y - 14)
+    crop = np.s_[ry:y + height + 14, rx:x + width + 14]
+    red = red[crop]
+    water = wm_roi[region][crop]
+    if cv2.countNonZero(cv2.subtract(red, water)):
+        dilated = cv2.dilate(water, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (29, 29)))
+        red = cv2.bitwise_and(red, red, mask=dilated)
     red = cv2.morphologyEx(red, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
     num, _labels, stats, centroids = cv2.connectedComponentsWithStats(red)
 
@@ -565,7 +590,8 @@ def detect_inland_bobber(
             continue
         if max(bw, bh) / max(1.0, float(min(bw, bh))) > 2.2:
             continue
-        cx, cy = float(centroids[lbl][0]), float(centroids[lbl][1])
+        cx = float(centroids[lbl][0]) + rx + left
+        cy = float(centroids[lbl][1]) + ry + top
         ix, iy = int(round(cx)), int(round(cy))
         x0, x1 = max(0, ix - 56), min(w, ix + 57)
         y0, y1 = max(0, iy - 56), min(h, iy + 57)
@@ -586,7 +612,9 @@ def detect_inland_bobber(
             continue
         lx0, lx1 = max(0, int(cx) - 24), min(w, int(cx) + 25)
         ly0, ly1 = max(0, int(cy) - 24), min(h, int(cy) + 25)
-        white_px = int(np.count_nonzero((s_ch[ly0:ly1, lx0:lx1] <= 70) & (v_ch[ly0:ly1, lx0:lx1] >= 155)))
+        ring = cv2.cvtColor(bgr[ly0:ly1, lx0:lx1], cv2.COLOR_BGR2HSV)
+        white = cv2.inRange(ring, np.array((0, 0, 155), np.uint8), np.array((179, 70, 255), np.uint8))
+        white_px = cv2.countNonZero(white)
         if white_px < 40:
             continue
         score = min(float(area), 180.0) + min(float(white_px), 240.0) + water_ring * 120.0
