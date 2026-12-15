@@ -125,6 +125,8 @@ from maapetit.agent.inland_ai import (
     extract_soil_sandwich_white_line,
     get_inland_segmenter,
     intensity_percentile,
+    pond_road_connects,
+    pond_road_water_mask,
 )
 from maapetit.agent.inland_fishing_vision import (
     INLAND_AI_CONF_FISH,
@@ -1049,7 +1051,9 @@ def _matches_covered_track(
         return False
     slope = (tx - vx) / (ty - vy)
     foot_x = tx + (py - ty) * slope
-    if abs(slope) > 1 / 3 or abs(foot_x - px) > 40 or abs(foot_x - gap * slope - sx) > 18:
+    # A short occlusion at the sprite's edge can put the line half a tile off-center.
+    max_offset = 40 if gap > DEFAULT_LOOKAHEAD_PX else GRID_STEP_X * 0.6
+    if abs(slope) > 1 / 3 or abs(foot_x - px) > max_offset or abs(foot_x - gap * slope - sx) > 18:
         return False
 
     rear_y = py + 24
@@ -1081,28 +1085,76 @@ def _plan_pond_line(
     ai_mask = seg.white_line_mask if seg is not None and seg.white_line_px >= 600 else None
     water = seg.water_mask if seg is not None else None
 
-    def contour(mask: Frame, *, verify_gap: bool = True) -> LineContour2DPlan:
-        candidate = plan_white_line_contour_2d(frame, line_mask=mask, preferred_side_sign=preferred_side_sign)
+    def contour(
+        mask: Frame, water: Frame | None, *, verify_gap: bool = True, side: int = preferred_side_sign,
+    ) -> LineContour2DPlan:
+        candidate = plan_white_line_contour_2d(frame, line_mask=mask, preferred_side_sign=side)
         # The last HSV fallback can be the only result when the model sees nothing.
         # It must not bypass the same gap check as the soil-based fallback.
-        if (verify_gap and candidate.found and not candidate.at_dead_end and candidate.dist_to_line_px <= 90.0
-                and PLAYER_TILE_CENTER_XY[1] - candidate.seed_xy[1] > DEFAULT_LOOKAHEAD_PX
-                and not _matches_covered_track(frame, mask, water, candidate, tracking_straight=tracking_straight)):
-            return LineContour2DPlan(False, False, rear_px=candidate.rear_px, mask_px=candidate.mask_px)
+        if not verify_gap or not candidate.found or candidate.at_dead_end or candidate.dist_to_line_px > 90.0:
+            return candidate
+        px, py = PLAYER_TILE_CENTER_XY
+        sx, sy = candidate.seed_xy
+        gap = py - sy
+        if gap > DEFAULT_LOOKAHEAD_PX:
+            if not _matches_covered_track(frame, mask, water, candidate, tracking_straight=tracking_straight):
+                return LineContour2DPlan(False, False, rear_px=candidate.rear_px, mask_px=candidate.mask_px)
+        elif (gap >= 1.5 * GRID_STEP_Y and water is not None and water.shape == mask.shape
+              and py <= water.shape[0] and px < water.shape[1]):
+            # A visible water crossing cannot be explained by the avatar.
+            ys = np.arange(round(sy), py)
+            xs = np.rint(np.linspace(sx, px, len(ys))).astype(np.intp)
+            if np.count_nonzero(water[ys, xs]) >= GRID_STEP_Y / 4:
+                return LineContour2DPlan(False, False, rear_px=candidate.rear_px, mask_px=candidate.mask_px)
         return candidate
 
     # A partial neural ribbon can report a long reach just from the hidden
     # span under the player. Check that a tile is actually visible ahead.
     if seg is None:
-        plan = contour(detect_route_line(frame))
+        plan = contour(detect_route_line(frame), water)
     else:
-        plan = contour(ai_mask, verify_gap=False) if ai_mask is not None else None
-    if plan is not None and plan.found and not plan.at_dead_end and plan.dist_to_line_px <= 90.0:
-        if ai_mask is None or abs(plan.bearing_deg) > 30.0 or math.dist(plan.seed_xy, plan.preview_xy) >= GRID_STEP_Y:
-            return plan
+        plan = contour(ai_mask, water, verify_gap=False) if ai_mask is not None else None
+    near = (plan is not None and plan.found and not plan.at_dead_end and plan.dist_to_line_px <= 90.0
+            and (ai_mask is None or abs(plan.bearing_deg) > 30.0
+                 or math.dist(plan.seed_xy, plan.preview_xy) >= GRID_STEP_Y))
+    if near and plan is not None and abs(plan.bearing_deg) <= 55:
+        return plan
 
-    def nearby_route(mask: Frame) -> LineContour2DPlan | None:
-        candidate = contour(mask)
+    def nearby_route(
+        mask: Frame, water: Frame | None, *, soil_verified: bool = False, side: int = preferred_side_sign,
+    ) -> LineContour2DPlan | None:
+        candidate = contour(mask, water, side=side)
+        px, py = PLAYER_TILE_CENTER_XY
+        sx, sy = candidate.seed_xy
+        # The forward contour penalizes seeds beside the boots. On a long lateral
+        # bend, measure from the feet instead, but never attach across water.
+        if soil_verified and candidate.dist_to_line_px > 90.0:
+            gap = math.dist((px, py), (sx, sy))
+            lateral = candidate.preview_xy[0] - sx
+            if (gap > 90.0 or candidate.reach_px < DEFAULT_LOOKAHEAD_PX
+                    or abs(lateral) < GRID_STEP_X / 2 or (sx - px) * lateral <= 0
+                    or candidate.bearing_deg * lateral <= 0
+                    or water is None or water.shape != mask.shape
+                    or py >= mask.shape[0] or px >= mask.shape[1]):
+                return None
+            samples = math.ceil(gap) + 1
+            xs = np.rint(np.linspace(px, sx, samples)).astype(np.intp)
+            ys = np.rint(np.linspace(py, sy, samples)).astype(np.intp)
+            if np.any(water[ys, xs]):
+                return None
+            candidate = replace(candidate, dist_to_line_px=gap)
+        if (candidate.found and not candidate.at_dead_end and candidate.rear_px >= 900
+                and abs(sx - px) <= 65 and sy >= py - GRID_STEP_Y
+                and math.dist(candidate.seed_xy, candidate.preview_xy) < GRID_STEP_Y):
+            # The rear stripe can peek out beside a boot and win the nearest-seed
+            # search. Re-solve without that stub, but verify against the original pixels.
+            front = mask.copy()
+            front[py - GRID_STEP_Y * 3 // 2:py + 24, px - GRID_STEP_X:px + GRID_STEP_X] = 0
+            ahead = contour(front, water, side=side)
+            if (ahead.found and not ahead.at_dead_end and GRID_STEP_Y <= py - ahead.seed_xy[1] <= DEFAULT_LOOKAHEAD_PX
+                    and ahead.reach_px >= 3 * GRID_STEP_Y
+                    and _matches_covered_track(frame, mask, water, ahead, tracking_straight=tracking_straight)):
+                candidate = ahead
         # reach_px credits the hidden span under the player. Require a visible tile as well,
         # so a short reflection beyond the end or a distant parallel track cannot restart patrol.
         if (not candidate.found or candidate.at_dead_end
@@ -1111,8 +1163,32 @@ def _plan_pond_line(
             return None
         return candidate
 
-    # Try the smaller, soil-verified image before a full-frame HSV pass.
-    recovered = nearby_route(extract_soil_sandwich_white_line(frame, water_mask=water))
+    # A partial side arm can point backwards even when its seed is close.
+    # Resolve conflicting road evidence before committing to a pivot.
+    if water is not None and (road_water := pond_road_water_mask(frame, water)) is not None:
+        stripe = extract_soil_sandwich_white_line(frame, water_mask=road_water)
+        dry = cv2.subtract(stripe, water)
+        recovered = nearby_route(dry, road_water, soil_verified=True)
+        if recovered is not None and recovered.reach_px >= DEFAULT_LOOKAHEAD_PX:
+            # At startup the sprite can split a transverse road into two arms.
+            # Prefer the one running forward, but never override a locked turn.
+            if not preferred_side_sign and recovered.preview_xy[1] >= PLAYER_TILE_CENTER_XY[1]:
+                opposite = -1 if recovered.bearing_deg > 0 else 1
+                other = nearby_route(dry, road_water, soil_verified=True, side=opposite)
+                if (other is not None and other.reach_px >= DEFAULT_LOOKAHEAD_PX
+                        and other.bearing_deg * opposite > 0
+                        and other.preview_xy[1] < PLAYER_TILE_CENTER_XY[1] - GRID_STEP_Y / 2):
+                    return other
+            return recovered
+    # A short stripe ending behind us is weak evidence of a turn. Only a
+    # longer, independently verified forward track can overrule it.
+    if near and plan is not None and (
+        plan.reach_px >= DEFAULT_LOOKAHEAD_PX or plan.preview_xy[1] < PLAYER_TILE_CENTER_XY[1]
+    ):
+        return plan
+    recovered = nearby_route(extract_soil_sandwich_white_line(frame, water_mask=water), water, soil_verified=True)
+    if near and (recovered is None or recovered.reach_px < DEFAULT_LOOKAHEAD_PX or abs(recovered.bearing_deg) > 55):
+        return plan
     if recovered is not None:
         return recovered
     if seg is None and plan is not None:
@@ -1120,7 +1196,7 @@ def _plan_pond_line(
     visible = detect_route_line(frame)
     if water is not None and water.shape == visible.shape:
         visible = cv2.subtract(visible, water)
-    return contour(visible) if plan is None else nearby_route(visible) or plan
+    return contour(visible, water) if plan is None else nearby_route(visible, water) or plan
 
 
 def _normalize_route_end_mode(raw: object) -> RouteEndMode:
@@ -1650,6 +1726,13 @@ class _ContinuousLinePatrol:
                     and self.last_bearing_deg * bearing < 0 and abs(bearing) < 30):
                 bearing = 0.0  # A one-frame rear stub inside a bend.
         need_pivot, yaw_dx = white_line_steer_step(bearing, self.last_bearing_deg)
+        if need_pivot and was_straight and align_camera:
+            # Confirm a sudden side arm from rest before turning away from a long straight.
+            self.stop_walk(adapter)
+            self.straight_ticks = 0
+            self.sync_sprint(runtime, adapter, frame, now, want=False)
+            runtime.sleep(0.06)
+            return ("rechecking", 0.0)
         self.last_bearing_deg = plan.bearing_deg
         if need_pivot:
             if not align_camera:
@@ -4219,6 +4302,7 @@ def run_inland_lake_fishing(
         water_rechecked = False
         recheck_since: float | None = None
         fast_recheck_until = 0.0
+        recovery_trace: deque[str] = deque(maxlen=31)
         while not runtime.stopped:
             if max_grid_steps > 0 and patrol.grid_steps >= max_grid_steps:
                 completed = True
@@ -4401,7 +4485,14 @@ def run_inland_lake_fishing(
                 previous = guide.phase
                 with timed("pond_guide"):
                     bank = shoreline(water_mask)
-                    decision = guide.observe(plan, task_time.monotonic(), walking=patrol.walking, bank=bank)
+                    connected = (
+                        guide.searching and guide.reason == "parallel" and not guide.shore_step
+                        and plan.found and bank is not None and not patrol.walking
+                        and pond_road_connects(frame, water_mask, plan.seed_xy[0])
+                    )
+                    decision = guide.observe(
+                        plan, task_time.monotonic(), walking=patrol.walking, bank=bank, road_connected=connected,
+                    )
                     if guide.route and not guide.searching and guide.phase != Phase.RETURN:
                         try:
                             route = guide.route
@@ -4424,12 +4515,35 @@ def run_inland_lake_fishing(
                     recovery.event(runtime, rod, 4, Action.LOCATE)
                 if guide.phase != previous:
                     if guide.phase == Phase.UNCERTAIN and guide.ticks <= 1:
-                        runtime.log(f"[鱼塘恢复] 停步复核白线（{guide.reason}）。", detail=True)
+                        runtime.log(
+                            f"[鱼塘恢复] 停步复核白线（{guide.reason}）。"
+                            f"上次转向 {patrol.last_bearing_deg:.1f}°，本帧方向 {plan.bearing_deg:.1f}°，"
+                            f"前向 {plan.reach_px:.0f}px，脚后 {plan.rear_px}，掩膜 {plan.mask_px}，"
+                            f"分割白线 {seg_res.white_line_px if seg_res is not None else 'n/a'}。",
+                            detail=True,
+                        )
                     elif guide.phase == Phase.SEARCH and guide.ticks == 6:
                         runtime.log("[鱼塘恢复] 开始有限搜索。", detail=True)
                     elif previous == Phase.VERIFY and not guide.searching:
                         runtime.log(f"[鱼塘恢复] 已通过低速验证（{guide.strategy}）。", detail=True)
+                        # The frame that completed verification ran segmentation only.
+                        # Check it before walking past the school; confirmation still uses a fresh frame.
+                        if not (plan.at_dead_end or rechecking_line or progress.needs_travel):
+                            detected = _detect_fish_with_water(frame, water_mask)
+                            if runtime.stopped or adapter.generation != patrol_generation:
+                                continue
                 if guide.searching:
+                    # Keep the failed episode, not a frame-by-frame log of normal patrol.
+                    if guide.ticks == 1:
+                        recovery_trace.clear()
+                    action = decision.pulse or (str(decision.yaw) if decision.yaw else "")
+                    if not action:
+                        action = "pitch" if decision.pitch else "hold" if decision.hold else "verify"
+                    bank_gap = round(bank.side * bank.gap) if bank else "-"
+                    recovery_trace.append(
+                        f"{guide.ticks}:{int(plan.found)}/{plan.bearing_deg:.0f}/{plan.dist_to_line_px:.0f}/"
+                        f"{plan.reach_px:.0f}/{bank_gap}/{int(connected)}/{guide.turn_sign}/{action}"
+                    )
                     detected = []
                     fast_recheck_until = 0.0
                     if decision.hold and guide.phase != Phase.FAILED:
@@ -4701,7 +4815,13 @@ def run_inland_lake_fishing(
                     guide.begin(task_time.monotonic(), "spin")
                     skip_zones.clear()
                     continue
-                counters.stop_reason = "丢失白线"
+                if guide and recovery_trace:
+                    runtime.log(
+                        f"[鱼塘回线轨迹] {guide.reason} 帧:检出/方向/偏移/前向/有向岸距/同路/锁向/决策 "
+                        + " ".join(recovery_trace), detail=True,
+                    )
+                visible_line = plan.found and not plan.at_dead_end
+                counters.stop_reason = "白线可见但回线未通过验证" if visible_line else "丢失白线"
                 counters.telemetry_stop_reason = "line_lost"
                 sampler.submit(
                     frame,
@@ -4709,10 +4829,16 @@ def run_inland_lake_fishing(
                     meta={"frame_kind": "patrol", "grid_steps": patrol.grid_steps, "seg_backend": seg_backend},
                     priority=True,
                 )
-                runtime.log(
-                    f"看不到脚下的白线，鱼塘自动钓鱼停止（共钓获 {counters.catches} 条）。"
-                    "请检查白线是否连续、有没有被物件挡住。"
-                )
+                if visible_line:
+                    runtime.log(
+                        f"白线可见，但未能确认安全回线，鱼塘自动钓鱼停止（共钓获 {counters.catches} 条）。"
+                        "请站回白线上，沿白线方向再启动。"
+                    )
+                else:
+                    runtime.log(
+                        f"看不到脚下的白线，鱼塘自动钓鱼停止（共钓获 {counters.catches} 条）。"
+                        "请检查白线是否连续、有没有被物件挡住。"
+                    )
                 return InlandLakeFishingResult(
                     False, counters.catches, counters.casts, counters.eats, patrol.grid_steps, "line_lost"
                 )

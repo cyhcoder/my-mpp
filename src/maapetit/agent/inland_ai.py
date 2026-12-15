@@ -24,7 +24,7 @@ from maapetit.agent.coastal_ai import _OnnxNet, _get_model, _infer_net, _load_on
 from maapetit.agent.daily.runtime import RESOURCE
 from maapetit.agent.img_types import Frame, MaskBool
 from maapetit.agent.ort_ctypes import OrtCtypesSession
-from maapetit.agent.tree_chopping_vision import build_player_sprite_mask
+from maapetit.agent.tree_chopping_vision import PLAYER_TILE_CENTER_XY, build_player_sprite_mask
 
 INLAND_SEG_MODEL_PATH = RESOURCE / "model" / "inland" / "inland_seg.onnx"
 _INLAND_SEG_INPUT_W = 480
@@ -209,6 +209,56 @@ def extract_soil_guided_white_line(
         min_halo_soil_ratio=0.30,
     )
     return cv2.resize(wl, (ow, oh), interpolation=cv2.INTER_NEAREST) if (oh, ow) != (h, w) else wl
+
+
+def pond_road_connects(bgr: Frame, water: Frame | None, stripe_x: float) -> bool:
+    """Check the strip between the boots and a nearby lane before a sideways probe."""
+    if water is None or water.shape != (720, 1280) or bgr.shape[:2] != water.shape:
+        return False
+    px, py = PLAYER_TILE_CENTER_XY
+    dx = round(stripe_x) - px
+    if not 80 <= abs(dx) <= 125:
+        return False
+    left, right = sorted((px, px + dx))
+    if np.any(water[py - 12:py + 52, left:right + 1]):
+        return False
+    # Sample below the boots and stop short of the paint. A grass or snow
+    # seam in even one column can separate two different roads.
+    start, end = (left, right - 18) if dx > 0 else (left + 18, right)
+    strip = bgr[py + 22:py + 52, start:end]
+    soil = _warm_soil_mask(strip)
+    return bool(np.all(np.count_nonzero(soil, axis=0) >= strip.shape[0] * 0.7))
+
+
+def _warm_soil_mask(bgr: Frame) -> Frame:
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    return cv2.inRange(lab, np.array([35, 129, 108], np.uint8), np.array([155, 170, 168], np.uint8))
+
+
+def pond_road_water_mask(bgr: Frame, water: Frame) -> Frame | None:
+    """Return an alternate road-shoulder mask only for a local soil/water conflict."""
+    if water.shape != bgr.shape[:2] or not water.size:
+        return None
+    size = (_SOIL_CV_W, _SOIL_CV_H)
+    small = cv2.resize(water, size, interpolation=cv2.INTER_NEAREST)
+    # Roughly a tile on either side of the avatar at the soil detector's scale.
+    feet = np.s_[120:192, 190:290]
+    if cv2.countNonZero(small[feet]) < 450:
+        return None
+
+    # Blue snow can make a shaded brown road look like water to the model.
+    # Require a dense patch of warm, dark pixels outside the avatar, not just
+    # a few mislabelled pixels at the bank or the colour of the outfit.
+    soil = _warm_soil_mask(cv2.resize(bgr, size, interpolation=cv2.INTER_AREA))
+    conflict = cv2.bitwise_and(soil, small)
+    core = (cv2.blur(conflict, (11, 11)) >= 180).astype(np.uint8) * 255
+    sprite = build_player_sprite_mask(_SOIL_CV_H, _SOIL_CV_W)
+    if np.count_nonzero((core[feet] > 0) & (sprite[feet] == 0)) < 180:
+        return None
+    # Restore the margin needed to sample both shoulders. The caller must
+    # still exclude the original water pixels from the actual stripe.
+    margin = cv2.dilate(core, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
+    return cv2.subtract(water, cv2.resize(margin, (water.shape[1], water.shape[0]), interpolation=cv2.INTER_NEAREST))
 
 
 def extract_soil_sandwich_white_line(

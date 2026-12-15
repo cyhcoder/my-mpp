@@ -12,6 +12,10 @@ from maapetit.agent.navigation.line_contour import LineContour2DPlan
 from maapetit.agent.tree_chopping_vision import PLAYER_TILE_CENTER_XY
 
 
+_SEARCH_YAW_LIMIT = 1800
+_CORNER_YAW_STEP = 230
+
+
 class Phase(StrEnum):
     LOCALIZING = "定位"
     PATROL = "巡逻"
@@ -74,7 +78,9 @@ class PatrolGuide:
         self.recovery_s = 0.0
         self.turn_sign = 0
         self.yaw_cost = 0
-        self.arm = 0
+        self.arm_bearing = 0.0
+        self._return_turn_until = 0.0
+        self._road_sample: tuple[float, float, float] | None = None
         self.reference: Bank | None = None
         self.checkpoint: Observation | None = None
         self.approach: tuple[str, ...] = ()
@@ -104,7 +110,9 @@ class PatrolGuide:
         self.return_trial = None
         self.near_end = False
         self.end_votes = 0
-        self.arm = 0
+        self.arm_bearing = 0.0
+        self._road_sample = None
+        self._return_turn_until = 0.0
         self.candidate = None
         self.consistent = self.trial = self.turn_sign = 0
         self.stable_since = None
@@ -117,6 +125,8 @@ class PatrolGuide:
 
     def preferred_side(self, now: float) -> int:
         if self.searching:
+            if self.reason == "return" and now >= self._return_turn_until:
+                return 0
             return self.turn_sign
         last = self.recent(now)
         if not last or now - last.time > 0.4 or len(self.history) < 2:
@@ -148,6 +158,9 @@ class PatrolGuide:
         if self.searching:
             return
         last = self.recent(now)
+        self._return_turn_until = 0.0
+        self._road_sample = None
+        self.turn_sign = 0
         # A cast can rotate the camera. The old tangent must not choose a turn after it.
         if reason != "return" and last and abs(last.preview) >= 20 and now - last.time < 0.6:
             self.turn_sign = 1 if last.preview > 0 else -1
@@ -166,7 +179,7 @@ class PatrolGuide:
                              and abs(self.checkpoint.preview) < 30)
         self.shore_step = self.reversed = False
         self.last_bank = None
-        self.arm = 0
+        self.arm_bearing = 0.0
         if self.route:
             if now - self._previous_success < 10:
                 self.route.relapse()
@@ -208,11 +221,13 @@ class PatrolGuide:
         return self.started is not None and (
             now - self.started >= 30 or self.streak > 3
             or (len(self.events) == 8 and now - self.events[0] < 60)
-            or self.ticks >= (18 if self.reason in ("parallel", "spin") else 30) or self.yaw_cost > 1800
+            or self.ticks >= (18 if self.reason in ("parallel", "spin") else 30)
+            or self.yaw_cost > _SEARCH_YAW_LIMIT + _CORNER_YAW_STEP
         )
 
     def observe(
         self, plan: LineContour2DPlan, now: float, *, walking: bool, bank: Bank | None = None,
+        road_connected: bool = False,
     ) -> Decision:
         last = self.recent(now)
         obs = Observation(now, plan.bearing_deg, plan.preview_bearing_deg, plan.dist_to_line_px,
@@ -250,7 +265,7 @@ class PatrolGuide:
             ):
                 self.begin(now, "abrupt_end")
         if self.searching:
-            result = self._recover(plan, obs, parallel, walking=walking)
+            result = self._recover(plan, obs, parallel, walking=walking, road_connected=road_connected)
             if self.searching:
                 return result
         if walking and plan.found and not plan.at_dead_end:
@@ -285,7 +300,37 @@ class PatrolGuide:
         self.history.clear()
         return Decision()
 
-    def _recover(self, plan: LineContour2DPlan, obs: Observation, parallel: bool, *, walking: bool) -> Decision:
+    def _same_road_probe(
+        self, plan: LineContour2DPlan, obs: Observation, bank: Bank, prior: tuple[float, float, float] | None,
+    ) -> bool:
+        # Before learning a bank, require two stationary views of the same
+        # nearby stripe, with a continuous road and space before the water.
+        dx = plan.seed_xy[0] - PLAYER_TILE_CENTER_XY[0]
+        if (self.turn_sign not in (0, bank.side) or obs.reach < 250 or plan.mask_px < 1500 or obs.rear < 900
+                or bank.gap < 160 or abs(bank.slope) >= 0.25 or not 80 <= dx * bank.side <= 125
+                or not 65 <= bank.gap - abs(dx) <= 150):
+            return False
+        self._road_sample = obs.time, dx, bank.gap
+        if prior is None:
+            return False
+        then, old_dx, old_gap = prior
+        return 0 < obs.time - then <= 0.6 and abs(old_dx - dx) <= 12 and abs(old_gap - bank.gap) < 12
+
+    def _probe_progress(self, plan: LineContour2DPlan, obs: Observation) -> bool:
+        # The contour offset includes a vertical penalty. A small sideways
+        # correction can succeed without bringing that score below 95 px.
+        if not self.shore_step or not self._road_sample or not obs.bank or obs.offset > 110:
+            return False
+        then, old_dx, old_gap = self._road_sample
+        dx = plan.seed_xy[0] - PLAYER_TILE_CENTER_XY[0]
+        progress = abs(old_dx) - abs(dx)
+        bank_progress = old_gap - obs.bank.gap
+        return (0 < obs.time - then <= 2.0 and old_dx * obs.bank.side > 0 and 0 < dx * obs.bank.side <= 90
+                and progress >= 12 and bank_progress >= 12 and abs(progress - bank_progress) <= 12)
+
+    def _recover(
+        self, plan: LineContour2DPlan, obs: Observation, parallel: bool, *, walking: bool, road_connected: bool,
+    ) -> Decision:
         assert self.started is not None
         if self.expired(obs.time):
             self._record(obs.time, False)
@@ -297,14 +342,34 @@ class PatrolGuide:
         # Only a repeated lateral arm authorizes a real pivot.  A single stub
         # behind the feet can be either an overshot bend or another road.
         sign = 1 if obs.bearing > 0 else -1
+        if self.reason == "return" and self.turn_sign and obs.time >= self._return_turn_until:
+            self.turn_sign = 0
+            self.arm_bearing = 0.0
+        # After a cast the corner may narrow below the pivot angle while the
+        # stripe is still outside walking tolerance. Finish on live evidence.
+        trim = (
+            self.reason == "return" and self.turn_sign == sign and 25 < abs(obs.bearing) <= 55
+            and 95 < obs.offset <= 135 and obs.preview * sign > 0 and obs.reach >= 130
+            and 0 < (plan.seed_xy[0] - PLAYER_TILE_CENTER_XY[0]) * sign <= 90
+            and abs(plan.seed_xy[1] - PLAYER_TILE_CENTER_XY[1]) <= 40
+        )
         arm = (plan.found and not plan.at_dead_end and not parallel and plan.mask_px >= 600
-               and 55 < abs(obs.bearing) <= 98 and obs.reach >= 110 and obs.offset <= 225
+               and (55 < abs(obs.bearing) <= 98 or trim) and obs.reach >= 110 and obs.offset <= 225
                and same_side and self.reason not in ("spin", "parallel")
                and (not self.turn_sign or sign == self.turn_sign))
-        confirmed_arm = arm and self.arm == sign
-        self.arm = sign if arm else 0
+        confirmed_arm = arm and self.arm_bearing * obs.bearing > 0
+        # Blind sweeps can spend most of the yaw budget before a real corner appears.
+        # Allow one final stationary correction only if the last turn visibly helped.
+        finishing_turn = (
+            confirmed_arm and self.strategy == "corner" and self.yaw_cost <= _SEARCH_YAW_LIMIT
+            and self.ticks <= 26  # Leave four frames for stationary and walking verification.
+            and abs(obs.bearing) <= 68 and abs(self.arm_bearing) - abs(obs.bearing) >= 4
+            and obs.offset <= 75 and obs.reach >= 200 and obs.preview * obs.bearing > 0
+        )
+        self.arm_bearing = obs.bearing if arm else 0.0
         usable = (
-            plan.found and not plan.at_dead_end and not parallel and obs.offset <= 95
+            plan.found and not plan.at_dead_end and not parallel
+            and (obs.offset <= 95 or self._probe_progress(plan, obs))
             and obs.reach >= 130 and plan.mask_px >= 600 and abs(obs.bearing) <= 55
             and same_side and (not self.turn_sign or obs.bearing * self.turn_sign > -22)
         )
@@ -366,10 +431,15 @@ class PatrolGuide:
         self.consistent = self.trial = 0
         self.candidate = None
         self.phase = Phase.UNCERTAIN if self.ticks <= 5 else Phase.SEARCH
-        if self.align_camera and confirmed_arm and self.yaw_cost + 230 <= 1800:
+        turn_step = _CORNER_YAW_STEP // 2 if trim else _CORNER_YAW_STEP
+        if (self.align_camera and confirmed_arm
+                and (self.yaw_cost + turn_step <= _SEARCH_YAW_LIMIT or finishing_turn)):
             self._use("corner", obs.time)
-            self.yaw_cost += 230
-            return Decision(hold=True, yaw=sign * 230)
+            if self.reason == "return":
+                self.turn_sign = sign
+                self._return_turn_until = obs.time + 1.2
+            self.yaw_cost += turn_step
+            return Decision(hold=True, yaw=sign * turn_step)
         previous, self.last_bank = self.last_bank, bank
         first_probe = {"shore": 4, "scan": 10, "stationary": 8}.get(self.preferred, 5)
         # A distant parallel line is not a target unless an independent bank
@@ -377,6 +447,14 @@ class PatrolGuide:
         visible_offset = (parallel and bank and reference and obs.reach >= 180 and plan.mask_px >= 600
                           and abs(plan.seed_xy[0] - PLAYER_TILE_CENTER_XY[0]
                                   - bank.side * (bank.gap - reference.gap)) <= 45)
+        if not self.shore_step:
+            prior, self._road_sample = self._road_sample, None
+            if (self.reason == "parallel" and parallel and road_connected and not walking
+                    and not plan.at_dead_end and bank and same_side and (reference is None or visible_offset)
+                    and self._same_road_probe(plan, obs, bank, prior) and first_probe <= self.ticks <= 14):
+                self.shore_step = True
+                self._use("shore", obs.time)
+                return Decision(hold=True, pulse="right" if bank.side > 0 else "left")
         if ((not plan.found or visible_offset) and not plan.at_dead_end and reference and bank and same_side
                 and previous and previous.side == bank.side and abs(previous.gap - bank.gap) < 12
                 and abs(bank.slope) < 0.25 and not self.shore_step and not self.turn_sign
@@ -395,12 +473,13 @@ class PatrolGuide:
             return Decision(hold=True, pulse="backward")
         # Do not rotate onto a parallel road, or add rotation after a failed U-turn.
         if (self.align_camera and self.reason not in ("parallel", "spin") and not parallel
-                and not arm and not self.shore_step):
+                and not arm and not self.shore_step
+                and not (self.reason == "return" and self.turn_sign)):
             sign = self.turn_sign or 1
             first_scan = {"scan": 5, "stationary": 8, "shore": 8}.get(self.preferred, 6)
             yaw = {first_scan: 100, first_scan + 2: -200, first_scan + 4: 100,
                    18: 190, 22: -380, 26: 190}.get(self.ticks, 0) * sign
-            if yaw and self.yaw_cost + abs(yaw) <= 1800:
+            if yaw and self.yaw_cost + abs(yaw) <= _SEARCH_YAW_LIMIT:
                 self._use("scan", obs.time)
                 self.yaw_cost += abs(yaw)
                 return Decision(hold=True, yaw=yaw)

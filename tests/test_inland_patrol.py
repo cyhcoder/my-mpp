@@ -88,6 +88,312 @@ def test_extended_sprite_gap_needs_the_same_dry_track(scene, model_has_rear):
     assert not plan.found or plan.at_dead_end
 
 
+def _snow_lane(rear_y):
+    import numpy as np
+
+    # Snow and stripe have nearly the same colour. At the right edge of the
+    # avatar a little more paint appears as the walking animation changes.
+    frame = np.full((720, 1280, 3), (234, 187, 148), np.uint8)
+    frame[:, 617:744] = (104, 78, 88)
+    frame[:, 671:689] = (234, 188, 150)
+    frame[305:rear_y, 605:691] = (110, 88, 130)
+    frame[rear_y:457, 605:678] = (110, 88, 130)
+    return frame
+
+
+def test_snow_lane_does_not_lose_forward_line_to_short_tail_after_one_step():
+    from types import SimpleNamespace
+    import numpy as np
+
+    world = straight()
+    clear, moving = _snow_lane(390), _snow_lane(363)
+    empty = np.zeros(clear.shape[:2], np.uint8)
+    seg = lake.InlandSegResult(empty, empty, 0, 0)
+    with (lake._patrol_clock(world), patch.object(lake.ilf, "game_hour_now", return_value=22.75),
+          patch.object(world, "capture", side_effect=[clear] * 4 + [moving] * 55)):
+        result = replay(world, inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: seg))
+    assert result.stop_reason == "max_steps_reached"
+    assert len(world.forward_yaws) == 1 and not world._active_key_codes
+    assert abs(world.camera_yaw_deg) < 20
+
+
+def test_snow_lane_keeps_visible_fish_on_the_first_short_tail_frame():
+    from types import SimpleNamespace
+
+    world = straight()
+    clear, moving = _snow_lane(390), _snow_lane(363)
+    seg = lake._right_bank(780)
+    aims = []
+
+    def aim(*_, **kwargs):
+        aims.append((kwargs["initial_target"].cx, kwargs["direct_first_move"]))
+        return lake.AimResult("hit_cast", world.capture(), drop_xy=(860, 410))
+
+    with (lake._patrol_clock(world), patch.object(lake.ilf, "game_hour_now", return_value=22.75),
+          patch.object(world, "capture", side_effect=[clear] * 4 + [moving] * 55)):
+        result = lake.InlandLakeFishingLoopTests()._run_world(
+            world, params={"max_grid_steps": 5, "max_catches": 1, "cast_strategy": "flick_cast"},
+            inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: seg),
+            fish_detector_fn=lambda frame: [lake._shadow(860, 410)] if frame is moving else [],
+            aim_side_effect=aim, reel_side_effect=lambda *_a, **_kw: lake.CastCaught(name="test"),
+        )
+    assert aims == [(860, True)]
+    assert result.succeeded and result.casts == result.catches == 1
+    assert not world._active_key_codes
+
+
+@pytest.mark.parametrize("block", ["end", "water", "other_lane"])
+def test_snow_lane_short_tail_cannot_reconnect_to_an_unrelated_line(block):
+    import numpy as np
+
+    frame = _snow_lane(363)
+    water = np.zeros(frame.shape[:2], np.uint8)
+    if block == "end":
+        frame[:305] = (234, 187, 148)
+    elif block == "water":
+        water[323:350, 610:740] = 255
+    else:
+        frame[:305] = np.roll(frame[:305], -65, axis=1)
+    seg = lake.InlandSegResult(np.zeros_like(water), water, 0, int(np.count_nonzero(water)))
+    plan = lake.ilf._plan_pond_line(frame, seg, 0, tracking_straight=True)
+    assert not plan.found or plan.at_dead_end
+
+
+def _snow_corner(sign, *, turning=False, crossing=False):
+    import cv2
+    import numpy as np
+
+    # Only the far end of the stripe survives segmentation on a snowy bend.
+    frame = np.full((720, 1280, 3), (234, 187, 148), np.uint8)
+    points = [(990, 705), (665, 540), (915, 36)] if turning else [(836, 719), (625, 531), (1279, 96)]
+    path = np.array(points, dtype=np.int32)
+    path[:, 0] = 640 + sign * (path[:, 0] - 640)
+    cv2.polylines(frame, [path], False, (104, 78, 88), 150)
+    cv2.polylines(frame, [path], False, (234, 188, 150), 14)
+    ai = np.zeros(frame.shape[:2], np.uint8)
+    dx, y = (170, 245) if turning else (280, 335)
+    cv2.line(ai, (640 + sign * dx, y), tuple(path[-1]), 255, 14)
+    water = np.zeros_like(ai)
+    if crossing:
+        water[418:484, 609:672] = 255
+    return frame, lake.InlandSegResult(ai, water, cv2.countNonZero(ai), cv2.countNonZero(water))
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_snow_corner_prefers_near_dry_paint_over_distant_ai_fragment(sign):
+    from maapetit.agent.inland_patrol import PatrolGuide
+
+    frame, seg = _snow_corner(sign)
+    plan = lake.ilf._plan_pond_line(frame, seg, sign)
+    assert plan.found and not plan.at_dead_end and plan.dist_to_line_px <= 90
+    assert plan.bearing_deg * sign > 55
+    guide = PatrolGuide()
+    guide.begin(0, "abrupt_end")
+    assert not guide.observe(plan, 0.2, walking=False).yaw
+    assert guide.observe(plan, 0.4, walking=False).yaw * sign > 0
+
+    # The same arm must remain attached after the camera starts turning.
+    frame, seg = _snow_corner(sign, turning=True)
+    aligned = lake.ilf._plan_pond_line(frame, seg, sign)
+    assert aligned.found and not aligned.at_dead_end and aligned.dist_to_line_px <= 90
+    assert guide.observe(aligned, 0.6, walking=False).hold
+    assert not guide.observe(aligned, 0.8, walking=False).hold
+    guide.observe(aligned, 1.0, walking=True)
+    guide.observe(aligned, 1.2, walking=True)
+    assert not guide.searching
+
+    frame, seg = _snow_corner(sign, crossing=True)
+    across = lake.ilf._plan_pond_line(frame, seg, sign)
+    assert not across.found or across.dist_to_line_px > 225
+
+
+def _snowy_bank_view(yaw, sign=1, *, reflection=False):
+    import cv2
+    import numpy as np
+
+    # A blue-white stripe on a wide, shaded dirt road. The segmenter sees
+    # only its far end and mislabels the dark shoulder below it as water.
+    yy, xx = np.indices((720, 1280), dtype=np.float32)
+    offset = yy - 416 + sign * (xx - 640) * 0.135
+    bgr = np.full((720, 1280, 3), (239, 191, 145), np.uint8)
+    bgr[offset < -90] = (105, 94, 25)
+    bgr[(offset >= -36) & (offset < 108)] = (86, 77, 97)
+    bgr[np.abs(offset) < 6] = (224, 174, 123)
+    water = ((offset < -90) | ((offset > 14) & (offset < 100))).astype(np.uint8) * 255
+    stripe = ((np.abs(offset) < 6) & (sign * (xx - 640) < -300)).astype(np.uint8) * 255
+    if reflection:
+        water[offset < 100] = 255
+        stripe.fill(0)
+
+    rotation = cv2.getRotationMatrix2D((0, 0), yaw, 1)[:, :2]
+    rotation[0, 1] /= 0.75
+    rotation[1, 0] *= 0.75
+    pivot = np.array([640, 450])
+    matrix = np.column_stack((rotation, pivot - rotation @ pivot))
+
+    def project(img):
+        return cv2.warpAffine(img, matrix, (1280, 720), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_REPLICATE)
+
+    frame, stripe, water = map(project, (bgr, stripe, water))
+    frame[310:461, 610:670] = (101, 68, 101)
+    return frame, lake.InlandSegResult(stripe, water, cv2.countNonZero(stripe), cv2.countNonZero(water))
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("angle", [0, 56])
+def test_snow_bank_keeps_both_sideways_and_forward_line_without_changing_fishing_water(sign, angle):
+    import numpy as np
+
+    frame, seg = _snowy_bank_view(angle * sign, sign)
+    water_before = seg.water_mask.copy()
+    plan = lake.ilf._plan_pond_line(frame, seg, sign)
+    assert plan.found and not plan.at_dead_end and plan.dist_to_line_px <= 90
+    assert plan.reach_px >= 180
+    assert 0 < sign * plan.bearing_deg < (85 if angle == 0 else 30)
+    np.testing.assert_array_equal(seg.water_mask, water_before)
+
+
+def test_snow_bank_short_rear_fragment_does_not_turn_away_from_a_long_forward_line():
+    import cv2
+    import numpy as np
+
+    frame = straight().capture()
+    stripe = np.zeros(frame.shape[:2], np.uint8)
+    cv2.line(stripe, (670, 412), (695, 465), 255, 16)
+    seg = lake.InlandSegResult(stripe, np.zeros_like(stripe), cv2.countNonZero(stripe), 0)
+    plan = lake.ilf._plan_pond_line(frame, seg, 0)
+    assert plan.found and not plan.at_dead_end and plan.reach_px > 300
+    assert abs(plan.bearing_deg) < 5
+
+
+def test_snow_bank_never_accepts_a_stripe_inside_water():
+    frame, seg = _snowy_bank_view(0, reflection=True)
+    assert not lake.ilf._plan_pond_line(frame, seg, 1).found
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_snow_bank_startup_turns_to_the_forward_arm_and_keeps_walking(sign):
+    from types import SimpleNamespace
+
+    world = straight()
+    world.enable_camera_yaw = True
+    segmenter = SimpleNamespace(backend="test")
+
+    def capture():
+        frame, seg = _snowy_bank_view(world.camera_yaw_deg, sign)
+        segmenter.segment = lambda *_a, **_kw: seg
+        return frame
+
+    with (lake._patrol_clock(world), patch.object(world, "capture", side_effect=capture),
+          patch.object(lake.ilf, "game_hour_now", return_value=23.4)):
+        result = replay(world, inland_segmenter=segmenter)
+    assert result.stop_reason == "max_steps_reached"
+    assert len(world.forward_yaws) == 1 and 40 < world.forward_yaws[0] * sign < 90
+    assert not world._active_key_codes
+
+
+def test_upper_pond_shadows_need_nearby_unbroken_water():
+    import numpy as np
+
+    fish = [lake._shadow(600, 220), lake._shadow(781, 205)]
+    water = np.zeros((720, 1280), np.uint8)
+    water[:415] = 255
+    assert lake.ilf._patrol_targets(fish, water, True) == fish
+    assert not lake.ilf._patrol_targets(fish, None, True)
+    assert not lake.ilf._patrol_targets([lake._shadow(640, 170), lake._shadow(890, 210)], water, True)
+    water[300:338] = 0  # A bridge separates the ponds.
+    assert not lake.ilf._patrol_targets(fish, water, True)
+    water[300:338] = 255
+    water[350:] = 0  # Behind a broad bank, not standing at the water's edge.
+    assert not lake.ilf._patrol_targets(fish, water, True)
+    water[350:415] = 255
+    water[180:245] = 0  # The reported centres themselves are on land.
+    assert not lake.ilf._patrol_targets(fish, water, True)
+
+
+def test_first_verified_frame_scans_fish_before_moving_on():
+    from types import SimpleNamespace
+
+    world = straight()
+    clear = world.capture()
+    blank = clear.copy()
+    blank[:] = (32, 146, 120)
+    sighting = clear.copy()
+    bank = lake._right_bank(710)
+    line = bank.white_line_mask.copy()
+    line[:, 632:649] = 255
+    visible = lake.InlandSegResult(line, bank.water_mask, 720 * 17, bank.water_px)
+    # Two missing frames, then stationary confirmation and two trial steps.
+    # The fish is visible only on the verified frame and its fresh confirmation.
+    frames = [clear] * 4 + [blank] * 2 + [clear] * 3 + [sighting] * 2 + [clear] * 45
+    segmenter = SimpleNamespace(backend="test", segment=lambda f, **kw: bank if f is blank else visible)
+
+    def aim(*_, **kwargs):
+        assert kwargs["initial_target"].cx == 860
+        return lake.AimResult("hit_cast", clear, drop_xy=(860, 410))
+
+    with lake._patrol_clock(world), patch.object(world, "capture", side_effect=frames):
+        result = lake.InlandLakeFishingLoopTests()._run_world(
+            world, params={"max_grid_steps": 5, "max_catches": 1, "enable_sprint": False, "approach_shore": False},
+            inland_segmenter=segmenter,
+            fish_detector_fn=lambda frame: [lake._shadow(860, 410)] if frame is sighting else [],
+            aim_side_effect=aim, reel_side_effect=lambda *_a, **_kw: lake.CastCaught(name="test"),
+        )
+    assert result.succeeded and result.catches == 1
+    assert not world._active_key_codes
+
+
+def test_sudden_pivot_stops_and_rechecks_before_camera_input():
+    world = straight()
+    world.generation = 0
+    moves = []
+    patrol = lake.ilf._ContinuousLinePatrol(camera_move_fn=lambda _, dx, dy: moves.append(dx))
+    frame = world.capture()
+    line = lake.LineContour2DPlan(True, False, reach_px=410, mask_px=4500)
+    side = lake.LineContour2DPlan(True, False, bearing_deg=82, preview_bearing_deg=85, reach_px=300, mask_px=4100)
+
+    def step(plan, now):
+        return patrol.step(world, world, frame, plan, now=now, align_camera=True, loop_at_end=True,
+                           brake=False, enable_sprint=False, scan_started=now, tracking_fish=False)[0]
+
+    with lake._patrol_clock(world):
+        step(line, 0)
+        step(line, 0.2)
+        assert step(side, 0.4) == "rechecking"
+        assert not moves and not world._active_key_codes
+        assert step(side, 0.6) == "pivoted"
+        assert moves == [260]
+
+
+@pytest.mark.parametrize("improving", [True, False])
+def test_late_corner_after_search_only_finishes_a_converging_turn(improving):
+    from maapetit.agent.inland_patrol import PatrolGuide, Phase
+
+    guide = PatrolGuide()
+    lost = lake.LineContour2DPlan(False, False)
+    guide.begin(0, "missing")
+    actions = []
+    for i in range(1, 19):
+        actions.append(guide.observe(lost, i * 0.26, walking=False).yaw)
+    assert [dx for dx in actions if dx] == [100, -200, 100, 190]
+
+    def arm(angle):
+        return lake.LineContour2DPlan(True, False, bearing_deg=angle, preview_bearing_deg=angle + 4,
+                                      reach_px=460, mask_px=4800, dist_to_line_px=48)
+
+    for i in range(19, 25):
+        actions.append(guide.observe(arm(75 if improving else 62), i * 0.26, walking=False).yaw)
+    assert actions[-5:] == [230] * 5
+    follow = guide.observe(arm(62), 25 * 0.26, walking=False)
+    assert follow.hold and follow.yaw == (230 if improving else 0)
+    for i in range(26, 32):
+        decision = guide.observe(arm(49 if improving else 62), i * 0.26, walking=improving and i >= 28)
+        assert not decision.yaw
+        if not improving or i == 26:
+            assert decision.hold
+    assert guide.phase == (Phase.TURN if improving else Phase.FAILED)
+
+
 def test_occlusion_outlasts_old_frame_limit_without_blind_walking():
     world = straight()
     clear = world.capture()
@@ -357,6 +663,123 @@ def test_transient_null_capture_release_and_recheck():
     assert world.forward_yaws == [0.0, 0.0]
     assert not world._active_key_codes
 
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+@pytest.mark.parametrize("scene", ["road", "water", "grass", "other_bank", "stalled"])
+def test_parallel_recovery_without_history_requires_the_same_dry_road(side, scene):
+    from types import SimpleNamespace
+    import numpy as np
+
+    world = straight()
+    clear = world.capture()
+    frame = np.full_like(clear, (78, 77, 87))
+    line = np.zeros(frame.shape[:2], np.uint8)
+    x = 640 + side * 110
+    line[:, x - 7:x + 8] = 255
+    frame[line > 0] = (234, 188, 150)
+    water = np.zeros_like(line)
+    bank_side = -side if scene == "other_bank" else side
+    water[:, (np.arange(1280) - 640) * bank_side >= 219] = 255
+    mid = 640 + side * 60
+    if scene == "water":
+        water[:, mid - 6:mid + 6] = 255
+    if scene == "grass":
+        frame[:, mid - 8:mid + 8] = (32, 146, 120)
+    seg = lake.InlandSegResult(line, water, int(np.count_nonzero(line)), int(np.count_nonzero(water)))
+    empty_bank = lake._right_bank(1280)
+    captures = 0
+
+    def capture():
+        nonlocal captures
+        captures += 1
+        if captures <= 3 or (world.stand_lateral and scene == "road"):
+            return clear
+        return frame
+
+    def segment(img, **kwargs):
+        return seg if img is frame else empty_bank
+
+    with (lake._patrol_clock(world) as clock, patch.object(world, "capture", side_effect=capture),
+          patch.object(world, "sleep", side_effect=clock.sleep)):
+        result = replay(world, inland_segmenter=SimpleNamespace(backend="test", segment=segment))
+    assert result.succeeded == (scene == "road")
+    expected = [ord("D" if side > 0 else "A")] if scene in ("road", "stalled") else []
+    assert world.stand_lateral == expected and not world._active_key_codes
+    if scene == "stalled":
+        assert result.stop_reason == "line_lost" and len(world.forward_yaws) == 1
+        assert any("白线可见" in msg for msg in world.logs)
+        assert sum("[鱼塘回线轨迹] parallel" in msg for msg in world.logs) == 1
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_return_turn_keeps_confirmed_side_through_partial_arc_and_dropped_frame(side):
+    from maapetit.agent.inland_patrol import PatrolGuide
+
+    guide = PatrolGuide()
+    guide.return_to_line(("left", "forward"))
+    guide.begin(0, "return")
+    guide.preferred = "scan"
+    missing = lake.LineContour2DPlan(False, False)
+
+    def arc(angle, offset):
+        return lake.LineContour2DPlan(
+            True, False, bearing_deg=angle * side, preview_bearing_deg=(angle - 4) * side,
+            seed_xy=(640 + 55 * side, 464), preview_xy=(640 + 116 * side, 380),
+            dist_to_line_px=offset, reach_px=188, mask_px=4426, rear_px=3888,
+        )
+
+    # Two confirmed turns, then the angle has narrowed but the offset still
+    # exceeds the walking tolerance. A timed sweep used to undo this turn.
+    frames = [arc(90, 146), arc(84, 115), arc(70, 100), arc(60, 103), arc(51, 107), missing, missing]
+    decisions = [guide.observe(f, i * 0.23, walking=False) for i, f in enumerate(frames, 1)]
+    assert all(d.hold and not d.pulse for d in decisions)
+    assert 0 < decisions[4].yaw * side < 230
+    assert not decisions[5].yaw and not decisions[6].yaw
+    assert guide.preferred_side(1.7) == side
+    assert guide.preferred_side(3.0) == 0  # Don't keep turning on stale evidence.
+    for i in range(4):
+        guide.observe(arc(30, 76), 3.0 + i * 0.2, walking=i >= 2)
+    assert not guide.searching and guide.return_successes == 1
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_return_scan_cannot_reverse_a_recent_turn_on_missing_frames(side):
+    from maapetit.agent.inland_patrol import PatrolGuide
+
+    guide = PatrolGuide()
+    guide.return_to_line(("forward",))
+    guide.begin(0, "return")
+    guide.preferred = "scan"
+    arm = lake.LineContour2DPlan(True, False, bearing_deg=side * 80, preview_bearing_deg=side * 80,
+                                 dist_to_line_px=115, reach_px=180, mask_px=4400)
+    missing = lake.LineContour2DPlan(False, False)
+    actions = [guide.observe(arm if i in (1, 2, 3, 6, 7) else missing, i * 0.22, walking=False)
+               for i in range(1, 10)]
+    assert [d.yaw for d in actions if d.yaw] == [230 * side] * 3
+    guide.interrupt()
+    assert not guide.preferred_side(2.1) and not guide.approach
+
+
+@pytest.mark.parametrize("after_gap", [199, 218, 120])
+def test_parallel_small_correction_requires_progress_in_both_stripe_and_bank(after_gap):
+    from maapetit.agent.inland_motion import Bank
+    from maapetit.agent.inland_patrol import PatrolGuide
+
+    guide = PatrolGuide()
+    lane = lake.LineContour2DPlan(True, False, seed_xy=(744, 424), preview_xy=(762, 236),
+                                 reach_px=412, dist_to_line_px=117, mask_px=12464, rear_px=5840,
+                                 bearing_deg=37, preview_bearing_deg=23)
+    probes = [guide.observe(lane, 0.23 * i, walking=False, bank=Bank(1, 219, 0.07), road_connected=True)
+              for i in range(5)]
+    assert [d.pulse for d in probes if d.pulse] == ["right"]
+    moved = lake.LineContour2DPlan(True, False, seed_xy=(724, 428), preview_xy=(742, 236),
+                                  reach_px=412, dist_to_line_px=102, mask_px=12464, rear_px=5840,
+                                  bearing_deg=33, preview_bearing_deg=21)
+    for i in range(4):
+        d = guide.observe(moved, 1.2 + 0.23 * i, walking=i >= 2, bank=Bank(1, after_gap, 0.07))
+        assert not d.pulse
+    assert guide.searching == (after_gap != 199)
 
 
 def test_visible_sideways_offset_needs_agreeing_bank_before_one_correction():

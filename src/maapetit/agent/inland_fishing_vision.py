@@ -38,6 +38,8 @@ from maapetit.agent.tree_chopping_vision import PLAYER_TILE_CENTER_XY, build_pla
 INLAND_FISH_MIN_Y: float = 115.0
 INLAND_FISH_MAX_DIST_PX: float = 560.0
 INLAND_READY_MIN_Y: float = 255.0
+INLAND_NEAR_BANK_MIN_Y: float = 200.0
+INLAND_NEAR_BANK_MAX_DIST_PX: float = 270.0
 INLAND_READY_MAX_DIST_PX: float = 355.0
 INLAND_SIDE_READY_MIN_Y: float = 275.0
 INLAND_SIDE_READY_MAX_DIST_PX: float = 395.0
@@ -559,9 +561,10 @@ def is_fish_separated_by_land_barrier(
 
 def _separated_by_land(
     target_xy: tuple[float, float], water_mask: Frame | None, player_xy: tuple[float, float],
+    *, require_near_bank: bool = False,
 ) -> bool:
     if water_mask is None or water_mask.ndim < 2 or water_mask.size == 0:
-        return False
+        return require_near_bank
     h, w = water_mask.shape[:2]
     px, py = player_xy
     fx, fy = target_xy
@@ -578,6 +581,8 @@ def _separated_by_land(
     ys = np.clip(sy[:, None] + _BARRIER_OFFSETS, 0, h - 1)
     patches = water_mask[ys[:, :, None], xs[:, None, :]]
     samples = valid & (patches > 0).any(axis=(1, 2))
+    if require_near_bank and np.count_nonzero(samples) < 0.75 * _BARRIER_RAY_SAMPLES:
+        return True
 
     # 1. Detect water -> land (>=3) -> water crossing (land bridge separating two ponds).
     state = 0  # 0=init_land, 1=first_water, 2=mid_land
@@ -631,7 +636,19 @@ def inland_cast_limit_px(y: float) -> float:
 
 
 def is_ready_to_cast_inland(fish: FishShadow, *, water_mask: Frame | None = None) -> bool:
-    return fish.dist_to_player <= inland_cast_limit_px(fish.cy) and not is_fish_separated_by_land_barrier(fish, water_mask)
+    if fish.cy >= INLAND_READY_MIN_Y:
+        return fish.dist_to_player <= inland_cast_limit_px(fish.cy) and not is_fish_separated_by_land_barrier(fish, water_mask)
+
+    # A fish straight ahead can be high on screen even at the near bank. Keep
+    # the normal cut-off unless the centre and most of the ray are in water.
+    if (fish.cy < INLAND_NEAR_BANK_MIN_Y or fish.dist_to_player > INLAND_NEAR_BANK_MAX_DIST_PX
+            or water_mask is None or water_mask.ndim != 2 or not water_mask.size):
+        return False
+    h, w = water_mask.shape
+    x, y = round(fish.cx * w / 1280), round(fish.cy * h / 720)
+    if not (0 <= x < w and 0 <= y < h and water_mask[y, x] > 0):
+        return False
+    return not _separated_by_land((fish.cx, fish.cy), water_mask, PLAYER_TILE_CENTER_XY, require_near_bank=True)
 
 
 def inland_cancel_cooldown_s(cancel_reason: str | None) -> float:
