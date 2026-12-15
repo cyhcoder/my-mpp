@@ -17,6 +17,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 import math
+from typing import Literal
 
 import cv2
 import numpy as np
@@ -212,17 +213,97 @@ def _classify_water_lighting(
     return (is_warm_sunset, is_dim_night)
 
 
-def clear_inland_water_for_empty_check(bgr: Frame, water_mask: Frame, bobber_xy: tuple[int, int]) -> bool:
-    """Only trust an empty detection in well-lit, mostly open water around the bobber."""
+type FloatView = Literal["open", "bank", "uncertain", "shadow", "near_shadow"]
+_FLOAT_KERNEL = np.ones((3, 3), np.uint8)
+
+
+def _float_water_view(bgr: Frame, water_mask: Frame, bobber_xy: tuple[int, int]) -> FloatView:
     if bgr.ndim != 3 or water_mask.shape[:2] != bgr.shape[:2]:
-        return False
+        return "uncertain"
     x, y = bobber_xy
     radius = 90
     if x < radius or y < radius or x + radius > bgr.shape[1] or y + radius > bgr.shape[0]:
-        return False
+        return "uncertain"
     roi = np.s_[y - radius:y + radius, x - radius:x + radius]
     water = water_mask[roi]
-    return np.count_nonzero(water) >= 0.80 * water.size and not any(_classify_water_lighting(bgr[roi], water))
+    fraction = np.count_nonzero(water) / water.size
+    if fraction < 0.65 or any(_classify_water_lighting(bgr[roi], water)):
+        return "uncertain"
+    if fraction >= 0.80:
+        return "open"
+    # A bank can clip the outer window, but not the immediate feeding area.
+    core = water[50:130, 50:130]
+    return "bank" if np.count_nonzero(core) >= 0.9 * core.size else "uncertain"
+
+
+def clear_inland_water_for_empty_check(bgr: Frame, water_mask: Frame, bobber_xy: tuple[int, int]) -> bool:
+    return _float_water_view(bgr, water_mask, bobber_xy) == "open"
+
+
+@dataclass(slots=True)
+class FloatWaterWatch:
+    """Local shadows can veto a miss, never establish a bite or a cast target."""
+
+    previous: Frame | None = None
+    stationary: Frame | None = None
+    observations: int = 0
+
+    def inspect(
+        self, bgr: Frame, water_mask: Frame, anchor: tuple[int, int], detected: Sequence[FishShadow] = (),
+    ) -> FloatView:
+        view = _float_water_view(bgr, water_mask, anchor)
+        x, y = anchor
+        radius = 144
+        if (view == "uncertain" or x < radius or y < radius
+                or x + radius > bgr.shape[1] or y + radius > bgr.shape[0]):
+            self.previous = None
+            return "uncertain"
+
+        # Sample a fixed patch at half resolution. cvtColor owns its output even
+        # when the capture backend reuses the same input buffer for every frame.
+        roi = np.s_[y - radius:y + radius:2, x - radius:x + radius:2]
+        gray = cv2.cvtColor(bgr[roi], cv2.COLOR_BGR2GRAY)
+        previous, self.previous = self.previous, gray
+        valid = cv2.erode(water_mask[roi], _FLOAT_KERNEL, iterations=2)
+        cv2.circle(valid, (radius // 2, radius // 2), 11, (0,), -1)  # Bobber plus ripple rim.
+        # Bright banks, highlights and the ripple rim must not turn ordinary
+        # neighbouring water into a dark silhouette through the blur kernel.
+        level = round(cv2.mean(gray, mask=valid)[0])
+        background = np.minimum(gray, min(255, level + 8))
+        background[valid == 0] = level
+        contrast = cv2.subtract(cv2.blur(background, (25, 25)), gray)
+        dark = contrast >= 14
+        if previous is not None:
+            # Weaker silhouettes need coherent darkening, not a global change of light.
+            dark |= (contrast >= 5) & (cv2.subtract(previous, gray) >= 8)
+        blobs = cv2.morphologyEx((dark & (valid > 0)).astype(np.uint8), cv2.MORPH_OPEN, _FLOAT_KERNEL)
+        # Only absorb pixels present since the first observation. A fish that
+        # arrives later and stops moving is not part of the initial background.
+        if previous is None or self.stationary is None:
+            self.stationary = blobs.copy()
+            self.observations = 1
+        else:
+            self.stationary = cv2.bitwise_and(self.stationary, blobs)
+            self.observations += 1
+            if self.observations >= 4:
+                blobs = cv2.subtract(blobs, self.stationary)
+        if cv2.countNonZero(blobs) < 20:
+            return view
+        _, _, stats, centers = cv2.connectedComponentsWithStats(blobs)
+        for component, center in zip(stats[1:], centers[1:]):
+            if component[cv2.CC_STAT_AREA] < 20:
+                continue
+            dx, dy = 2 * center[0] - radius, 2 * center[1] - radius
+            # A recognized silhouette already participates in the trajectory checks.
+            if any(left <= x + dx <= left + w and top <= y + dy <= top + h
+                   for left, top, w, h in (fish.box for fish in detected)):
+                continue
+            if _separated_by_land((x + dx, y + dy), water_mask, anchor):
+                continue
+            if math.hypot(dx, dy) <= 80:
+                return "near_shadow"
+            view = "shadow"
+        return view
 
 
 def _water_lut(gain: float, blue_gain: float) -> Frame:
@@ -473,11 +554,17 @@ def is_fish_separated_by_land_barrier(
     2. Wide initial land span (> 180 px before first water): the fish sits in the *next* pond ahead
        across a peninsula rather than in the pond immediately beside the player.
     """
+    return _separated_by_land((fish.cx, fish.cy), water_mask, player_xy)
+
+
+def _separated_by_land(
+    target_xy: tuple[float, float], water_mask: Frame | None, player_xy: tuple[float, float],
+) -> bool:
     if water_mask is None or water_mask.ndim < 2 or water_mask.size == 0:
         return False
     h, w = water_mask.shape[:2]
-    px, py = float(player_xy[0]), float(player_xy[1])
-    fx, fy = float(fish.cx), float(fish.cy)
+    px, py = player_xy
+    fx, fy = target_xy
     total_dist = math.hypot(fx - px, fy - py)
     if total_dist < 60.0:
         return False

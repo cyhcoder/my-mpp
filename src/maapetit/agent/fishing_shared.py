@@ -434,6 +434,7 @@ class BiteTimeout:
 @dataclass(frozen=True)
 class BiteEscaped:
     frame: Frame | None
+    retracted: bool = False
 
 
 @dataclass(frozen=True)
@@ -482,6 +483,22 @@ BiteWaitOutcome = (
 )
 
 
+def _late_bite(
+    runtime: RuntimeProtocol, vision: FishingVisionProtocol, detector: DialogueDetectorProtocol,
+) -> BiteDetected | BiteEarlyDialogue | BiteStopped | None:
+    if runtime.stopped:
+        return BiteStopped()
+    latest = runtime.capture()
+    if runtime.stopped:
+        return BiteStopped()
+    hit = vision.detect_bite(latest)
+    if hit is not None:
+        return BiteDetected(hit, latest)
+    if detector.detect(latest) is not None:
+        return BiteEarlyDialogue(latest)
+    return None
+
+
 def wait_for_bite(
     runtime: RuntimeProtocol,
     adapter: ForegroundInputProtocol,
@@ -496,6 +513,7 @@ def wait_for_bite(
     check_escape: Callable[[Frame, float, float], bool] = _never_escaped,
     reset_escape: Callable[[], None] = _noop,
     poll_period_s: float | None = None,
+    on_escape: Callable[[float], BiteEscaped | None] | None = None,
 ) -> BiteWaitOutcome:
     """Wait for the golden hook bite icon while monitoring popups, network disconnects, and escape."""
     bite_deadline = task_time.monotonic() + bite_timeout
@@ -637,6 +655,18 @@ def wait_for_bite(
                 return BiteStopped()
             if duration_expired_fn():
                 return BiteDurationReached(frame=frame)
+            if on_escape is not None:
+                late = _late_bite(runtime, vision, detector)
+                if runtime.stopped:
+                    return BiteStopped()
+                if late is not None:
+                    return late
+                escaped = on_escape(bite_start)
+                if escaped is None:
+                    # The pond guard vetoed the click. Keep this cast's deadline,
+                    # network cadence and popup state instead of starting a new wait.
+                    continue
+                return escaped
             return BiteEscaped(frame=frame)
 
         if debug_hud.is_active():
@@ -696,6 +726,7 @@ class CastCaught:
     is_radiant: bool = False
     is_new: bool = False
     stopped: bool = False
+    dialogue_blocked: bool = False
 
 
 @dataclass(frozen=True)
@@ -767,6 +798,7 @@ def settle_catch_outcome(
     screenshot_dir: Path | None = None,
     mask_screenshot_uid: bool = True,
     incomplete_reel_log_fmt: str | None = None,
+    guard_pages: bool = False,
 ) -> SettleCatchOutcome:
     """Settle a completed reel (`new_catch` / `caught` / incomplete) without mutating harvest counters."""
     if reel_outcome == "new_catch":
@@ -781,6 +813,7 @@ def settle_catch_outcome(
             detect_radiant=detect_radiant,
             screenshot_dir=screenshot_dir,
             mask_screenshot_uid=mask_screenshot_uid,
+            guard_pages=guard_pages,
         )
         caught_name, caught_radiant = catch_info.name, catch_info.is_radiant
         name_tag = f"「{caught_name}」" if caught_name else ""
@@ -796,6 +829,7 @@ def settle_catch_outcome(
             is_radiant=caught_radiant,
             is_new=True,
             stopped=bool(runtime.stopped),
+            dialogue_blocked=guard_pages and catch_info.dialogue_blocked,
         )
 
     if reel_outcome == "caught":
@@ -859,6 +893,7 @@ def finish_cast_and_reel(
     on_timeout: Callable[[], None] = _noop,
     retract_fn: Callable[[], Frame | None] | None = None,
     verify_dialogue: Callable[[Frame], bool] | None = None,
+    on_escape: Callable[[float], BiteEscaped | None] | None = None,
 ) -> CastReelOutcome:
     """Confirm cast, wait for bite, reel in with red-line guard, and settle catch dialogue/OCR."""
     with timed("cast"):
@@ -886,6 +921,7 @@ def finish_cast_and_reel(
             check_escape=check_escape,
             reset_escape=reset_escape,
             poll_period_s=policy.bite_poll_period_s,
+            on_escape=on_escape,
         )
     if isinstance(bite_res, BiteStopped):
         return CastStopped()
@@ -901,20 +937,16 @@ def finish_cast_and_reel(
         if not bite_res.cast_cancelled and retract_fn is None:
             _fv.retract_cast_and_wait(runtime, adapter, vision)
         return CastDurationReached()
+    if isinstance(bite_res, BiteEscaped) and bite_res.retracted:
+        runtime.log(policy.escaped_retract_log_fmt.format(cast_idx=cast_idx), detail=True)
+        return CastEscaped(frame=bite_res.frame)
     if policy.recheck_before_retract and isinstance(bite_res, (BiteEscaped, BiteTimeout)):
         # Segmentation can span the first bite frame. Never click on the older verdict alone.
-        if runtime.stopped:
+        late = _late_bite(runtime, vision, detector)
+        if runtime.stopped or isinstance(late, BiteStopped):
             return CastStopped()
-        latest = runtime.capture()
-        if runtime.stopped:
-            return CastStopped()
-        hit = vision.detect_bite(latest)
-        if hit is not None:
-            bite_res = BiteDetected(hit, latest)
-        elif detector.detect(latest) is not None:
-            bite_res = BiteEarlyDialogue(latest)
-        if runtime.stopped:
-            return CastStopped()
+        if late is not None:
+            bite_res = late
     if isinstance(bite_res, (BiteEscaped, BiteTimeout)):
         escaped_retract = isinstance(bite_res, BiteEscaped)
         runtime.log(
@@ -1013,4 +1045,5 @@ def finish_cast_and_reel(
             screenshot_dir=screenshot_dir,
             mask_screenshot_uid=mask_screenshot_uid,
             incomplete_reel_log_fmt=policy.incomplete_reel_log_fmt,
+            guard_pages=verify_dialogue is not None,
         )

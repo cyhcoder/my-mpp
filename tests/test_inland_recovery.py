@@ -265,6 +265,67 @@ def test_soft_restart_preserves_receipt_tracker_and_original_clock(tmp_path, sto
     assert not world._active_key_codes
 
 
+@pytest.mark.parametrize("accidental_cast,minute_limit", [(False, False), (True, False), (True, True)])
+def test_recovered_rod_does_not_time_out_the_next_school_casts(accidental_cast, minute_limit):
+    world = straight()
+    started = []
+
+    def idle(_):
+        return not accidental_cast or len(started) != 1 or world.swings > 0
+
+    vision = FakeFishingVision(tool_tab_ready=True, rod_action_ready=True, tool_visible_fn=idle,
+                               rod_equipped_fn=idle, rod_active_fn=lambda frame: not idle(frame))
+
+    def aim(*args, **kwargs):
+        started.append(world.rod.recovery.started)
+        return lake.AimResult("hit_cast", world.capture(), drop_xy=(875, 405))
+
+    def reel(*args, **kwargs):
+        clock.sleep(12)
+        # The simulator's capture does not normally enforce PondRuntime's active deadline.
+        recovery.PondRuntime._remaining(world)
+        return CastCaught(name="草鱼")
+
+    with (lake._patrol_clock(world) as clock, patch.object(world, "sleep", side_effect=clock.sleep),
+          lake._paint_rod_status(world, idle)):
+        result = run_world(
+            world, vision, params={"max_grid_steps": 2, "max_catches": 7, "custom_stop": minute_limit,
+                                   "custom_max_duration_minutes": 1},
+            fish_detector_fn=lambda _: [lake._shadow(875, 405)], aim_side_effect=aim, reel_side_effect=reel,
+            inland_segmenter=SimpleNamespace(backend="test", segment=lambda *a, **kw: lake._right_bank(755)),
+        )
+    assert result.succeeded and result.catches == result.casts == (5 if minute_limit else 7)
+    assert ("分钟" in result.stop_reason) == minute_limit
+    assert started == [None] * result.casts
+    assert world.rod.recovery.successes == world.swings == int(accidental_cast)
+    assert not world.forward_yaws and not world._active_key_codes
+
+
+def test_stamina_retry_waits_for_recovery_after_second_retract():
+    world = straight()
+    vision = FakeFishingVision(rod_action_ready=True, rod_equipped_fn=lambda _: True)
+    started = []
+
+    def aim(*args, **kwargs):
+        started.append(world.rod.recovery.started)
+        return lake.AimResult("stamina" if len(started) == 1 else "hit_cast", world.capture())
+
+    def confirm(rod, *args, **kwargs):
+        rod.attempts = 2
+        return world.capture()
+
+    with (lake._patrol_clock(world), patch.object(RodRecovery, "confirm", confirm),
+          patch("maapetit.agent.fishing_shared._perform_fishing_eat", return_value=(True, 1, world.capture()))):
+        result = run_world(
+            world, vision, params={"max_grid_steps": 2, "max_catches": 1, "approach_shore": False},
+            fish_detector_fn=lambda _: [lake._shadow(875, 405)], aim_side_effect=aim,
+            reel_side_effect=lambda *a, **kw: CastCaught(name="草鱼"),
+        )
+    assert result.succeeded and result.catches == result.eats == 1
+    assert started == [None, None]
+    assert not world.forward_yaws and not world._active_key_codes
+
+
 def test_late_toast_after_missed_cast_meets_goal_once(tmp_path):
     world = straight()
     tracker = lake.FishingSessionTracker("inland_lake", root=tmp_path, record_harvest=True)

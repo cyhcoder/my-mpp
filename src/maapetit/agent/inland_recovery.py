@@ -14,8 +14,8 @@ from maapetit.agent.daily.exploration import DialogueDetector
 from maapetit.agent.daily.runtime import Runtime
 from maapetit.agent.fishing_shared import CastCaught, settle_catch_outcome
 from maapetit.agent.fishing_vision import (
-    INITIAL_LIFT_HOLD_S, FishingVision, _is_known_fish_name, _read_catch_dialogue, detect_incoming_call_popup,
-    dismiss_fishing_blocking_popup, has_fishing_blocking_popup_cue, is_map_overlay_frame,
+    INITIAL_LIFT_HOLD_S, CatchPageInterrupted, FishingVision, _is_known_fish_name, _read_catch_dialogue,
+    detect_incoming_call_popup, dismiss_fishing_blocking_popup, has_fishing_blocking_popup_cue, is_map_overlay_frame,
     run_reel_loop, score_catch_toast_frame,
 )
 from maapetit.agent.img_types import Frame
@@ -26,6 +26,14 @@ from maapetit.agent.task_control import active_session, task_time
 
 
 RECOVERY_SECONDS = 55.0
+
+
+class PullDeferred(Exception):
+    """A fresh water observation vetoed an early click, not a failed retraction."""
+
+
+class PondFrameChanged(CatchPageInterrupted):
+    """The input guard resumed after the screenshot used to choose an action."""
 
 
 class PondFault(NavigationError):
@@ -285,9 +293,13 @@ class RodRecovery:
         result = settle_catch_outcome(
             runtime, vision, detector, reel_outcome=outcome, cast_idx=self.pending[0] if self.pending else 0,
             red_pauses=pauses, record_harvest=self.record_harvest, dialogue_frame=dialogue, toast_frames=toasts,
+            guard_pages=True,
         )
-        if isinstance(result, CastCaught) and self.pending and self.on_catch:
-            self.on_catch(result)
+        if isinstance(result, CastCaught):
+            if self.pending and self.on_catch:
+                self.on_catch(result)
+            if result.dialogue_blocked:
+                raise NavigationError("渔获结算后出现未确认的对话，已停止自动操作。")
 
     def finished(self) -> bool:
         return self.done is not None and self.done()
@@ -296,6 +308,7 @@ class RodRecovery:
         self, runtime: Runtime, adapter: ForegroundInput, vision: FishingVision,
         detector: DialogueDetector, first: Frame, *, capture: Callable[[], Frame | None],
         red_roi: tuple[int, int, int, int], deadline: float, allow_pull: bool = True,
+        can_pull: Callable[[Frame], bool] | None = None,
     ) -> Frame | None:
         """Wait through transitions; a failed pulse never authorizes the next pulse."""
         adapter.release()
@@ -357,6 +370,14 @@ class RodRecovery:
                 crc = zlib.crc32(np.ascontiguousarray(frame))
                 if crc == self.last_click_crc:
                     continue  # The capture backend may still be serving the pre-click frame.
+                # Only the first, voluntary pull may be cancelled. Once sent,
+                # bounded rod recovery must still verify its outcome.
+                if not self.attempts and can_pull is not None:
+                    if not can_pull(frame):
+                        raise PullDeferred
+                    if (runtime.stopped or self.finished() or task_time.monotonic() >= until
+                            or generation != getattr(adapter, "generation", 0)):
+                        break
                 self.last_click_crc = crc
                 self.attempts += 1
                 runtime.log(f"[鱼塘恢复] 已复核激活鱼竿，收竿 {self.attempts}/2。", detail=True)
@@ -375,6 +396,7 @@ class RodRecovery:
 class PondRuntime(Runtime):
     """Apply one active-clock deadline to nested dialog, network and settlement helpers."""
     rod: RodRecovery | None = None
+    _alt_click = False
 
     def _remaining(self) -> float:
         rod = self.rod
@@ -393,23 +415,30 @@ class PondRuntime(Runtime):
     def _foreground_guard(self, *, require_foreground: bool = False) -> None:
         super()._foreground_guard(require_foreground=require_foreground)
         self._remaining()
+        self._check_frame_generation()
+
+    def _check_frame_generation(self) -> None:
+        session = active_session()
+        if session is not None and self._viewport_generation is not None and session.generation != self._viewport_generation:
+            raise PondFrameChanged("游戏已恢复前台，丢弃暂停前的操作。")
+
+    def click(self, x: int, y: int, *, post_delay: float = 0.45, hold_alt: bool = False) -> bool:
+        self._alt_click = hold_alt
+        try:
+            return super().click(x, y, post_delay=post_delay, hold_alt=hold_alt)
+        finally:
+            self._alt_click = False
 
     def sleep(self, seconds: float) -> None:
         super().sleep(min(seconds, self._remaining()))
+        # Runtime.click waits after pressing Alt. Abort before the positional click;
+        # its finally block still releases the cursor key.
+        if self._alt_click:
+            self._check_frame_generation()
 
     def capture(self, *, stop_on_bad_frame: bool = True) -> Frame:
         self._remaining()
         return super().capture(stop_on_bad_frame=stop_on_bad_frame)
-
-    def press_key(
-        self, target: str | int, *, post_delay: float = 0.4, allow_brief_focus: bool = False,
-    ) -> bool:
-        rod = self.rod
-        if target == "skip" and rod is not None and rod.nested_until is not None:
-            # A follow-up dialogue page may be unrelated to the fish that just landed.
-            if rod.dialogue_safe is None or not rod.dialogue_safe(self.capture()):
-                raise PondFault("settle", "结算对话已变化，未发送跳过按键。")
-        return super().press_key(target, post_delay=post_delay, allow_brief_focus=allow_brief_focus)
 
     def retract(self) -> bool:
         # A positional click would warp the cursor and can turn the camera.

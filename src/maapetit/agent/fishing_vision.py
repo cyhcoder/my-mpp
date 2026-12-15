@@ -33,6 +33,7 @@ from maapetit.agent.fish_rarity import (
     resolve_truncated_fish_name,
 )
 from maapetit.agent.game_view import hud_roi, scale_bottom_anchored_roi
+from maapetit.agent.navigation.models import NavigationError
 from maapetit.agent.vision import anisotropic_scale
 from maapetit.paths import app_root
 
@@ -268,12 +269,17 @@ _HARVEST_IGNORE_SUBSTRINGS = (
 )
 
 
+class CatchPageInterrupted(NavigationError):
+    """A focus change invalidated the pending dialogue input."""
+
+
 @dataclass(frozen=True)
 class CatchOcrResult:
     """Structured result of fish-catch OCR (species name + radiant `焕彩` flag)."""
 
     name: str | None = None
     is_radiant: bool = False
+    dialogue_blocked: bool = False
 
 
 def is_radiant_catch_text(texts: Iterable[str]) -> bool:
@@ -920,6 +926,55 @@ def wait_for_catch_dialogue_settle(
     return frame, hit
 
 
+_CATCH_TRADITIONAL = str.maketrans("購買續費遊戲確認選擇刪棄兌換丟", "购买续费游戏确认选择删弃兑换丢")
+
+
+def _catch_page_unsafe(hits: Sequence[OCRHit], vertical_scale: float = 1.0) -> bool:
+    """Only exempt prose in the bubble, never a separate button or purchase prompt."""
+    x, y, w, h = scale_bottom_anchored_roi(DIALOGUE_TEXT_ROI, vertical_scale, pad_y=4)
+    labels: list[str] = []
+    for hit in hits:
+        text = hit.text.translate(_CATCH_TRADITIONAL)
+        label = _overlay_label(text)
+        if label.replace(" ", "") in {"确认", "确定", "选择", "是否", "confirm", "choose", "yes", "no"}:
+            return True
+        box = getattr(hit, "box", None)
+        in_bubble = box is not None and x <= box[0] + box[2] / 2 <= x + w and y <= box[1] + box[3] / 2 <= y + h
+        if in_bubble and not re.search(r"[?？]|是否|确认|确定|选择|立即|\bconfirm\b", text, re.I):
+            # OCR may insert spaces between the characters of a Chinese sentence.
+            label = re.sub(r"(?<=[\u4e00-\u9fff]) +(?=[\u4e00-\u9fff])", "", label)
+            label = re.sub(r"(?:可以|也可|能够|还能|可在|常常|通常会)(?:前往|出售)(?=[\u4e00-\u9fff]{2})", "", label)
+            label = re.sub(r"\byou can sell (?=[a-z])", "", label)
+        labels.append(label)
+    return _unknown_overlay_unsafe(labels) or bool(re.search(
+        r"\b(?:b *u *y|p *u *r *c *h *a *s *e)\b", " ".join(labels),
+    ))
+
+
+def _catch_page_action(
+    runtime: _FinishCatchDialogueRuntime, detect_dialogue: Callable[[Frame], DialogueHit | None],
+) -> Literal["skip", "closed", "blocked"]:
+    # Check once more after slow OCR. If the text changed, allow one bounded re-read.
+    checked = None
+    for scan in range(3):
+        if runtime.stopped:
+            return "closed"
+        live = runtime.capture()
+        hit = detect_dialogue(live)
+        if hit is None or runtime.stopped:
+            return "closed"
+        if hit.kind == "choice":
+            return "blocked"
+        if checked is not None and _dialogue_text_changed(checked, live, runtime.capture_vertical_scale) is False:
+            return "skip"
+        if scan == 2:
+            break
+        checked = live.copy()
+        if _catch_page_unsafe(runtime.ocr(roi=FULL_ROI, frame=live), runtime.capture_vertical_scale):
+            return "blocked"
+    return "blocked"
+
+
 def finish_catch_dialogue(
     runtime: _FinishCatchDialogueRuntime,
     vision: FishingVisionProtocol,
@@ -931,53 +986,87 @@ def finish_catch_dialogue(
     detect_radiant: bool = False,
     screenshot_dir: Path | None = None,
     mask_screenshot_uid: bool = True,
+    guard_pages: bool = False,
 ) -> CatchOcrResult:
     """Read every catch page before dismissing it and return a single catch result without mutating external counters."""
     frame = dialogue_frame if dialogue_frame is not None else runtime.capture()
     hit = detect_dialogue(frame)
-    name = None
+    name: str | None = None
     radiant = False
-    for _ in range(8):
-        if runtime.stopped:
-            break
-        # Wait for two-line catch/radiant typewriter animation to finish (up to ~2.16s).
-        frame, hit = wait_for_catch_dialogue_settle(runtime, detect_dialogue, frame, hit)
-        if runtime.stopped:
-            break
-        info = _read_catch_dialogue(runtime, frame)
+
+    def result(*, blocked: bool = False) -> CatchOcrResult:
+        return CatchOcrResult(name if recognize_name else None, radiant, dialogue_blocked=blocked)
+
+    def read_page(image: Frame) -> None:
+        nonlocal name, radiant
+        info = _read_catch_dialogue(runtime, image)
+        # Only the opening page must identify the fish. Later pages can be pure prose.
+        if guard_pages and name is None and not _is_known_fish_name(info.name):
+            return
         name = _pick_better_catch_name(name, info.name)
         if info.is_radiant and not radiant:
             radiant = True
             if screenshot_dir is not None:
-                _save_radiant_screenshot(runtime, frame, screenshot_dir, mask_uid=mask_screenshot_uid)
+                snapshot = image.copy() if guard_pages else image
+                _save_radiant_screenshot(runtime, snapshot, screenshot_dir, mask_uid=mask_screenshot_uid)
 
-        runtime.press_key("skip", post_delay=0.45)
-        if runtime.stopped:
-            break
-        frame = runtime.capture()
-        hit = detect_dialogue(frame)
-        if hit is None and not is_idle_hud(vision, frame):
-            runtime.sleep(0.35)
+    try:
+        # A verified opening bubble may vanish or its capture buffer be reused during the wait.
+        if guard_pages and hit is not None and hit.kind == "typing" and not runtime.stopped:
+            read_page(frame)
+        for _ in range(8):
+            if runtime.stopped:
+                break
+            frame, hit = wait_for_catch_dialogue_settle(runtime, detect_dialogue, frame, hit)
+            if runtime.stopped:
+                break
+            if guard_pages:
+                if hit is None:
+                    return result(blocked=name is None)
+                if hit.kind == "choice":
+                    return result(blocked=True)
+            read_page(frame)
+            if guard_pages:
+                if name is None:
+                    return result(blocked=True)
+                action = _catch_page_action(runtime, detect_dialogue)
+                if action == "blocked":
+                    return result(blocked=True)
+                if action == "closed":
+                    break
+            runtime.press_key("skip", post_delay=0.45)
+            if runtime.stopped:
+                break
             frame = runtime.capture()
             hit = detect_dialogue(frame)
-        if hit is None:
-            break
+            if hit is None and not is_idle_hud(vision, frame):
+                runtime.sleep(0.35)
+                frame = runtime.capture()
+                hit = detect_dialogue(frame)
+            if hit is None:
+                break
+        else:
+            if guard_pages:
+                # A ninth page must not spill into the patrol's independent skip loop.
+                return result(blocked=True)
 
-    needs_name = recognize_name and (name is None or (bool(toast_frames) and not _is_known_fish_name(name)))
-    needs_radiant = (screenshot_dir is not None or detect_radiant) and not radiant and bool(toast_frames)
-    if not runtime.stopped and (needs_name or needs_radiant):
-        fallback = recognize_catch_info(
-            runtime,
-            toast_frames=toast_frames,
-            live_fallback=(needs_name and name is None),
-            screenshot_dir=None if radiant else screenshot_dir,
-            mask_screenshot_uid=mask_screenshot_uid,
-        )
-        name = _pick_better_catch_name(name, fallback.name)
-        radiant |= fallback.is_radiant
-    if not recognize_name:
-        return CatchOcrResult(is_radiant=radiant)
-    return CatchOcrResult(name=name, is_radiant=radiant)
+        needs_name = recognize_name and (name is None or (bool(toast_frames) and not _is_known_fish_name(name)))
+        needs_radiant = (screenshot_dir is not None or detect_radiant) and not radiant and bool(toast_frames)
+        if not runtime.stopped and (needs_name or needs_radiant):
+            fallback = recognize_catch_info(
+                runtime,
+                toast_frames=toast_frames,
+                live_fallback=(needs_name and name is None),
+                screenshot_dir=None if radiant else screenshot_dir,
+                mask_screenshot_uid=mask_screenshot_uid,
+            )
+            name = _pick_better_catch_name(name, fallback.name)
+            radiant |= fallback.is_radiant
+    except CatchPageInterrupted:
+        if not guard_pages or name is None:
+            raise
+        # The receipt survives a focus change; the pending key and fallback OCR do not.
+    return result()
 
 
 def format_harvest_summary(

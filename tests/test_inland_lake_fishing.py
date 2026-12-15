@@ -3791,6 +3791,9 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             camera_yaw_deg=0.0,
             route_style="line",
         )
+        # A visible left bank authorizes the step; ground motion determines whether it moved.
+        bank = _right_bank(735)
+        bank.water_mask[:] = np.fliplr(bank.water_mask).copy()
         static_frame = world.capture()
         fish = FishShadow(
             cx=340.0, cy=360.0, area_px=900, peak_contrast=74.0,
@@ -3806,6 +3809,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                 plan_line_fn=plan_white_line_contour_2d,
                 target_quality="all",
                 skip_zones=[],
+                water_mask=bank.water_mask, segment_frame=lambda _: bank,
             )
         # No motion on a single press can also mean a turn, not a confirmed air-wall.
         self.assertFalse(res.hit_airwall)
@@ -3832,6 +3836,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             plan_line_fn=plan_white_line_contour_2d,
             target_quality="all",
             skip_zones=[],
+            water_mask=bank.water_mask, segment_frame=lambda _: bank,
         )
         self.assertGreater(res2.moved_pulses, 0)
         self.assertLess(world2.wx, -0.3)
@@ -3863,6 +3868,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                 plan_line_fn=plan_white_line_contour_2d,
                 target_quality="all",
                 skip_zones=[],
+                water_mask=bank.water_mask, segment_frame=lambda _: bank,
             )
         self.assertEqual(world3.key_holds, [(ord("A"), ilf.SHORE_APPROACH_PULSE_S)])
         self.assertFalse(res3.hit_airwall)
