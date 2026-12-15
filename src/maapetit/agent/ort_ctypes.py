@@ -374,6 +374,7 @@ class OrtCtypesSession:
         inter_op_threads: int = 1,
         allow_spinning: bool = False,
         warmup_shape: tuple[int, ...] | None = None,
+        use_dml: bool | None = None,
     ) -> None:
         if not model_bytes:
             raise ValueError("model_bytes must be non-empty")
@@ -384,7 +385,7 @@ class OrtCtypesSession:
 
         self.backend_device: str = "cpu"  # [gpu patch] "cpu" 或 "dml:<设备号>"
         # [gpu patch] 候选顺序：DirectML（按设备号逐个探测）→ CPU（最后兜底）
-        dml_requested = _dml_enabled()
+        dml_requested = use_dml is not False and _dml_enabled()
         dml_devices = _dml_device_candidates() if dml_requested else []
         attempts: list[int | None] = [*dml_devices, None]
         buf = (ctypes.c_ubyte * len(model_bytes)).from_buffer_copy(model_bytes)
@@ -439,22 +440,6 @@ class OrtCtypesSession:
             raise OrtCtypesError(
                 f"ONNX session creation failed: DML devices {tried_dml or 'none'} and CPU all unavailable{detail}"
             )
-        with _DML_LOCK:
-            log_key = (dml_requested, self.backend_device)
-            _first_log = log_key not in _BACKEND_LOGGED
-            _BACKEND_LOGGED.add(log_key)
-        if _first_log:
-            if self.backend_device.startswith("dml"):
-                _LOG.warning("DirectML 推理已启用（%s，ORT %s）", self.backend_device, self._rt.version)
-            elif dml_requested:
-                # 仅当用户显式开启 DirectML 却失败时才告警，默认 CPU 配置保持安静
-                _LOG.warning(
-                    "DirectML 不可用（已尝试设备 %s），自动回退 CPU 推理（ORT %s）",
-                    tried_dml or "无",
-                    self._rt.version,
-                )
-            else:
-                _LOG.debug("DirectML 未启用（默认配置），使用 CPU 推理")
 
         try:
             in_cnt = ctypes.c_size_t(0)
@@ -532,6 +517,23 @@ class OrtCtypesSession:
                 except Exception:
                     self.close()
                     raise
+
+        with _DML_LOCK:
+            log_key = (dml_requested, self.backend_device)
+            _first_log = log_key not in _BACKEND_LOGGED
+            _BACKEND_LOGGED.add(log_key)
+        if _first_log:
+            if self.backend_device.startswith("dml"):
+                _LOG.warning("DirectML 推理已启用（%s，ORT %s）", self.backend_device, self._rt.version)
+            elif dml_requested:
+                # 仅当用户显式开启 DirectML 却失败时才告警，默认 CPU 配置保持安静
+                _LOG.warning(
+                    "DirectML 不可用（已尝试设备 %s），自动回退 CPU 推理（ORT %s）",
+                    tried_dml or "无",
+                    self._rt.version,
+                )
+            else:
+                _LOG.debug("DirectML 未启用（默认配置），使用 CPU 推理")
 
     def _query_io_name(self, *, is_input: bool, index: int) -> bytes:
         name_ptr = ctypes.c_void_p(0)
@@ -693,6 +695,7 @@ def create_ort_session(
     inter_op_threads: int = 1,
     allow_spinning: bool = False,
     warmup_shape: tuple[int, ...] | None = None,
+    use_dml: bool | None = None,
 ) -> OrtCtypesSession | None:
     """Create an `OrtCtypesSession` from in-memory ONNX bytes, returning `None` on any failure."""
     rt = get_ort_runtime(dll_path=dll_path)
@@ -706,6 +709,7 @@ def create_ort_session(
             inter_op_threads=inter_op_threads,
             allow_spinning=allow_spinning,
             warmup_shape=warmup_shape,
+            use_dml=use_dml,
         )
     except Exception as exc:
         _LOG.debug("Failed to create ONNX Runtime session (falling back to cv2.dnn): %s", exc)
@@ -746,10 +750,10 @@ def current_ort_provider() -> str:
         return "unknown"
 
 
-def _dxgi_hardware_adapters() -> list[int]:
-    """用 DXGI 枚举真实硬件适配器序号（排除 WARP / Basic Render Driver 软件适配器）。"""
+def dml_hardware_key() -> tuple[tuple[int, int, int], ...]:
+    """只返回 DXGI 硬件适配器的序号、厂商与设备 ID，不包含名称或唯一标识。"""
     if os.name != "nt":
-        return []
+        return ()
     factory = ctypes.c_void_p(0)
     try:
         dxgi = ctypes.WinDLL("dxgi")
@@ -783,12 +787,12 @@ def _dxgi_hardware_adapters() -> list[int]:
             (ctypes.c_ubyte * 8)(0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87),
         )
         if dxgi.CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(factory)) != 0 or not factory:
-            return []
+            return ()
         vtbl = ctypes.cast(ctypes.cast(factory, ctypes.POINTER(ctypes.c_void_p))[0],
                            ctypes.POINTER(ctypes.c_void_p))
         enum_adapters1 = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.UINT,
                                             ctypes.POINTER(ctypes.c_void_p))(vtbl[12])
-        out: list[int] = []
+        out: list[tuple[int, int, int]] = []
         idx = 0
         while idx < 8:
             adapter = ctypes.c_void_p(0)
@@ -805,7 +809,7 @@ def _dxgi_hardware_adapters() -> list[int]:
                 if get_desc1(adapter, ctypes.byref(desc)) == 0:
                     is_software = (int(desc.Flags) & 0x2) != 0 or "Basic Render" in desc.Description
                     if not is_software:
-                        out.append(idx)
+                        out.append((idx, int(desc.VendorId), int(desc.DeviceId)))
             except Exception:
                 pass
             finally:
@@ -815,10 +819,10 @@ def _dxgi_hardware_adapters() -> list[int]:
                     except Exception:
                         pass
             idx += 1
-        return out
+        return tuple(out)
     except Exception as exc:
         _LOG.debug("DXGI 枚举失败，回退默认设备顺序: %s", exc)
-        return []
+        return ()
     finally:
         if factory.value:
             try:
@@ -827,6 +831,10 @@ def _dxgi_hardware_adapters() -> list[int]:
                 ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl[2])(factory)
             except Exception:
                 pass
+
+
+def _dxgi_hardware_adapters() -> list[int]:
+    return [index for index, _, _ in dml_hardware_key()]
 
 
 def _dml_device_candidates() -> list[int]:

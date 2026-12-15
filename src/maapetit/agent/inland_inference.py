@@ -1,13 +1,14 @@
-"""Overlap only the two independent pond models, never capture or input."""
+"""Overlap pond models and optional same-frame preprocessing, never capture or input."""
 from __future__ import annotations
 
 from collections.abc import Callable
-from concurrent.futures import BrokenExecutor, CancelledError, ThreadPoolExecutor
+from concurrent.futures import BrokenExecutor, CancelledError, Future, ThreadPoolExecutor
 import ctypes
 import logging
 import os
 import sys
 import time
+from typing import TYPE_CHECKING
 
 import cv2
 
@@ -17,6 +18,9 @@ from maapetit.agent.inland_ai import InlandSegResult
 from maapetit.agent.navigation.models import NavigationError
 from maapetit.agent.ort_ctypes import OrtCtypesError
 from maapetit.agent.task_control import TaskStopped
+
+if TYPE_CHECKING:
+    from maapetit.agent.inland_fishing_vision import SunsetPreparation
 
 
 # Cumulative CPU ticks (total, idle) and physical memory load in percent.
@@ -87,12 +91,25 @@ def _system_load() -> _Load | None:
 class PondInference:
     """A single in-flight frame. Back off at 80% system load; resume below 75%."""
 
-    def __init__(self, detector: FishDetectorAI | None) -> None:
+    def __init__(self, detector: FishDetectorAI | None, *, parallel: bool = True) -> None:
         self._detector = detector
+        self._parallel = parallel
         self._worker: ThreadPoolExecutor | None = None
+        self._sunset_worker: ThreadPoolExecutor | None = None
+        self.sunset: SunsetPreparation | None = None
         self._previous: _Load | None = None
         self._next_sample = 0.0
         self._overlap = False
+
+    def enable_sunset(self) -> None:
+        """Opt in after benchmarking. The extra worker is lazy and independent of the detector."""
+        if self._parallel and self._detector is not None and self.sunset is None:
+            from maapetit.agent.inland_fishing_vision import SunsetPreparation
+
+            self.sunset = SunsetPreparation()
+
+    def sample_headroom(self) -> bool:
+        return self._can_overlap()
 
     def _can_overlap(self) -> bool:
         now = time.monotonic()
@@ -118,9 +135,14 @@ class PondInference:
     def scan(
         self, frame: Frame, segment: Callable[[Frame], InlandSegResult | None],
     ) -> tuple[InlandSegResult | None, FishPrediction | None]:
+        sunset = self.sunset
+        if sunset is not None:
+            sunset.ready = None  # A scan need not be followed by detection.
         if self._detector is None or not self._can_overlap():
             self.close()
             return segment(frame), None  # The normal detector will run inline.
+        if not self._parallel:
+            return segment(frame), None
         try:
             if self._worker is None:
                 self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pond-fish")
@@ -134,19 +156,33 @@ class PondInference:
             self.close()
             raise
 
+        enhancement = None
+        images = None
         try:
+            if sunset is not None and sunset.expected:
+                enhancement = self._submit_sunset(sunset, frame)
             masks = segment(frame)
+            if enhancement is not None:
+                try:
+                    images = enhancement.result()
+                except _WORKER_ERRORS as error:
+                    self._stop_sunset(error)
         except BaseException as error:
-            # The capture buffer may be reused immediately after scan, even on a stop.
+            # Drain both readers before the capture buffer can be reused, even on a stop.
             self.close()
-            if not proposal.cancelled() and (other := proposal.exception()) is not None:
+            failures = [
+                exc for task in (proposal, enhancement) if task is not None and not task.cancelled()
+                and (exc := task.exception()) is not None and exc is not error
+            ]
+            if failures:
+                other = max(failures, key=_failure_priority)
                 if _failure_priority(other) > _failure_priority(error):
                     raise other from error
                 raise error from other
             raise
 
         try:
-            return masks, proposal.result()
+            prediction = proposal.result()
         except _WORKER_ERRORS as error:
             self._disable_overlap(error)
             return masks, None
@@ -154,10 +190,34 @@ class PondInference:
             self.close()
             raise
 
+        if sunset is not None and images is not None and prediction is not None:
+            sunset.ready = prediction, *images
+        return masks, prediction
+
+    def _submit_sunset(self, sunset: SunsetPreparation, frame: Frame) -> Future[tuple[Frame, Frame]] | None:
+        try:
+            if self._sunset_worker is None:
+                self._sunset_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pond-sunset")
+            return self._sunset_worker.submit(sunset.prepare, frame)
+        except (OSError, MemoryError, RuntimeError) as error:
+            self._stop_sunset(error)
+            return None
+
+    def _stop_sunset(self, error: Exception | None = None) -> None:
+        if self._sunset_worker is not None:
+            self._sunset_worker.shutdown(wait=True, cancel_futures=True)
+            self._sunset_worker = None
+        if self.sunset is not None:
+            self.sunset.ready = None
+        if error is not None:
+            self.sunset = None  # Keep both models parallel; normalize inline as before.
+            logging.getLogger(__name__).warning("Pond sunset preprocessing switched to inline (%s)", type(error).__name__)
+
     def _disable_overlap(self, error: Exception) -> None:
         # One failed parallel attempt per task. Leave the shared detector and its backend alone.
         self.close()
         self._detector = None
+        self.sunset = None
         logging.getLogger(__name__).warning("Pond scan switched to serial inference (%s)", type(error).__name__)
 
     def close(self) -> None:
@@ -165,3 +225,5 @@ class PondInference:
         if self._worker is not None:
             self._worker.shutdown(wait=True, cancel_futures=True)
             self._worker = None
+        if self.sunset is not None:
+            self._stop_sunset()

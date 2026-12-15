@@ -141,6 +141,14 @@ The task equips the rod, tilts into top-down view, patrols along the white line,
 
 The task stops when reaching the target catch count or custom stop limit, when the no-catch timer expires, when an open line reaches its end in "Stop at dead end" mode, when the backpack is full, stamina food runs out, multiplayer vitality is exhausted, or when you click **Stop Tasks** (or press `F11`).
 
+## Detection Performance
+
+Performance optimizations are on by default. Once the task finds the white line, it briefly compares serial and parallel inference on the same startup frame if system load permits. By default it uses the CPU only. On Windows, enable **Runtime Behavior → DirectML GPU Inference** and restart the task to also compare available GPU and mixed CPU/GPU configurations. The startup log shows the device actually used for each model. Enabling GPU inference does not force both models onto the GPU.
+
+Sustained fast scans on a stable straight allow a higher scan rate. Repeated frames, bends or high load restore conservative timing. During normal walking, the task can briefly skip redundant OCR after a clear check. It rechecks suspected text immediately and keeps periodic checks. At dusk the enhanced image can be prepared concurrently, but the current frame's water still determines whether to run the second pass.
+
+The task saves the selection under `config/pond_memory/` in the installation folder, not the source frame. Changes to the device, models or acceleration setting trigger a new comparison. To retest manually without clearing routes, stop the task and move both `inference_profile.json` and `inference_profile.backup.json` aside.
+
 ## Line Recovery and Local Memory
 
 If the line disappears, the character releases forward and checks again at rest. A bounded camera search can follow. A consistent bank and a known gap can justify one short sideways step. A visible rear line after overshooting a bend can justify one short backstep. Recovery requires consecutive observations and a slow walking check before fishing resumes. Repeated failures stop the task. Pausing or losing focus discards stale observations.

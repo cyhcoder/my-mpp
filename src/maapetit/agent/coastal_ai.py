@@ -17,6 +17,7 @@ buffers so install paths containing non-ASCII characters work reliably:
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import math
 from pathlib import Path
@@ -118,7 +119,7 @@ _OnnxNet = OrtCtypesSession | cv2.dnn.Net
 
 
 def _load_onnx_net(
-    model_path: Path, *, prefer_ort: bool = True, warmup_shape: tuple[int, ...],
+    model_path: Path, *, prefer_ort: bool = True, warmup_shape: tuple[int, ...], use_dml: bool | None = None,
 ) -> _OnnxNet | None:
     """Load an ONNX network from bytes so non-ASCII Windows paths never fail.
 
@@ -132,7 +133,7 @@ def _load_onnx_net(
     if not raw:
         return None
     if prefer_ort:
-        ort_sess = create_ort_session(raw, warmup_shape=warmup_shape)
+        ort_sess = create_ort_session(raw, warmup_shape=warmup_shape, use_dml=use_dml)
         if ort_sess is not None:
             return ort_sess
     net = cv2.dnn.readNetFromONNX(np.frombuffer(raw, dtype=np.uint8))
@@ -156,8 +157,12 @@ def _net_backend_name(net: _OnnxNet | None) -> str:
     return "opencv_dnn"
 
 
+def _net_device(net: _OnnxNet | None) -> str:
+    return net.backend_device if isinstance(net, OrtCtypesSession) else _net_backend_name(net)
+
+
 class FishDetectorAI:
-    """Thread-safe YOLOv8n ONNX fish & gold-fish detector (ORT CPU with `cv2.dnn` fallback)."""
+    """Thread-safe YOLOv8n ONNX fish & gold-fish detector (ORT with `cv2.dnn` fallback)."""
 
     def __init__(
         self,
@@ -166,6 +171,7 @@ class FishDetectorAI:
         input_w: int = _FISH_INPUT_W,
         input_h: int = _FISH_INPUT_H,
         prefer_ort: bool = True,
+        use_dml: bool | None = None,
     ) -> None:
         self.model_path = Path(model_path)
         self.input_w = int(input_w)
@@ -173,6 +179,7 @@ class FishDetectorAI:
         self._lock = threading.Lock()
         self._net = _load_onnx_net(
             self.model_path, prefer_ort=prefer_ort, warmup_shape=(1, 3, self.input_h, self.input_w),
+            use_dml=use_dml,
         )
 
     @property
@@ -182,6 +189,10 @@ class FishDetectorAI:
     @property
     def backend(self) -> str:
         return _net_backend_name(self._net)
+
+    @property
+    def device(self) -> str:
+        return _net_device(self._net)
 
     def close(self) -> None:
         with self._lock:
@@ -580,27 +591,32 @@ _COASTAL_SEGMENTERS: dict[bool, CoastalSegmenterAI | None] = {}
 _RETICLE_CLASSIFIERS: dict[bool, ReticleClassifierAI | None] = {}
 
 
-def _get_model[T: (FishDetectorAI, CoastalSegmenterAI, ReticleClassifierAI)](
-    cache: dict[bool, T | None], factory: type[T],
+class _Model(Protocol):
+    @property
+    def ready(self) -> bool: ...
+
+
+def _get_model[T: _Model](
+    cache: dict[bool, T | None], factory: Callable[[bool], T], *, use_dml: bool | None = None,
 ) -> T | None:
-    use_dml = _dml_enabled()
+    dml = use_dml is not False and _dml_enabled()
     with _SINGLETON_LOCK:
-        if use_dml not in cache:
-            model = factory()
-            cache[use_dml] = model if model.ready else None
-        return cache[use_dml]
+        if dml not in cache:
+            model = factory(dml)
+            cache[dml] = model if model.ready else None
+        return cache[dml]
 
 
-def get_fish_detector() -> FishDetectorAI | None:
-    return _get_model(_FISH_DETECTORS, FishDetectorAI)
+def get_fish_detector(*, use_dml: bool | None = None) -> FishDetectorAI | None:
+    return _get_model(_FISH_DETECTORS, lambda dml: FishDetectorAI(use_dml=dml), use_dml=use_dml)
 
 
 def get_coastal_segmenter() -> CoastalSegmenterAI | None:
-    return _get_model(_COASTAL_SEGMENTERS, CoastalSegmenterAI)
+    return _get_model(_COASTAL_SEGMENTERS, lambda _: CoastalSegmenterAI())
 
 
 def get_reticle_classifier() -> ReticleClassifierAI | None:
-    return _get_model(_RETICLE_CLASSIFIERS, ReticleClassifierAI)
+    return _get_model(_RETICLE_CLASSIFIERS, lambda _: ReticleClassifierAI())
 
 
 def reset_ai_models() -> None:

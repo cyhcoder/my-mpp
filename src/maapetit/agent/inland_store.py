@@ -13,7 +13,7 @@ from typing import cast
 from maapetit.agent.navigation.models import NavigationError
 
 _LIMIT = 64 * 1024
-_NAMES = ("routes", "device_profile")
+_NAMES = ("routes", "device_profile", "inference_profile")
 _Data = dict[str, object]
 _Validator = Callable[[_Data], bool]
 

@@ -155,7 +155,34 @@ class _InlandExclusionMask:
         return 255 if np.any(cv2.bitwise_and(self._road[y0:y1, x0:x1], kernel)) else 0
 
 
-def _classify_water_lighting(bgr: Frame, water_mask: Frame | None) -> tuple[bool, bool]:
+@dataclass(slots=True, eq=False)
+class SunsetPreparation:
+    """Last valid lighting hint plus one enhancement for a specific primary prediction."""
+
+    expected: bool = False
+    ready: tuple[FishPrediction, Frame, Frame] | None = None
+
+    @staticmethod
+    def prepare(bgr: Frame) -> tuple[Frame, Frame]:
+        # The capture backend can overwrite the same array after scan() returns.
+        source = bgr.copy()
+        return source, _normalize_water_for_fish_det(source, is_warm_sunset=True)
+
+    def take(self, bgr: Frame, prediction: FishPrediction | None) -> tuple[FishPrediction | None, Frame | None]:
+        ready, self.ready = self.ready, None
+        if ready is None:
+            return prediction, None
+        owner, source, enhanced = ready
+        if prediction is not owner or owner.frame is not bgr:
+            return None, None
+        if bgr.dtype != source.dtype or not np.array_equal(bgr, source):
+            return None, None  # Neither result is valid for a recycled buffer.
+        return prediction, enhanced
+
+
+def _classify_water_lighting(
+    bgr: Frame, water_mask: Frame | None, sunset: SunsetPreparation | None = None,
+) -> tuple[bool, bool]:
     """Return `(is_warm_sunset, is_dim_night)` from pixels strictly inside `water_mask`."""
     if water_mask is None or water_mask.ndim < 2 or water_mask.size == 0 or bgr.ndim != 3:
         return (False, False)
@@ -180,6 +207,8 @@ def _classify_water_lighting(bgr: Frame, water_mask: Frame | None) -> tuple[bool
     mean_b, mean_g, mean_r = b / count, g / count, r / count
     is_warm_sunset = mean_b < mean_g * 0.78 and mean_b < 72.0 and mean_g >= 30.0
     is_dim_night = max(mean_b, mean_g, mean_r) < 88.0
+    if sunset is not None:
+        sunset.expected = is_warm_sunset
     return (is_warm_sunset, is_dim_night)
 
 
@@ -243,8 +272,12 @@ def detect_inland_fish_shadows(
     detector: FishDetectorAI | None = None,
     tracked: Sequence[FishShadow] = (),
     diagnostics: Counter[str] | None = None,
+    sunset: SunsetPreparation | None = None,
 ) -> list[FishShadow]:
     """Detect fish shadows and gold-rimmed fish on an inland lake (using `inland_seg` water mask if present)."""
+    prepared = None
+    if sunset is not None:
+        prediction, prepared = sunset.take(bgr, prediction)
     fish_ai = detector if detector is not None else get_fish_detector()
     if fish_ai is None or bgr.size == 0:
         return []
@@ -302,9 +335,11 @@ def detect_inland_fish_shadows(
     if diagnostics is not None:
         # These are post-NMS hits, not raw model proposals. Include all fishing phases.
         diagnostics["primary_hits"] += len(ai_hits)
-    is_warm_sunset, is_dim_night = _classify_water_lighting(bgr, eff_water)
+    is_warm_sunset, is_dim_night = _classify_water_lighting(bgr, eff_water, sunset)
     if eff_water is not None and (is_warm_sunset or is_dim_night):
-        norm_bgr = _normalize_water_for_fish_det(bgr, is_warm_sunset=is_warm_sunset)
+        norm_bgr = prepared if is_warm_sunset and prepared is not None else _normalize_water_for_fish_det(
+            bgr, is_warm_sunset=is_warm_sunset,
+        )
         extra_hits = detect(norm_bgr)
         if diagnostics is not None:
             diagnostics["extra_passes"] += 1

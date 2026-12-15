@@ -20,7 +20,7 @@ import threading
 import cv2
 import numpy as np
 
-from maapetit.agent.coastal_ai import _OnnxNet, _infer_net, _load_onnx_net, _net_backend_name
+from maapetit.agent.coastal_ai import _OnnxNet, _get_model, _infer_net, _load_onnx_net, _net_backend_name, _net_device
 from maapetit.agent.daily.runtime import RESOURCE
 from maapetit.agent.img_types import Frame, MaskBool
 from maapetit.agent.ort_ctypes import OrtCtypesSession
@@ -359,6 +359,7 @@ class InlandSegmenterAI:
         input_w: int = _INLAND_SEG_INPUT_W,
         input_h: int = _INLAND_SEG_INPUT_H,
         prefer_ort: bool = True,
+        use_dml: bool | None = None,
     ) -> None:
         self.model_path = Path(model_path)
         self.input_w = int(input_w)
@@ -368,6 +369,7 @@ class InlandSegmenterAI:
             self.model_path,
             prefer_ort=prefer_ort,
             warmup_shape=(1, 3, self.input_h, self.input_w),
+            use_dml=use_dml,
         )
 
     @property
@@ -377,6 +379,10 @@ class InlandSegmenterAI:
     @property
     def backend(self) -> str:
         return _net_backend_name(self._net)
+
+    @property
+    def device(self) -> str:
+        return _net_device(self._net)
 
     def close(self) -> None:
         with self._lock:
@@ -462,19 +468,8 @@ class InlandSegmenterAI:
         )
 
 
-_inland_seg_lock = threading.Lock()
-_inland_seg_singleton: InlandSegmenterAI | None = None
-_inland_seg_init_attempted: bool = False
+_INLAND_SEGMENTERS: dict[bool, InlandSegmenterAI | None] = {}
 
 
-def get_inland_segmenter() -> InlandSegmenterAI | None:
-    """Return the shared `InlandSegmenterAI` singleton if `inland_seg.onnx` is present and valid."""
-    global _inland_seg_singleton, _inland_seg_init_attempted
-    if _inland_seg_init_attempted:
-        return _inland_seg_singleton
-    with _inland_seg_lock:
-        if not _inland_seg_init_attempted:
-            seg = InlandSegmenterAI()
-            _inland_seg_singleton = seg if seg.ready else None
-            _inland_seg_init_attempted = True
-    return _inland_seg_singleton
+def get_inland_segmenter(*, use_dml: bool | None = None) -> InlandSegmenterAI | None:
+    return _get_model(_INLAND_SEGMENTERS, lambda dml: InlandSegmenterAI(use_dml=dml), use_dml=use_dml)

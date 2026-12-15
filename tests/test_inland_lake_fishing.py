@@ -981,6 +981,22 @@ class InlandControlTests(unittest.TestCase):
         self.assertFalse(ilf._same_school_bank(anchor, opposite, None))
         self.assertFalse(ilf._same_school_bank(anchor, across_grass, seg.water_mask))
 
+    def test_school_keeps_in_range_fish_first_and_requires_an_unused_approach(self) -> None:
+        anchor, far, near = _shadow(850, 410), _shadow(1045, 410), _shadow(880, 290)
+        seg = _right_bank(755)
+        for allow, hits, expected in (
+            (False, [far], None),
+            (True, [far, near], near),
+            (True, [far], far),
+            (True, [_shadow(1110, 410)], None),
+        ):
+            with self.subTest(allow=allow, hits=hits), patch.object(self.world, "capture", side_effect=self.frame.copy):
+                found = ilf._next_school_target(
+                    self.world, anchor, detect_fish=lambda _: hits, segment_frame=lambda _: seg,
+                    target_quality="all", skip_zones=[], require_water=True, allow_approach=allow,
+                )
+                self.assertEqual(found[0] if found else None, expected)
+
     def test_short_empty_wait_requires_a_stable_bobber_and_clear_water_without_a_recent_fish(self) -> None:
         seg = _right_bank(710)
         bobber = (860, 400)
@@ -2029,6 +2045,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                 patch("maapetit.agent.coastal_ai._load_onnx_net", return_value=object()),
                 patch("maapetit.agent.coastal_ai._infer_net", side_effect=infer),
                 patch.object(ilf, "get_fish_detector", return_value=FishDetectorAI()) as get,
+                patch("maapetit.agent.coastal_ai._RETICLE_CLASSIFIERS", {}),
                 patch.object(vision, "get_fish_detector", return_value=get.return_value),
             ):
                 result = self._run_world(
@@ -2068,6 +2085,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             patch("maapetit.agent.coastal_ai._load_onnx_net", return_value=object()),
             patch("maapetit.agent.coastal_ai._infer_net", return_value=output) as infer,
             patch.object(ilf, "get_fish_detector", return_value=FishDetectorAI()) as get,
+            patch("maapetit.agent.coastal_ai._RETICLE_CLASSIFIERS", {}),
             patch.object(vision, "get_fish_detector", return_value=get.return_value),
             patch.object(get.return_value, "predict", wraps=get.return_value.predict) as predict,
         ):
@@ -2728,6 +2746,35 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         self.assertEqual(aims, [850, 910])
         self.assertEqual(result.catches, 2)
         self.assertEqual(world.stand_lateral.count(ord("D")), 1)
+
+    def test_school_uses_unspent_approach_without_restarting_patrol(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 1)}, route_style="line")
+        first, far, closer = _shadow(850, 410), _shadow(1045, 410), _shadow(1000, 410)
+        aims = []
+
+        def scan(_frame):
+            if not aims:
+                return [first]
+            return [closer if world.stand_lateral else far]
+
+        def aim(*_a, **kw):
+            aims.append(kw["initial_target"])
+            return AimResult("hit_cast", world.capture(), drop_xy=(int(aims[-1].cx), 410))
+
+        with (
+            patch.object(ilf, "_measure_ground_shift_px", return_value=(-45, 0)),
+            patch.object(ilf, "_confirm_inland_fish", wraps=ilf._confirm_inland_fish) as confirm,
+        ):
+            result = self._run_world(
+                world, params={"max_catches": 2, "max_grid_steps": 1}, fish_detector_fn=scan,
+                aim_side_effect=aim, reel_side_effect=lambda *_a, **_kw: CastCaught(name="test"),
+                inland_segmenter=SimpleNamespace(backend="test", segment=lambda *_a, **_kw: _right_bank(
+                    710 if world.stand_lateral else 755)),
+            )
+        self.assertEqual(result.catches, 2)
+        self.assertEqual(aims, [first, closer])
+        self.assertEqual(world.stand_lateral.count(ord("D")), 1)
+        self.assertEqual(confirm.call_count, 1)
 
     def test_pond_flick_turns_for_changed_bearing_but_not_every_catch(self) -> None:
         world = _VirtualTileWorld({(0, y): "path" for y in range(-8, 1)}, route_style="line")

@@ -152,6 +152,7 @@ from maapetit.agent.inland_motion import shoreline
 from maapetit.agent.inland_patrol import Decision, PatrolGuide, Phase
 from maapetit.agent.inland_recovery import RECOVERY_SECONDS, Action, Checkpoint, PondFault, RodRecovery
 from maapetit.agent.inland_recovery import PondRuntime as Runtime
+from maapetit.agent.inland_tuning import PondPlan, choose_pond_plan, model_digest
 from maapetit.agent.navigation.beacon_nav import SPRINT_GLOW_ROI, VK_LSHIFT, _is_sprinting
 from maapetit.agent.navigation.controller import ForegroundInput, relative_camera
 from maapetit.agent.navigation.line_contour import (
@@ -390,6 +391,9 @@ class _PatrolPopupState:
     next_blurred_recovery_at: float = -999.0
     hidden_hud_miss_streak: int = 0
     hidden_hud_diag_logged: bool = False
+    empty_toast: Frame | None = None
+    toast_checked_at: float = 0.0
+    toast_generation: int = -1
 
 
 @dataclass(frozen=True)
@@ -1059,6 +1063,7 @@ class _PondPerformance:
     inference: PondInference | None = None
     scan_cost_s: float = 0.0
     fresh_scans: int = 0
+    fast_straights: int = 0
 
     @property
     def responsive(self) -> bool:
@@ -1082,6 +1087,7 @@ class _PondPerformance:
     def reset(self) -> None:
         self.scan_cost_s = 0.0
         self.fresh_scans = 0
+        self.fast_straights = 0
 
     def patrol_wait(
         self, elapsed: float, *, straight: bool, sprint: bool, tracking: bool,
@@ -1098,12 +1104,18 @@ class _PondPerformance:
         # Recover gradually after a stall. Count the entire scan, including OCR and input.
         self.scan_cost_s = elapsed if not self.fresh_scans else 0.8 * self.scan_cost_s + 0.2 * elapsed
         self.fresh_scans += 1
+        self.fast_straights = self.fast_straights + 1 if straight and elapsed <= 0.035 else 0
         if self.fresh_scans < 4:
             return original
         if not straight:
             # Keep the steering time base and a post-turn settling floor. Never accelerate pivots.
             return max(0.080, PATROL_TICK_S - elapsed) if gentle_bend else original
-        target = 1 / 30 if tracking else (1 / 20 if sprint else 1 / 15)
+        # Raise the ceiling only on sustained fresh, cheap straight scans.
+        # A single slow frame, bend, pause or repeat drops the extra tier.
+        if self.fast_straights >= 8:
+            target = 1 / 40 if tracking else (1 / 25 if sprint else 1 / 20)
+        else:
+            target = 1 / 30 if tracking else (1 / 20 if sprint else 1 / 15)
         budget = min(period, max(target, 1.35 * self.scan_cost_s))
         return max(PATROL_MIN_WAIT_S, budget - elapsed)
 
@@ -1613,7 +1625,9 @@ class _ContinuousLinePatrol:
         set_line_light(LineLight())
 
 
-def _patrol_targets(fishes: list[FishShadow], water: Frame | None, approach_shore: bool) -> list[FishShadow]:
+def _split_inland_targets(
+    fishes: list[FishShadow], water: Frame | None, approach_shore: bool,
+) -> tuple[list[FishShadow], list[FishShadow]]:
     ready: list[FishShadow] = []
     nearby: list[FishShadow] = []
     for fish in fishes:
@@ -1621,6 +1635,11 @@ def _patrol_targets(fishes: list[FishShadow], water: Frame | None, approach_shor
             ready.append(fish)
         elif approach_shore and _can_approach_inland(fish, water):
             nearby.append(fish)
+    return ready, nearby
+
+
+def _patrol_targets(fishes: list[FishShadow], water: Frame | None, approach_shore: bool) -> list[FishShadow]:
+    ready, nearby = _split_inland_targets(fishes, water, approach_shore)
     if approach_shore and water is not None and len(ready) > 1:
         # A very close fish at the grass lip can require a step that a clearer
         # same-grade neighbour does not. Keep normal school ordering otherwise.
@@ -2560,7 +2579,17 @@ def _clear_startup_blocking_popup(
 _BAG_FULL = ("背包已满", "背包空间不足", "背包已經滿", "背包已滿", "bag is full", "inventory is full", "backpack is full")
 
 
-def _pond_stop_cue(runtime: Runtime, frame: Frame, *, crop: bool) -> str | None:
+def _quiet_toast_region(region: Frame) -> bool:
+    # A single vertical road stripe has edges too. Even a short label has many
+    # horizontal contrast changes on the same row, regardless of text colour.
+    delta = cv2.absdiff(region[:, 2:], region[:, :-2])
+    flat = cv2.inRange(delta, np.zeros(3, np.uint8), np.full(3, 16, np.uint8))
+    return bool(np.count_nonzero(flat, axis=1).min() > flat.shape[1] - 10)
+
+
+def _pond_stop_cue(
+    runtime: Runtime, frame: Frame, *, crop: bool, state: _PatrolPopupState | None = None,
+) -> str | None:
     def reason(text: str) -> str | None:
         normalized = text.casefold()
         if any(word in normalized for word in _BAG_FULL):
@@ -2573,8 +2602,16 @@ def _pond_stop_cue(runtime: Runtime, frame: Frame, *, crop: bool) -> str | None:
     # Ultrawide OCR must still expand the original image before applying its anchored ROI.
     if crop and frame.shape[:2] == (720, 1280) and getattr(runtime, "capture_horizontal_scale", None) == 1.0:
         x, y, w, h = CENTER_TOAST_ROI
-        region = np.ascontiguousarray(frame[y:y + h, x:x + w])
+        region = frame[y:y + h, x:x + w].copy()
+        now = task_time.monotonic()
+        if (state is not None and state.empty_toast is not None and 0 <= now - state.toast_checked_at < 0.25
+                and (np.array_equal(state.empty_toast, region) or _quiet_toast_region(region))):
+            count("pond.stop_ocr_skipped")
+            return None
         hits = runtime.ocr(roi=(0, 0, w, h), frame=region)
+        if state is not None:
+            state.empty_toast = None if hits else region
+            state.toast_checked_at = now
         return next((msg for hit in hits if (msg := reason(hit.text))), None)
     hit = runtime.find_text(
         MULTIPLAYER_VITALITY_EXHAUSTED_KEYWORDS + _BAG_FULL, roi=CENTER_TOAST_ROI, frame=frame, ignore_case=True,
@@ -2895,7 +2932,15 @@ def _guard_patrol_frame(
 
     if awaiting_catch and is_idle_hud(f_vision, frame):
         counters.rod.pending = None
-    limit = _pond_stop_cue(runtime, frame, crop=patrol.performance.enabled)
+    # Only a normal walking tick can skip OCR. Force a fresh check after a
+    # catch, input interruption, popup, or any change in the capture mapping.
+    generation = getattr(adapter, "generation", 0)
+    walking = (patrol.walking and not awaiting_catch and generation == state.toast_generation
+               and frame.shape == (720, 1280, 3) and getattr(runtime, "capture_horizontal_scale", None) == 1.0)
+    if not walking:
+        state.empty_toast = None
+    state.toast_generation = generation
+    limit = _pond_stop_cue(runtime, frame, crop=patrol.performance.enabled, state=state if walking else None)
     if limit:
         counters.stop_reason = limit
         runtime.log(f"检测到「{limit}」提示，鱼塘自动钓鱼安全停止。")
@@ -2939,6 +2984,7 @@ def _next_school_target(
     target_quality: str,
     skip_zones: list[SkipZone],
     require_water: bool,
+    allow_approach: bool = False,
 ) -> tuple[FishShadow, Frame] | None:
     """Confirm the whole shortlist together so a vanished first choice cannot hide its neighbours."""
     candidates: list[FishShadow] = []
@@ -2961,18 +3007,17 @@ def _next_school_target(
         fishes = filter_castable_inland_fishes(
             detected, target_quality=target_quality, skip_zones=skip_zones, now=task_time.monotonic(),
         )
-        ready = [
-            f for f in fishes
-            if _same_school_bank(anchor, f, water) and is_ready_to_cast_inland(f, water_mask=water)
-        ]
-        # Rank the live frame, not a stale first choice. Two sightings in distinct frames suffice.
-        for fish in ready:
+        same_bank = [f for f in fishes if _same_school_bank(anchor, f, water)]
+        ready, nearby = _split_inland_targets(same_bank, water, allow_approach)
+        # Prefer fish already in range; a bank step still needs a second sighting.
+        shortlist = ready + nearby
+        for fish in shortlist:
             if any(
                 similar_inland_fish(prev, fish) and math.hypot(prev.cx - fish.cx, prev.cy - fish.cy) <= SCHOOL_MATCH_PX
                 for prev in candidates
             ):
                 return fish, frame
-        candidates.extend(ready)
+        candidates.extend(shortlist)
         if delay and not candidates:
             break  # A single remaining frame cannot establish a new target.
     return None
@@ -3240,9 +3285,11 @@ def _run_confirmed_school_session(
             if failures >= MAX_CONSECUTIVE_SCHOOL_FAILURES:
                 break
 
+        can_approach = approach_shore and approach_res is None
         next_confirmed = _next_school_target(
             runtime, anchor, detect_fish=detect_fish, segment_frame=segment_frame,
             target_quality=target_quality, skip_zones=skip_zones, require_water=water_mask is not None or failures > 0,
+            allow_approach=can_approach and outcome.status == "caught",
         )
         if next_confirmed is None:
             break
@@ -3251,7 +3298,7 @@ def _run_confirmed_school_session(
             # A just-landed fish can leave a second line in the water. Return
             # to the patrol guard for a fresh rod check before any more input.
             return ("continue", next_skip_until)
-        if approach_shore and approach_res is None:
+        if can_approach:
             # A near first fish can be cast directly from the line. Its more
             # distant neighbour still gets the school's one bank approach.
             water_mask = _water_mask(segment_frame(cur_frame))
@@ -3410,11 +3457,9 @@ def run_inland_lake_fishing(
         runtime.log("缺少鱼影识别 ONNX 模型 resource/model/fish/fish_det.onnx，无法启动鱼塘自动钓鱼。")
         return InlandLakeFishingResult(False, 0, 0, 0, 0, "missing_fish_model")
 
-    inference = PondInference(fish_ai if inland_seg is not None else None)
-    performance = _PondPerformance(
-        enabled=os.environ.get("MAAPETIT_POND_PERFORMANCE", "1").strip().lower() not in ("0", "off", "false", "no"),
-        inference=inference,
-    )
+    fast = os.environ.get("MAAPETIT_POND_PERFORMANCE", "1").strip().lower() not in ("0", "off", "false", "no")
+    inference = PondInference(fish_ai if fast and inland_seg is not None else None)
+    performance = _PondPerformance(enabled=fast, inference=inference)
 
     @timed_fn("detect")
     def _scan_frame(
@@ -3471,7 +3516,8 @@ def run_inland_lake_fishing(
             return detect_inland_fish_shadows(
                 img, conf_fish=INLAND_AI_ESCAPE_CONF_FISH if for_escape else INLAND_AI_CONF_FISH,
                 mask_route_line=not for_escape, water_mask=water_mask, use_inland_seg=False,
-                detector=cpu_detector, prediction=prediction, tracked=tracked, diagnostics=diagnostics,
+                detector=cpu_detector or fish_ai, prediction=prediction, tracked=tracked, diagnostics=diagnostics,
+                sunset=inference.sunset,
             )
         except (OSError, OrtCtypesError, cv2.error) as exc:
             if cpu_detector is not None:
@@ -4171,25 +4217,47 @@ def run_inland_lake_fishing(
                 get_reticle_classifier()
             except (OSError, cv2.error, OrtCtypesError) as exc:
                 runtime.log(f"鱼塘落点模型预加载失败，将按原流程加载：{exc}", detail=True)
-        if guide and os.getenv("MAAPETIT_POND_MEMORY", "1") != "0":
-            try:
-                model_path = getattr(inland_seg, "model_path", None)
-                model = seg_backend
-                if model_path is not None:
-                    with Path(model_path).open("rb") as stream:
-                        model = hashlib.file_digest(stream, "sha256").hexdigest()[:20]
-                device = (model, seg_backend, getattr(getattr(runtime, "viewport", None), "frame_size", None),
-                          os.cpu_count(), os.getenv("MAAPETIT_HUMANIZE_MOUSE"), performance.enabled)
-                guide.route = RouteMemory(
-                    (getattr(tracker, "root", None) or app_root()) / "config" / "pond_memory",
-                    model=model, device=hashlib.sha256(str(device).encode()).hexdigest()[:20],
-                    relearn=os.getenv("MAAPETIT_POND_RELEARN") == "1",
-                    log=lambda message: runtime.log(message, detail=True, after_stop=True),
+        memory_enabled = guide is not None and os.getenv("MAAPETIT_POND_MEMORY", "1") != "0"
+        relearn = os.getenv("MAAPETIT_POND_RELEARN") == "1"
+        frame_size = getattr(getattr(runtime, "viewport", None), "frame_size", None)
+        plan_label = ""
+        try:
+            root = (getattr(tracker, "root", None) or app_root()) / "config" / "pond_memory" if memory_enabled else None
+            model_path = getattr(inland_seg, "model_path", None)
+            model = model_digest(Path(model_path)) if root and model_path is not None else seg_backend
+            if (performance.enabled and inland_segmenter is None and fish_detector_fn is None
+                    and cpu_detector is None and fish_ai is not None and inland_seg is not None
+                    and start_frame is not None and not runtime.stopped):
+                generation = adapter.generation
+                selected = choose_pond_plan(
+                    PondPlan(fish_ai, inland_seg), start_frame, root=root, water_digest=model,
+                    frame_size=frame_size, relearn=relearn,
+                    cancelled=lambda: runtime.stopped or generation != adapter.generation,
+                    log=lambda message: runtime.log(message, detail=True),
                 )
-            except NavigationError:  # Includes TaskStopped.
-                raise
-            except (OSError, ValueError, TypeError) as exc:
-                runtime.log(f"[鱼塘记忆] 初始化失败，改用实时巡逻（{type(exc).__name__}）。")
+                fish_ai, inland_seg = selected.fish, selected.water
+                seg_backend, plan_label = inland_seg.backend, selected.label
+                inference.close()
+                inference = PondInference(fish_ai, parallel=selected.parallel)
+                if selected.parallel:
+                    inference.enable_sunset()
+                performance.inference = inference
+                cache.clear()  # Do not carry startup masks across a change of model.
+            if guide and root:
+                device = (model, seg_backend, frame_size, os.cpu_count(), os.getenv("MAAPETIT_HUMANIZE_MOUSE"),
+                          performance.enabled, plan_label)
+                guide.route = RouteMemory(
+                    root, model=model, device=hashlib.sha256(str(device).encode()).hexdigest()[:20],
+                    relearn=relearn, log=lambda message: runtime.log(message, detail=True, after_stop=True),
+                )
+        except NavigationError:  # Includes TaskStopped.
+            raise
+        except (OSError, ValueError, TypeError) as exc:
+            runtime.log(f"[鱼塘记忆] 初始化失败，改用实时巡逻（{type(exc).__name__}）。")
+        if runtime.stopped:
+            counters.stop_reason = "手动停止"
+            counters.telemetry_stop_reason = "stopped"
+            return InlandLakeFishingResult(False, 0, 0, 0, 0, "stopped")
         stop_ctrl.start()
         checkpoint("初始化完成")
         account = tracker.try_detect_account(runtime, frame=start_frame)
@@ -4207,6 +4275,8 @@ def run_inland_lake_fishing(
         }.get(target_quality, target_quality)
         sprint_zh = "直道自动奔跑" if enable_sprint else "全程步行"
         seg_zh = f"AI 语义分割({inland_seg.backend})" if inland_seg is not None else "纯白线视觉"
+        if plan_label:
+            seg_zh += f"，{plan_label}"
         if footprints_vision is not None and footprints_vision.ready:
             fp_zh = (
                 f"，每日 {footprints_state.normalized_scheduled_time} 定时领足迹"
