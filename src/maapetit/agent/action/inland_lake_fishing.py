@@ -156,7 +156,7 @@ from maapetit.agent.inland_fishing_vision import (
 )
 from maapetit.agent.inland_inference import PondInference
 from maapetit.agent.inland_memory import RouteMemory
-from maapetit.agent.inland_motion import shoreline
+from maapetit.agent.inland_motion import GroundMotion, shoreline
 from maapetit.agent.inland_patrol import Decision, PatrolGuide, Phase, is_parallel_lane
 from maapetit.agent.inland_recovery import (
     MAX_CONSECUTIVE_SCHOOL_FAILURES, RECOVERY_SECONDS, Action, Checkpoint, PatrolProgress,
@@ -248,6 +248,8 @@ ESCAPE_MISS_STREAK: int = 3
 ESCAPE_EMPTY_MISS_STREAK: int = 5
 ESCAPE_MIN_WATER_PX_FOR_EMPTY: int = 10000
 RECAST_SEARCH_RADIUS_PX: float = 300.0
+RANGE_SWITCH_NEAR_PX = 285.0
+RANGE_SWITCH_SEPARATION_PX = 145.0  # Must cover RouteRecast.observe's association radius.
 MAX_AIM_INPUT_FAILURES: int = 3
 SCHOOL_GUARD_INTERVAL: int = 5
 MAX_MISSING_LINE_TICKS: int = 12
@@ -311,6 +313,7 @@ _INLAND_CAST_REEL_POLICY = CastReelPolicy(
     red_line_bounds=COAST_RED_LINE_ROI,
     recheck_before_retract=True,
     guard_recast=True,
+    dim_bite_fallback=True,
 )
 
 
@@ -361,6 +364,7 @@ class _SessionCounters:
     post_eat_grace_until: float = 0.0
     diagnostics: Counter[str] | None = None
     range_retry: RouteRecast | None = None
+    range_switch_at_catch: int = -1
     fish_retry_pending: bool = False
     hud_recheck_false_stops: int = 0
 
@@ -1920,6 +1924,40 @@ def _patrol_targets(fishes: list[FishShadow], water: Frame | None, approach_shor
     return ready + nearby
 
 
+@dataclass
+class _RangeSwitch:
+    origin: FishShadow
+    stationary: bool = False
+
+
+def _range_alternatives(
+    origin: FishShadow, visible: list[FishShadow], water: Frame | None, *, stationary: bool = False,
+) -> list[FishShadow]:
+    """A returning or approaching fish takes precedence over a new same-bank target."""
+    if origin.is_gold or water is None or water.ndim != 2 or not water.size:
+        return []
+    h, w = water.shape
+    choices = []
+    found_original = False
+    for fish in visible:
+        if math.hypot(fish.cx - origin.cx, fish.cy - origin.cy) <= RANGE_SWITCH_SEPARATION_PX:
+            if (not stationary or found_original or not similar_inland_fish(origin, fish)
+                    or fish.dist_to_player < origin.dist_to_player):
+                return []
+            found_original = True
+            continue
+        if (fish.dist_to_player > RANGE_SWITCH_NEAR_PX or at_inland_frame_edge(fish.cx, fish.cy)
+                or not _ready_from_here(fish, water) or not _same_school_bank(origin, fish, water)):
+            continue
+        x, y = round(fish.cx * w / 1280), round(fish.cy * h / 720)
+        if not (6 <= x < w - 6 and 6 <= y < h - 6 and water[y, x]):
+            continue
+        patch = water[y - 6:y + 7, x - 6:x + 7]
+        if np.count_nonzero(patch) >= 0.90 * patch.size:
+            choices.append(fish)
+    return choices
+
+
 def _confirm_inland_fish(
     runtime: Runtime,
     candidate: FishShadow | list[FishShadow],
@@ -1931,6 +1969,7 @@ def _confirm_inland_fish(
     segment_frame: Callable[[Frame], InlandSegResult | None] | None = None,
     approach_shore: bool = False,
     require_water: bool = False,
+    switch_from: _RangeSwitch | None = None,
 ) -> tuple[FishShadow, Frame] | None:
     """Confirm the patrol shortlist together; a direct-cast retry still locks one fish."""
     candidates: list[FishShadow] = [candidate] if isinstance(candidate, FishShadow) else candidate
@@ -1947,6 +1986,9 @@ def _confirm_inland_fish(
         last_frame_at = task_time.monotonic()
         if frame is None:
             continue
+        if switch_from is not None and (moving_frame is None or segment_frame is None
+                or np.array_equal(moving_frame[120:600:4, 200:1080:4], frame[120:600:4, 200:1080:4])):
+            continue  # A repeated capture cannot confirm a different target.
         # Project before filtering weak proposals. Once the ground has moved,
         # the only strong detection at the old coordinates may be a neighbour.
         shift = _measure_ground_shift_px(moving_frame, frame) if moving_frame is not None else None
@@ -1956,7 +1998,14 @@ def _confirm_inland_fish(
         else:
             shift = None
             expected = candidates
-        hits = detect_fish.scan(frame, expected) if isinstance(detect_fish, TrackingFishDetector) else detect_fish(frame)
+        tracked = expected
+        origin = switch_from.origin if switch_from is not None else None
+        if origin is not None:
+            # Project both sides of the hand-off. A weak returning fish must remain detectable.
+            if shift is not None:
+                origin = replace(origin, cx=origin.cx + shift[0], cy=origin.cy + shift[1])
+            tracked = [*expected, origin]
+        hits = detect_fish.scan(frame, tracked) if isinstance(detect_fish, TrackingFishDetector) else detect_fish(frame)
         fishes = filter_castable_inland_fishes(
             hits, target_quality=target_quality, skip_zones=skip_zones, now=task_time.monotonic(),
         )
@@ -1965,7 +2014,12 @@ def _confirm_inland_fish(
             if require_water and water is None:
                 continue  # Only a new capture can confirm a missing shoreline.
             live = fishes
-            fishes = _patrol_targets(live, water, approach_shore)
+            if switch_from is not None and origin is not None:
+                fishes = _range_alternatives(origin, live, water, stationary=switch_from.stationary)
+                if not fishes:
+                    return None  # Keep the original retry live if the alternate lost its clearance.
+            else:
+                fishes = _patrol_targets(live, water, approach_shore)
             if attempt == 1 and not fishes and water is not None:
                 # A one-pixel Y change can switch casting bands. Wait once, but never
                 # authorize a cast from the previous band's larger radius.
@@ -1978,13 +2032,16 @@ def _confirm_inland_fish(
                 )
         if not fishes:
             continue
+        strict = shift is not None or switch_from is not None
         for fish in expected:
             matched = match_fish_shadow(
-                fishes if shift is None else [f for f in fishes if similar_inland_fish(fish, f)],
-                (fish.cx, fish.cy), max_distance=FISH_CONFIRM_MATCH_PX if shift is None else SCHOOL_MATCH_PX,
+                [f for f in fishes if similar_inland_fish(fish, f)] if strict else fishes,
+                (fish.cx, fish.cy), max_distance=SCHOOL_MATCH_PX if strict else FISH_CONFIRM_MATCH_PX,
                 is_gold=fish.is_gold,
             )
             if matched is not None:
+                if switch_from is not None and origin is not None:
+                    switch_from.origin = origin  # Cool down the original in the stopped view.
                 return matched, frame
     return None
 
@@ -2450,6 +2507,18 @@ def _record_pond_catch(
     )
 
 
+def _flick_aim_budget(fish: FishShadow, performance: _PondPerformance | None) -> float | None:
+    """Shorten only uncomplicated flicks; the servo owns the unchanged hard deadline."""
+    if (fish.is_gold or performance is None or not performance.responsive
+            or wall_time.perf_counter() - performance.target_scan_at > FISH_CONFIRM_SETTLE_S
+            or at_inland_frame_edge(fish.cx, fish.cy)
+            or fish.dist_to_player + SHORE_APPROACH_REACH_PX >= inland_cast_limit_px(fish.cy)):
+        return None
+    if fish.dist_to_player <= DIRECT_CAST_MAX_DISTANCE_PX:
+        return 3.4
+    return 3.9 if fish.dist_to_player <= 340.0 else None
+
+
 def _fish_confirmed_target(
     runtime: Runtime,
     adapter: ForegroundInput,
@@ -2580,6 +2649,10 @@ def _fish_confirmed_target(
                 fishing_vision,
                 mode="strict",
                 initial_target=cur_target,
+                soft_timeout_s=(
+                    _flick_aim_budget(cur_target, performance)
+                    if direct_first_move and not retry and target_quality != "gold_only" else None
+                ),
                 ocean_side=ocean_side,
                 cancel_direction=cancel_dir,
                 target_quality=target_quality,
@@ -2593,7 +2666,9 @@ def _fish_confirmed_target(
                 approach_tuning=performance.aim_tuning if performance else _INLAND_AIM_TUNING,
                 initial_evidence_frame=cur_frame,
             )
-        if direct_first_move:
+        # A solid lock is not a catch. Keep its gain provisional through the reel and any late receipt.
+        pending_flick = direct_first_move and aim_res.status == "hit_cast" and not runtime.stopped
+        if direct_first_move and not pending_flick:
             adaptive_tracker.finish_flick(runtime, aim_res)
         if counters.diagnostics is not None:
             counters.diagnostics["aim_attempts"] += 1
@@ -2692,6 +2767,12 @@ def _fish_confirmed_target(
                 on_timeout=counters.note_timeout,
                 retract_fn=retract, verify_dialogue=counters.rod.dialogue_safe,
             )
+            if pending_flick:
+                caught = isinstance(loop_outcome, CastCaught) or counters.catches > before_catch
+                if caught and adapter.generation == aim_generation:
+                    adaptive_tracker.finish_flick(runtime, aim_res)
+                else:
+                    adaptive_tracker.discard_flick()
             if not isinstance(loop_outcome, CastMiss) or loop_outcome.cause != "cast_unconfirmed":
                 counters.progress.advanced()
             if counters.catches > before_catch:
@@ -4521,6 +4602,8 @@ def run_inland_lake_fishing(
         last_checkpoint = task_time.monotonic()
         empty_frames = 0
         water_rechecked = False
+        switch_motion: GroundMotion | None = None
+        switch_sample_at = 0.0
         recheck_since: float | None = None
         fast_recheck_until = 0.0
         recovery_trace: deque[str] = deque(maxlen=33)
@@ -4834,6 +4917,7 @@ def run_inland_lake_fishing(
                     continue
                 castable = []
             retry = counters.range_retry
+            switch_from = None
             if retry is not None:
                 if retry.expired(patrol.walk_seconds, now_t):
                     runtime.log("沿白线未能靠近原鱼影，结束本次越界追踪。", detail=True)
@@ -4844,9 +4928,24 @@ def run_inland_lake_fishing(
                     progress.failed_targets += 1  # No recast was attempted; count this abandoned target once.
                     castable = []
                 else:
-                    matches = (f for f in castable if similar_inland_fish(retry.target, f))
+                    visible = castable
+                    matches = (f for f in visible if similar_inland_fish(retry.target, f))
                     closer = retry.observe(matches, patrol.walk_seconds)
                     castable = [closer] if closer is not None else []
+                    if switch_motion is not None and closer is None and now_t >= switch_sample_at:
+                        if not patrol.walking:
+                            switch_motion.reset()
+                        # At 40 Hz a single frame can be below GroundMotion's 5 px noise floor.
+                        switch_sample_at = now_t + PATROL_WALK_PERIOD_S
+                        step = switch_motion.sample(frame, now_t, water_mask)
+                        if (step is not None and step[1] <= 0.6 and now_t - retry.started_at >= 0.50
+                                and patrol.walk_seconds - retry.start_walk >= 0.16
+                                and not cooling and plan.found and not plan.at_dead_end):
+                            stationary = retry.target in visible and retry.target.dist_to_player >= retry.start_distance
+                            castable = _range_alternatives(retry.target, visible, water_mask, stationary=stationary)
+                            if castable:
+                                switch_from = _RangeSwitch(retry.target, stationary)
+                                switch_motion = None  # One stop for a possible hand-off per retry.
             scan_counts["frames"] += 1
             scan_counts["detected"] += len(detected)
             scan_counts["filtered"] += len(detected) - len(castable)
@@ -4887,6 +4986,7 @@ def run_inland_lake_fishing(
                         ready_fishes,
                         detect_fish,
                         moving_frame=moving_frame,
+                        switch_from=switch_from,
                         segment_frame=_segment_water_only,
                         approach_shore=approach_shore,
                         require_water=inland_seg is not None,
@@ -4905,7 +5005,18 @@ def run_inland_lake_fishing(
                             diagnostics["confirmed"] += 1
                         if adapter.generation != patrol_generation:
                             continue
-                        if counters.range_retry is not None:
+                        if switch_from is not None and retry is not None:
+                            now = task_time.monotonic()
+                            if retry.expired(patrol.walk_seconds, now):
+                                continue  # Expire through the existing failure and cooldown path.
+                            skip_zones.append(FishCooldown.from_fish(
+                                switch_from.origin, now + SKIP_ZONE_OUT_OF_RANGE_TTL_S,
+                            ))
+                            counters.range_retry = None  # The new fish owns its own retry, not the old one's.
+                            counters.range_switch_at_catch = counters.catches
+                            progress.failed_targets += 1
+                            runtime.log("越界原鱼影尚未靠近，已复核同岸近鱼，切换目标。", detail=True)
+                        elif counters.range_retry is not None:
                             runtime.log("沿白线已靠近原鱼影，复核通过，补抛一次。", detail=True)
                         checkpoint("离线前")
                         progress.invalidate_view()
@@ -4953,6 +5064,13 @@ def run_inland_lake_fishing(
                             sampler=sampler,
                             cast_strategy_key=cast_strategy.key,
                             flick_profile=flick_profile,
+                        )
+                        # Another failure cannot start a chain of substitutions without a real catch.
+                        retry = counters.range_retry
+                        switch_motion = (
+                            GroundMotion() if retry is not None and not retry.target.is_gold
+                            and target_quality != "gold_only" and counters.range_switch_at_catch != counters.catches
+                            and not progress.failed_targets else None
                         )
                         if adapter.generation == patrol_generation and counters.catches > (
                             recovery.checkpoint.catches if recovery.checkpoint else 0

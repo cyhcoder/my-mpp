@@ -452,13 +452,17 @@ class CoastalAdaptiveTracker:
         self._correction_gain: dict[int, list[float]] = {}
         self._flick_overshoots = 0
 
+    def discard_flick(self) -> None:
+        """Roll back provisional corrections without undoing the overshoot safety brake."""
+        if self._flick_trial is not None:
+            self._correction_gain = self._flick_trial.previous_candidates
+            self._flick_trial = None
+
     def begin_flick(
         self, runtime: RuntimeProtocol, mode: Literal["coastal", "pond"], *, account_profile: bool = False,
     ) -> None:
         """Load once per capture geometry, after the first real screenshot."""
-        if self._flick_trial is not None:
-            # An interrupted cast may not have reached finish_flick.
-            self._correction_gain = self._flick_trial.previous_candidates
+        self.discard_flick()  # An interrupted cast may not have reached settlement.
         viewport = getattr(runtime, "frame_viewport", None)
         # Pond profiles already seed normalized gains per account and save only after a catch.
         size = viewport.content_size if viewport is not None else None
@@ -481,7 +485,7 @@ class CoastalAdaptiveTracker:
         )
 
     def finish_flick(self, runtime: RuntimeProtocol, result: AimResult) -> None:
-        trial, self._flick_trial = self._flick_trial, None
+        trial = self._flick_trial
         if trial is None:
             return
         cache = self._flick_cache
@@ -490,13 +494,14 @@ class CoastalAdaptiveTracker:
         if trial.content_size != (viewport.content_size if viewport is not None else None):
             reason = "分辨率改变"
         if result.status != "hit_cast" or runtime.stopped or reason:
-            self._correction_gain = trial.previous_candidates
+            self.discard_flick()
             if not runtime.stopped:
                 runtime.log(
                     f"甩狙跳过学习（{result.cancel_reason or reason or result.status}），"
                     f"保留稳定倍率 {self.reticle_gain or (3.2, 3.2)}。", detail=True,
                 )
             return
+        self._flick_trial = None
         x, y = trial.values
         if x is None and y is None:
             return
@@ -3761,6 +3766,30 @@ class _PondCastLock:
     outside: tuple[float, float] | None = None
     last_crc: int | None = None
     last_gold: _TrackedFish | None = None
+    unique_fix: bool = False
+    covered_ring: tuple[int, int] | None = None
+
+    def covered_hit(
+        self, ret: CastReticle, target: _TrackedFish, raw: list[FishShadow], now: float, checked_at: float,
+    ) -> bool:
+        """Two fresh, steady highlights can cover a uniquely identified ordinary fish."""
+        previous, self.covered_ring = self.covered_ring, None
+        # Inspect unfiltered detections: a wrong-grade or wrong-size neighbour is not empty water.
+        nearby = sum(math.hypot(f.cx - target.x, f.cy - target.y) <= _CAST_TARGET_HIT_RADIUS for f in raw)
+        if target.live_synced and target.last_seen_at == now:
+            self.unique_fix = nearby == 1 and not target.is_gold and ret.state != "red"
+            return False
+        if (not self.unique_fix or nearby or ret.state != "hit" or self.last_crc is None
+                or checked_at - target.last_seen_at > _POND_TARGET_TTL_S
+                or ret.coverage < 0.72 or ret.transitions > 6
+                or math.hypot(ret.cx - target.x, ret.cy - target.y) > _COASTAL_CAST_CENTER_MIN_OFFSET):
+            self.unique_fix = False
+            return False
+        self.covered_ring = (ret.cx, ret.cy)
+        if previous is None:
+            return False
+        self.unique_fix = False
+        return math.dist(previous, self.covered_ring) <= _CAST_DIRECT_DRIFT_PX
 
     def reset(self) -> None:
         self.anchor = self.outside = None
@@ -3958,6 +3987,7 @@ class _ReticleServo:
     ) -> None:
         self._tuning = tuning
         self.flick = flick
+        self.limited_flick = False
         # A long or short first move alone does not prove that sensitivity changed.
         # Require agreement from the next independent correction in this cast.
         self._gain_candidate: dict[int, tuple[int, float]] = {}
@@ -4210,6 +4240,11 @@ class _ReticleServo:
         if not self.calibrated:
             scale_boost = min(scale_boost, tuning.first_fraction if tuning else 0.78)
             max_dx = min(max_dx, tuning.far_caps[0] if tuning else 360)
+        if self.limited_flick:
+            # Scale the original vector. Clipping each axis first distorts shallow diagonals at high gain.
+            dx_raw, dy_raw = ex * self.gain_x * scale_boost, ey * self.gain_y * scale_boost
+            scale = max(1.0, abs(dx_raw) / min(320, max_dx), abs(dy_raw) / min(210, max_dy))
+            return round(dx_raw / scale), round(dy_raw / scale)
         dx = int(max(-max_dx, min(max_dx, round(ex * self.gain_x * scale_boost))))
         # Note: relative_camera caps |dy| <= 300; stay safely within +-260.
         dy = int(max(-max_dy, min(max_dy, round(ey * self.gain_y * scale_boost))))
@@ -4224,7 +4259,8 @@ class _ReticleServo:
         probe_x = phase.anchor[0] + off_x * phase.scale
         probe_y = phase.anchor[1] + off_y * phase.scale
         dx = int(max(-320, min(320, round((probe_x - ret.cx) * self.gain_x))))
-        dy = int(max(-220, min(220, round((probe_y - ret.cy) * self.gain_y))))
+        y_limit = 210 if self.limited_flick else 220
+        dy = int(max(-y_limit, min(y_limit, round((probe_y - ret.cy) * self.gain_y))))
         return (dx, dy)
 
     def try_nudge_with_rollback(
@@ -5085,6 +5121,7 @@ def aim_and_cast_reticle(
     ocean_side: str | None = None,
     fallback_hold_s: float = 0.35,
     timeout_s: float = 4.5,
+    soft_timeout_s: float | None = None,
     target_quality: str = "all",
     fish_detector: Callable[[Frame], list[FishShadow]] | None = None,
     cancel_direction: str | None = None,
@@ -5131,7 +5168,7 @@ def aim_and_cast_reticle(
     lead_s = 0.45
     if (approach_tuning is not None and approach_tuning.track_initial_target
             and initial_target is not None and verify_fish_before_release):
-        # Neither pond strategy may release on a stable but empty foreground ring.
+        # An unverified ring alone never establishes a pond target.
         pond_lock = _PondCastLock(
             required_frames=3 if direct_pending else 2,
             close_target=initial_target.dist_to_player <= approach_tuning.close_target_px,
@@ -5209,17 +5246,6 @@ def aim_and_cast_reticle(
                 fishes = fish_detector.scan(img, (anchor,))
             else:
                 fishes = fish_detector(img)
-            if exclude_xy is not None and not first_live_snap:
-                ex, ey = exclude_xy
-                # A dashed ring can overlap a live swimming fish for several
-                # frames. Keep its track, but never follow the glow at center.
-                return [
-                    f for f in fishes if abs(f.cx - ex) > 72.0 or abs(f.cy - ey) > 50.0
-                    or (pond_lock is not None and current is not None and current.live_synced
-                        and current.is_gold == f.is_gold and current.area * 0.5 <= f.area_px <= current.area * 2
-                        and math.hypot(f.cx - ex, f.cy - ey) >= 12.0
-                        and math.hypot(f.cx - current.x, f.cy - current.y) <= 35.0)
-                ]
             return fishes
         if cached_ocean is None:
             cached_ocean = segment_open_ocean(img, tracker=active_tracker)
@@ -5240,6 +5266,11 @@ def aim_and_cast_reticle(
         runtime.sleep(max(0.18, min(0.25, fallback_hold_s)))
         aim_started_at = task_time.monotonic()
         aim_deadline = aim_started_at + timeout_s
+        soft_deadline = aim_deadline
+        if (soft_timeout_s is not None and 0 < soft_timeout_s < timeout_s and trace_approach
+                and pond_lock is not None and initial_target is not None and not initial_target.is_gold):
+            soft_deadline = aim_started_at + soft_timeout_s
+        last_sample_at = aim_started_at
         loop_exit: _LoopExit | None = None
 
         while task_time.monotonic() < aim_deadline and not runtime.stopped:
@@ -5260,6 +5291,8 @@ def aim_and_cast_reticle(
             evidence.last_ret = ret
             if ret is None or ret.state != "red":
                 red_streak = 0
+            if pond_lock is not None and (ret is None or ret.state != "hit"):
+                pond_lock.covered_ring = None
             if abort_check is not None:
                 abort_reason = abort_check(frame, ret)
                 if abort_reason:
@@ -5269,6 +5302,11 @@ def aim_and_cast_reticle(
                         target=_phase_target(phase),
                     )
                     break
+            if soft_deadline < aim_deadline:
+                # A slow scan or a solid lock deserves the entire original confirmation window.
+                if now_t - last_sample_at >= 0.25 or (ret is not None and ret.state == "hit"):
+                    soft_deadline = aim_deadline
+                last_sample_at = now_t
             if settle_until:
                 deadline, settle_until = settle_until, 0.0
                 if not servo.movement_arrived(ret):
@@ -5281,6 +5319,9 @@ def aim_and_cast_reticle(
                 current = _phase_target(phase)
                 if pond_lock is not None and (current is None or not pond_lock.hold_through_gap(None, current, now_t)):
                     pond_lock.reset()
+                if pond_lock is not None and direct_pending:
+                    direct_pending = False
+                    servo.limited_flick = True
                 missing_ret_streak += 1
                 max_missing = 7 if unhide_upward_on_miss else 6
                 if debug_hud.is_active():
@@ -5444,6 +5485,13 @@ def aim_and_cast_reticle(
                     runtime.sleep(_CAST_DIRECT_SAMPLE_GAP_S)
                     continue
 
+            # Short steps at the casting limit also need the normal three observations for a retry.
+            if (soft_deadline < aim_deadline and now_t >= soft_deadline and ret.state == "miss"
+                    and not servo.is_clamped(ret)):
+                runtime.log("鱼塘甩狙：常规瞄准预算已用完，取消本次瞄准。", detail=True)
+                loop_exit = _ExitNeedCancelPull(reason="timeout", abort_triggered=False, target=cur_target)
+                break
+
             # Gate incidental gold-target hits before the final release check. Ordinary casts
             # must not be gated against pre-aim coordinates: holding LMB shifts the camera
             # by ~70-190 px, and the game's solid ring can lock well off the fish center.
@@ -5521,17 +5569,31 @@ def aim_and_cast_reticle(
             # Cache ocean_mask once on the locked aiming camera (~3x faster loop) and mask out the
             # active cast reticle itself so its glowing ring/halo on dark night water is never
             # self-detected as a moving fish shadow.
+            covered = False
             if not rechecked:
                 ret_exclude = (float(ret.cx), float(ret.cy)) if ret.state in ("hit", "miss") else None
                 if pond_lock is not None and ret.state == "hit":
                     ret_exclude = None
-                all_fishes = _scan_fish(frame, ret_exclude, _phase_first_live_snap(phase))
+                first_snap = _phase_first_live_snap(phase)
+                raw_fishes = _scan_fish(frame, ret_exclude, first_snap)
+                all_fishes = raw_fishes
+                if fish_detector is not None and ret_exclude is not None and not first_snap:
+                    # Exclude ring glow from steering only. A masked neighbour still vetoes a blind release.
+                    ex, ey = ret_exclude
+                    all_fishes = [
+                        f for f in raw_fishes if abs(f.cx - ex) > 72.0 or abs(f.cy - ey) > 50.0
+                        or (pond_lock is not None and cur_target is not None and cur_target.live_synced
+                            and cur_target.is_gold == f.is_gold and cur_target.area * 0.5 <= f.area_px <= cur_target.area * 2
+                            and math.hypot(f.cx - ex, f.cy - ey) >= 12.0
+                            and math.hypot(f.cx - cur_target.x, f.cy - cur_target.y) <= 35.0)
+                    ]
                 if pond_lock is not None and cur_target is not None:
                     all_fishes = pond_lock.candidates(ret, all_fishes, cur_target, now_t, quality_policy)
                     if isinstance(fish_detector, TrackingFishDetector) and fish_detector.frame_crc is not None:
                         crc = fish_detector.frame_crc()
                         if ret.state == "hit" and crc is not None and crc == pond_lock.last_crc:
                             # A cached scan is not another release vote or confirmation of a slip.
+                            pond_lock.covered_ring = None
                             if now_t - cur_target.last_seen_at > _POND_TARGET_TTL_S:
                                 pond_lock.reset()
                             servo.clear_history()
@@ -5548,14 +5610,20 @@ def aim_and_cast_reticle(
                     quality_policy=quality_policy,
                     runtime=runtime,
                 )
-                if pond_lock is not None and any(f.is_gold for f in all_fishes):
-                    matched = _phase_target(phase)
-                    if matched is not None and matched.live_synced and matched.last_seen_at == now_t:
+                if pond_lock is not None and (matched := _phase_target(phase)) is not None:
+                    if matched.live_synced and matched.last_seen_at == now_t and any(f.is_gold for f in all_fishes):
                         pond_lock.last_gold = matched
+                    if trace_approach and quality_policy != "gold_only":
+                        covered = pond_lock.covered_hit(ret, matched, raw_fishes, now_t, task_time.monotonic())
 
             if pond_lock is not None and isinstance(phase, (_ApproachTarget, _MicroProbing)):
                 target = phase.target
                 decision = pond_lock.observe(ret, target, now_t)
+                if covered and decision == "wait":
+                    runtime.log("鱼塘锁鱼复核：已确认的鱼影被连续两帧稳定实线遮挡，松手抛竿。", detail=True)
+                    decision = "release"
+                    if trial is not None:
+                        trial.rejected = "实线遮挡"
                 if decision == "lost":
                     reason = "切换视角后未匹配" if not target.live_synced else "跟踪超时"
                     runtime.log(
@@ -5565,7 +5633,15 @@ def aim_and_cast_reticle(
                     )
                     loop_exit = _ExitNeedCancelPull(reason="target_lost", abort_triggered=ret.state == "red", target=target)
                     break
-                if decision == "wait":
+                # Losing the first aiming-camera fix consumes the long flick. A later match
+                # or a large residual after the flick must be approached one observation at a time.
+                if trace_approach and ((direct_pending and not target.live_synced) or (
+                    landed and math.hypot(ret.cx - target.x, ret.cy - target.y) > _CAST_DIRECT_MIN_DISTANCE
+                )):
+                    direct_pending = False
+                    servo.limited_flick = True
+                    runtime.log("鱼塘甩狙：首段未锁稳，改为限幅分段纠偏。", detail=True)
+                if decision == "wait" or (servo.limited_flick and decision == "steer" and target.last_seen_at != now_t):
                     # A stationary check is not another sample of the last mouse move.
                     servo.clear_history()
                     period = 0.05
@@ -5650,6 +5726,8 @@ def aim_and_cast_reticle(
                         loop_exit = _ExitNeedCancelPull(reason="timeout", abort_triggered=False, target=target)
                         break
                     retrying = True
+                if servo.limited_flick and trial is not None:
+                    trial.rejected = "首段未锁稳"
                 reason = "首段直达" if step_outcome.direct else "闭环纠偏"
                 if isinstance(phase, _MicroProbing):
                     reason = "微扫" if phase.step else "收心纠偏"

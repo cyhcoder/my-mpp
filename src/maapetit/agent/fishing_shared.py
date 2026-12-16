@@ -10,6 +10,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, assert_never
+import zlib
 
 from maapetit.agent import debug_hud, fishing_vision as _fv, food_vision as _food_v
 from maapetit.agent.fishing_vision import (
@@ -483,20 +484,76 @@ BiteWaitOutcome = (
 )
 
 
+@dataclass(frozen=True)
+class _DimBiteEvidence:
+    at: float
+    cx: int
+    cy: int
+    signature: int
+    generation: int | None
+
+
+@dataclass
+class _DimBiteProbe:
+    """One confirmed cast, shared by regular polls and the final pre-retract capture."""
+
+    vision: _fv.FishingVision
+    ready_at: float
+    next_at: float = 0.0
+    pending: _DimBiteEvidence | None = None
+
+    def check(self, runtime: RuntimeProtocol, frame: Frame, now: float, *, final: bool = False) -> BiteHit | None:
+        # The last chance before a pull may skip the poll interval, never the splash delay.
+        if now < self.ready_at or (not final and now < self.next_at) or runtime.stopped:
+            return None
+        self.next_at = now + 0.135
+        previous, self.pending = self.pending, None
+        if not self.vision.rod_action_ready or not self.vision.tool_tab_ready:
+            return None
+        hit = self.vision.detect_dim_bite(frame)
+        # Only pay for the additional HUD checks on a plausible template match.
+        if (hit is None or runtime.stopped or not _fv.is_cast_line_active(self.vision, frame)
+                or _fv.has_fishing_blocking_popup_cue(frame) or _fv.is_map_overlay_frame(frame)
+                or _fv.detect_incoming_call_popup(frame) is not None):
+            return None
+        if hit.cc_score >= 0.955 and hit.sq_score >= 0.92:
+            return hit
+
+        # A capture buffer may be overwritten in place or a frozen frame copied verbatim.
+        signature = zlib.crc32(frame if frame.flags.c_contiguous else frame.tobytes())
+        generation = getattr(runtime, "_viewport_generation", None)
+        x, y, w, h = hit.box
+        cx, cy = x + w // 2, y + h // 2
+        if previous is not None and generation == previous.generation:
+            if signature == previous.signature:
+                self.pending = previous  # A duplicate must not renew the confirmation window.
+                return None
+            if 0 < now - previous.at <= 0.42 and (cx - previous.cx) ** 2 + (cy - previous.cy) ** 2 <= 30 ** 2:
+                return hit
+        self.pending = _DimBiteEvidence(now, cx, cy, signature, generation)
+        return None
+
+
 def _late_bite(
     runtime: RuntimeProtocol, vision: FishingVisionProtocol, detector: DialogueDetectorProtocol,
-) -> BiteDetected | BiteEarlyDialogue | BiteStopped | None:
+    dim_probe: _DimBiteProbe | None, duration_expired_fn: Callable[[], bool],
+) -> BiteDetected | BiteEarlyDialogue | BiteStopped | BiteDurationReached | None:
     if runtime.stopped:
         return BiteStopped()
     latest = runtime.capture()
     if runtime.stopped:
         return BiteStopped()
     hit = vision.detect_bite(latest)
-    if hit is not None:
-        return BiteDetected(hit, latest)
-    if detector.detect(latest) is not None:
-        return BiteEarlyDialogue(latest)
-    return None
+    if hit is None:
+        if detector.detect(latest) is not None:
+            return BiteEarlyDialogue(latest)  # Settle a catch already received even at the deadline.
+        if dim_probe is not None:
+            hit = dim_probe.check(runtime, latest, task_time.monotonic(), final=True)
+    if runtime.stopped:
+        return BiteStopped()
+    if dim_probe is not None and duration_expired_fn():
+        return BiteDurationReached(frame=latest)
+    return BiteDetected(hit, latest) if hit is not None else None
 
 
 def wait_for_bite(
@@ -513,6 +570,7 @@ def wait_for_bite(
     check_escape: Callable[[Frame, float, float], bool] = _never_escaped,
     reset_escape: Callable[[], None] = _noop,
     poll_period_s: float | None = None,
+    dim_probe: _DimBiteProbe | None = None,
     on_escape: Callable[[float], BiteEscaped | None] | None = None,
 ) -> BiteWaitOutcome:
     """Wait for the golden hook bite icon while monitoring popups, network disconnects, and escape."""
@@ -555,6 +613,14 @@ def wait_for_bite(
                 return early_net
 
         hit = vision.detect_bite(frame)
+        if hit is None and detector.detect(frame) is not None:
+            return BiteStopped() if runtime.stopped else BiteEarlyDialogue(frame=frame)
+        if hit is None and dim_probe is not None:
+            hit = dim_probe.check(runtime, frame, now_b)
+            if runtime.stopped:
+                return BiteStopped()
+            if hit is not None and duration_expired_fn():
+                return BiteDurationReached(frame=frame)
         if hit is not None:
             if debug_hud.is_active():
                 cc_v = float(getattr(hit, "cc_score", 0.0) or 0.0)
@@ -576,8 +642,6 @@ def wait_for_bite(
                     force=True,
                 )
             return BiteStopped() if runtime.stopped else BiteDetected(hit=hit, frame=frame)
-        if detector.detect(frame) is not None:
-            return BiteStopped() if runtime.stopped else BiteEarlyDialogue(frame=frame)
 
         if (now_b - last_popup_check_at) >= 1.2:
             last_popup_check_at = now_b
@@ -594,6 +658,8 @@ def wait_for_bite(
             else:
                 occluded_hud_streak = 0
             if popup_hit or rod_occluded:
+                if dim_probe is not None:
+                    dim_probe.pending = None
                 cleared, after_pop = _fv.dismiss_fishing_blocking_popup(runtime, frame)
                 occluded_hud_streak = 0
                 if cleared:
@@ -605,6 +671,8 @@ def wait_for_bite(
 
         if vision.tool_tab_ready and (now_b - bite_start) >= 1.8:
             if vision.is_tool_visible(frame):
+                if dim_probe is not None:
+                    dim_probe.pending = None
                 tab_return_streak += 1
                 if tab_return_streak >= 3:
                     if network_guard is not None:
@@ -656,7 +724,7 @@ def wait_for_bite(
             if duration_expired_fn():
                 return BiteDurationReached(frame=frame)
             if on_escape is not None:
-                late = _late_bite(runtime, vision, detector)
+                late = _late_bite(runtime, vision, detector, dim_probe, duration_expired_fn)
                 if runtime.stopped:
                     return BiteStopped()
                 if late is not None:
@@ -716,6 +784,7 @@ class CastReelPolicy:
     guard_recast: bool = False
     defer_cast_capture: bool = False
     bite_poll_period_s: float | None = None
+    dim_bite_fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -913,6 +982,9 @@ def finish_cast_and_reel(
         runtime.sleep(0.45)
         return CastMiss(cause="cast_unconfirmed")
 
+    dim_probe = None
+    if policy.dim_bite_fallback and isinstance(vision, _fv.FishingVision):
+        dim_probe = _DimBiteProbe(vision, ready_at=task_time.monotonic() + 0.85)
     with timed("bite_wait"):
         bite_res = wait_for_bite(
             runtime,
@@ -927,6 +999,7 @@ def finish_cast_and_reel(
             check_escape=check_escape,
             reset_escape=reset_escape,
             poll_period_s=policy.bite_poll_period_s,
+            dim_probe=dim_probe,
             on_escape=on_escape,
         )
     if isinstance(bite_res, BiteStopped):
@@ -950,9 +1023,11 @@ def finish_cast_and_reel(
         return CastEscaped(frame=bite_res.frame)
     if policy.recheck_before_retract and isinstance(bite_res, (BiteEscaped, BiteTimeout)):
         # Segmentation can span the first bite frame. Never click on the older verdict alone.
-        late = _late_bite(runtime, vision, detector)
+        late = _late_bite(runtime, vision, detector, dim_probe, duration_expired_fn)
         if runtime.stopped or isinstance(late, BiteStopped):
             return CastStopped()
+        if isinstance(late, BiteDurationReached):
+            return CastDurationReached()
         if late is not None:
             bite_res = late
     if isinstance(bite_res, (BiteEscaped, BiteTimeout)):

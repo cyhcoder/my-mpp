@@ -17,7 +17,7 @@ Patrols automatically along a white-line soil road around home ponds or inland l
 
 - In game, the **terrain (dug pond)** grid and the **road-paving** grid are offset by **0.5 tiles**, so there is no integer 0-, 1-, or 2-tile spacing—simply pave the white-line road right against the pond edge to leave the natural **0.5-tile** grass lip.
 - Ponds on either or both sides are supported. Center Recheck can cast directly from the line at a nearby fish in clear water. Flick Cast steps toward the fish first, or taps a direction key at the bank to turn the character without rotating the patrol camera. The task then checks the fish again. For a fish just inside the water, it may take a second short step even within casting range, but only on a straight path with verified progress and room to move. It skips this step near bends, at the water's edge or after losing the target.
-- If the first aim is out of range after a direct attempt from the line, the character checks the fish again before moving to the bank. Otherwise, it follows the white line until it gets closer and confirms the same fish. Either way, it retries only once and skips the fish if it is still out of range.
+- If a direct attempt from the line falls short, the character checks the fish again before moving to the bank. Otherwise, it follows the line to get closer. If an ordinary fish stays out of reach, the character can stop and check a different fish within range in clear water on the same bank. It never switches this way when tracking a golden-rim fish or when `Golden-rim fish shadows only` is selected. Each target gets at most one retry.
 
 ## What You Need
 
@@ -171,7 +171,7 @@ Optional process environment variables before launching the client: `MAAPETIT_PO
 | **Interval notifications** | `Off` | When enabled, lets you configure an interval (default `30` minutes) to send periodic pond fishing progress updates through your configured external notification channels only while Pond Auto-Fishing is running; stops automatically when the task ends, fails, or is stopped manually. |
 | **Stop When No Fish Are Caught** | `5 minutes` | Stops automatically if no fish is caught for the given number of minutes; set `0` to disable. |
 | **Fish Shadow Priority** | `All fish shadows (Default)` | Choose between catching all fish, prioritizing golden-rim shadows, or catching golden-rim shadows only. |
-| **Cast Strategy** | `Center Recheck` | Center Recheck approaches in steps. Flick Cast starts with a quick move. Both aim at the observed position without predicting the fish's path or recentering a solid lock. After a catch, Flick Cast saves verified horizontal and vertical mouse sensitivity per account for later runs. |
+| **Cast Strategy** | `Center Recheck` | Center Recheck approaches in steps. Flick Cast starts with a quick move and switches to smaller corrections if it cannot establish a reliable initial lock. Both aim at the observed position without predicting the fish's path or recentering a solid lock. Flick Cast saves verified horizontal and vertical mouse sensitivity per account only after a catch. |
 | **White-Line Patrol Model** | `4-Class High-Precision v6 (Default, 480×288)` | Choose the local AI model for white-line and water segmentation: defaults to the 4-class high-precision v6 model, or switch to the lightweight 3-class classic v4 model (`320×192` with classic white-line fusion) for lower CPU overhead or `beta.4` patrol comparison. |
 | **Route Dead-End Behavior** | `Turn 180° and patrol back and forth (Recommended)` | Controls what happens at the end of an open line (180° turnaround or stop cleanly). Closed loops naturally follow corners forever and ignore this setting. |
 | **Auto-Sprint on Patrol** | `On` | When enabled, automatically presses `Shift` to sprint on straight white-line stretches and slows down for corners, dead ends, or fish shadows; turn off to walk normally throughout the patrol. |
@@ -180,6 +180,8 @@ Optional process environment variables before launching the client: `MAAPETIT_PO
 | **Log Caught Fish Names** | `On (Recommended)` | Recognizes caught species names and rarity and writes them to the dedicated Pond Fishing report. |
 | **Auto-save Radiant Catch Screenshots** | `Off` | Saves one PNG per detected Radiant catch (independent of species-name logging), with a customizable folder and bottom-right UID masking (on by default). |
 | **Auto-Claim Loomi Footprints** | `Off` | Periodically claims ready Loomi Footprints rewards during the run. |
+
+**Flick Cast checks**: Aiming at nearby ordinary fish usually takes a shorter time budget. Slow frames or a solid lock keep the full verification window. If the ring hides an ordinary fish already identified in the aiming view, the task can release only after two fresh frames show a stable solid ring close to that fish with no competing shadow. Golden-rim fish still require a visible shadow. While waiting for a bite, the task brightens small, dim gold patches for a second check only if normal detection fails.
 
 **Reset Flick Cast calibration**: Stop the task and move the matching `CN_account-number.json` out of `config/inland_flick/` in the installation folder. If no account was recognized at startup, the file is `default.json`. Flick Cast will learn again on the next run without affecting catch statistics.
 

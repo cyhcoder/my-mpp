@@ -27,6 +27,7 @@ from maapetit.agent.coastal_vision import (
     CastReticle,
     CoastalAdaptiveTracker,
     FishShadow,
+    TrackingFishDetector,
     aim_and_cast_reticle,
 )
 from maapetit.agent.daily.runtime import FULL_ROI, OCRHit
@@ -1816,7 +1817,7 @@ class InlandControlTests(unittest.TestCase):
                 self.assertEqual(len(scans), 3)
                 self.assertAlmostEqual(scans[-1] - scans[0], 2 * expected)
 
-    def _replay_pond_lock(self, initial, samples, *, quality="all", latency=0.0):
+    def _replay_pond_lock(self, initial, samples, *, quality="all", latency=0.0, fresh=False, **aim_options):
         # Each sample pairs the ring and the fish detections from the same camera frame.
         moves, seen = [], []
         def ring(*_args, **_kw):
@@ -1829,7 +1830,7 @@ class InlandControlTests(unittest.TestCase):
         with (
             _patrol_clock(self.world) as clock,
             patch.object(self.world, "sleep", side_effect=clock.sleep),
-            patch.object(self.world, "capture", side_effect=self.frame.copy),
+            patch.object(self.world, "capture", side_effect=self._capture_reused_frame if fresh else self.frame.copy),
             patch("maapetit.agent.fishing_vision.set_left_hold", return_value=True),
             patch("maapetit.agent.navigation.controller.relative_camera",
                   side_effect=lambda _, dx, dy, **kw: moves.append((dx, dy)) or True),
@@ -1837,11 +1838,114 @@ class InlandControlTests(unittest.TestCase):
         ):
             result = aim_and_cast_reticle(
                 self.world, self.world, _DummyCoastalVision(), _DummyFishingVision(), initial_target=initial,
-                fish_detector=lambda _: clock.sleep(latency) or seen[-1], cancel_direction="down",
-                target_quality=quality, direct_first_move=True, verify_fish_before_release=True,
-                approach_tuning=ilf._INLAND_AIM_TUNING, initial_evidence_frame=self.frame,
+                fish_detector=TrackingFishDetector(
+                    lambda *_: clock.sleep(latency) or seen[-1], frame_crc=(lambda: int(self.frame[0, 0, 0])) if fresh else None,
+                ), cancel_direction="down", target_quality=quality, direct_first_move=True,
+                verify_fish_before_release=True, approach_tuning=ilf._INLAND_AIM_TUNING,
+                initial_evidence_frame=self.frame, **aim_options,
             )
         return result, moves, len(seen)
+
+    def test_pond_flick_can_confirm_a_recent_unique_fish_under_two_fresh_solid_rings(self) -> None:
+        target = _shadow(850, 400)
+        start = CastReticle("miss", 640, 400, 0.9, 0.45, 8, 60)
+        hit = CastReticle("hit", 842, 400, 0.95, 0.97, 0, 195)
+        result, moves, count = self._replay_pond_lock(target, [(start, [target]), (hit, [])], fresh=True)
+        self.assertEqual((result.status, result.drop_xy, count), ("hit_cast", (842, 400), 3))
+        self.assertTrue(moves and all(x > 0 and y == 0 for x, y in moves))
+        self.assertTrue(result.target_live_synced)
+
+    def test_pond_covered_ring_rejects_stale_ambiguous_or_filtered_evidence(self) -> None:
+        from dataclasses import replace
+
+        target = _shadow(850, 400)
+        gold = _shadow(850, 400, gold=True)
+        start = CastReticle("miss", 640, 400, 0.9, 0.45, 8, 60)
+        hit = CastReticle("hit", 842, 400, 0.95, 0.97, 0, 195)
+        for scene, first, second, last, options in (
+            ("never synced", [], [], hit, {}),
+            ("no freshness", [target], [], hit, {"fresh": False}),
+            ("slow", [target], [], hit, {"latency": 0.22}),
+            ("gold only", [gold], [], hit, {"quality": "gold_only"}),
+            ("moved", [target], [_shadow(918, 400)], hit, {}),
+            ("other grade", [target], [gold], hit, {}),
+            ("two choices", [target, _shadow(875, 400)], [], hit, {}),
+            ("weak highlight", [target], [], replace(hit, coverage=0.52), {}),
+            ("drift", [target], [], replace(hit, cx=868), {}),
+            ("off-center", [target], [], replace(hit, cx=810), {}),
+        ):
+            with self.subTest(scene=scene):
+                result, _, _ = self._replay_pond_lock(
+                    gold if first == [gold] else target, [(start, first), (hit, second), (last, [])],
+                    **({"fresh": True} | options),
+                )
+                self.assertEqual(result.status, "cancelled")
+
+    def test_covered_ring_must_see_neighbours_even_inside_the_dashed_halo(self) -> None:
+        target = _shadow(850, 400)
+        start = CastReticle("miss", 790, 400, 0.9, 0.45, 8, 60)
+        dash = CastReticle("miss", 823, 400, 0.9, 0.45, 8, 60)
+        hit = CastReticle("hit", 842, 400, 0.95, 0.97, 0, 195)
+        for neighbour in (_shadow(810, 400), _shadow(895, 400, gold=True)):
+            with self.subTest(neighbour=neighbour):
+                result, _, _ = self._replay_pond_lock(
+                    target, [(start, [target]), (dash, [target, neighbour]), (hit, [])], fresh=True,
+                )
+                self.assertEqual(result.cancel_reason, "target_lost")
+
+    def test_off_target_solid_cannot_steer_toward_a_lost_fish(self) -> None:
+        target = _shadow(850, 400)
+        start = CastReticle("miss", 480, 400, 0.9, 0.45, 8, 60)
+        wrong = CastReticle("hit", 670, 400, 0.95, 0.97, 0, 195)
+        dash = CastReticle("miss", 680, 400, 0.9, 0.45, 8, 60)
+        result, moves, _ = self._replay_pond_lock(target, [(start, [target]), (wrong, []), (dash, [])], fresh=True)
+        self.assertEqual(result.cancel_reason, "target_lost")
+        self.assertEqual(moves[-1], (0, 240))
+        self.assertEqual(sum(dx for dx, _ in moves), round((850 - 480) * 3.2 * 0.86))
+
+    def test_partial_range_clamp_takes_priority_over_a_short_flick_budget(self) -> None:
+        fish = _shadow(850, 400)
+        xs = [480, 585, *range(585, 776, 10), 780, 785, 790]
+        samples = [(CastReticle("miss", x, 400, 0.9, 0.45, 8, 60), [fish]) for x in xs]
+        for budget in (None, 3.4):
+            with self.subTest(budget=budget):
+                result, _, _ = self._replay_pond_lock(fish, samples, fresh=True, latency=0.09, soft_timeout_s=budget)
+                self.assertEqual(result.cancel_reason, "out_of_range")
+
+    def test_pond_late_relock_is_limited_even_with_high_gain(self) -> None:
+        target = _shadow(855, 405)
+        tracker = CoastalAdaptiveTracker()
+        for _ in range(2):
+            tracker.record_reticle_gain(6, 6)
+        start = CastReticle("miss", 500, 230, 0.9, 0.45, 8, 60)
+        hit = CastReticle("hit", 855, 405, 0.95, 0.97, 0, 195)
+        result, moves, _ = self._replay_pond_lock(
+            target, [(start, []), (start, [target]), (hit, [target])], tracker=tracker,
+        )
+        self.assertEqual(result.status, "hit_cast")
+        self.assertEqual(len(moves), 1)
+        dx, dy = moves[0]
+        self.assertTrue(0 < dx <= 320 and 0 < dy <= 210)
+        self.assertAlmostEqual(dy, dx * (405 - 230) / (855 - 500), delta=1)
+
+    def test_pond_soft_budget_yields_to_slow_frames_and_live_lock_but_not_hard_timeout(self) -> None:
+        fish = _shadow(850, 400)
+        start = CastReticle("miss", 640, 400, 0.9, 0.45, 8, 60)
+        hit = CastReticle("hit", 850, 400, 0.95, 0.97, 0, 195)
+        samples = [(start, [fish]), (hit, [fish])]
+        for latency, hard, expected in [(0, 1.0, "hit_cast"), (0.21, 1.5, "hit_cast"), (0.21, 0.35, "cancelled")]:
+            with self.subTest(latency=latency, hard=hard):
+                result, _, _ = self._replay_pond_lock(
+                    fish, samples, latency=latency, soft_timeout_s=0.09, timeout_s=hard,
+                )
+                self.assertEqual(result.status, expected)
+        moved = CastReticle("miss", 705, 400, 0.9, 0.45, 8, 60)
+        result, _, count = self._replay_pond_lock(fish, [(start, [fish]), (moved, [fish])], soft_timeout_s=0.09)
+        self.assertEqual(result.cancel_reason, "timeout")
+        self.assertLess(count, 10)
+        # A still ring over changing ground needs the full response window for range classification.
+        result, _, _ = self._replay_pond_lock(fish, [(start, [fish])], fresh=True, soft_timeout_s=0.2)
+        self.assertEqual(result.cancel_reason, "out_of_range")
 
     def test_pond_near_snap_waits_for_local_fish_instead_of_sweeping_across_player(self) -> None:
         initial = _shadow(694, 387)
@@ -2129,7 +2233,8 @@ class InlandControlTests(unittest.TestCase):
         target = _shadow(800, 400)
         for pond, direct, missing, expected in [
             (False, True, False, [374, 375]), (False, True, True, [320]),
-            (True, True, True, [413, 413]), (True, False, False, [420]),
+            # Missing the first live fish consumes the long flick, not the chance to correct.
+            (True, True, True, [320]), (True, False, False, [420]),
         ]:
             moves = []
             scans = iter([[], [target]] if missing else [[target]])
@@ -3652,6 +3757,29 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         # First fish was on the left -> cancel hint ocean_side="left"; second on the right -> "right".
         self.assertEqual(aim_calls[0]["ocean_side"], "left")
         self.assertEqual(aim_calls[1]["ocean_side"], "right")
+
+    def test_pond_flick_does_not_learn_from_an_escaped_cast_before_retry(self) -> None:
+        world = _VirtualTileWorld({(0, y): "path" for y in range(-6, 1)}, route_style="line")
+        observed = []
+
+        def aim(*_a, **kw):
+            tracker = kw["tracker"]
+            observed.append((tracker.reticle_gain, tracker.direct_confidence(150, 0)))
+            if len(observed) == 1:
+                tracker.record_reticle_gain(8.1, 7.1)
+                self.assertIsNone(tracker.confirm_correction_gain(0, 8.1))
+            else:
+                self.assertIsNone(tracker.confirm_correction_gain(0, 8.1))
+                tracker.record_reticle_gain(4.0, 3.5)
+            return AimResult("hit_cast", world.capture(), drop_xy=(875, 405))
+
+        result = self._run_world(
+            world, params={"max_grid_steps": 1, "max_catches": 1, "cast_strategy": "flick_cast", "approach_shore": False},
+            fish_detector_fn=lambda _: [_shadow(875, 405)], aim_side_effect=aim,
+            reel_side_effect=[CastEscaped(frame=None), CastCaught(name="test")],
+        )
+        self.assertEqual((result.casts, result.catches), (2, 1))
+        self.assertEqual(observed, [(None, 0), (None, 0)])
 
     def test_pond_flick_reuses_only_confirmed_axes_for_the_same_account(self) -> None:
         from maapetit.agent.coastal_vision import _ReticleServo

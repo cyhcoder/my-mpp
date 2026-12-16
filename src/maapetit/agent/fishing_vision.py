@@ -1803,6 +1803,51 @@ class FishingVision:
             best = self._match_bite_in_crop(crop[y0:y1, x0:x1], rx + x0, ry + y0, best)
         return best
 
+    @timed_fn("recognition")
+    def detect_dim_bite(self, frame: Frame) -> BiteHit | None:
+        """Find a dim hook candidate only. The pond wait owns HUD and temporal confirmation."""
+        if not self._bite_templates:
+            return None
+        self._sync_horizontal_scale()
+        rx, ry, rw, rh = BITE_SEARCH_ROI
+        crop = frame[ry:ry + rh, rx:rx + rw]
+        h, w = crop.shape[:2]
+        if min(h, w) < 16:
+            return None
+        half = cv2.resize(crop, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+        hsv = cv2.cvtColor(half, cv2.COLOR_BGR2HSV)
+        # Exclude bright UI gold (handled by detect_bite), brown sand and broad sunset highlights.
+        gold = cv2.inRange(hsv, np.array((16, 85, 110), dtype=np.uint8), np.array((31, 245, 213), dtype=np.uint8))
+        if cv2.countNonZero(gold) < 10:
+            return None
+        # At the smallest scale the hook can split into two short strokes after downsampling.
+        joined = cv2.morphologyEx(gold, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(joined)
+        # Label zero is background, even if the background itself is a tiny hole in gold.
+        widths, heights, areas = stats[1:, 2:].T
+        valid = np.flatnonzero(
+            (widths >= 3) & (widths <= 20) & (heights >= 4) & (heights <= 20)
+            & (areas >= 10) & (areas <= 220) & (widths <= 2 * heights) & (heights <= 3 * widths)
+        )
+        # Cap template work even in noisy water. The native icon is about 10x11 at half scale.
+        rank = np.abs(widths[valid] - 10 * self._horizontal_scale) + np.abs(heights[valid] - 11)
+        best = None
+        for i in valid[np.argsort(rank)[:4]] + 1:
+            x, y, bw, bh, _ = map(int, stats[i])
+            component = (labels[y:y + bh, x:x + bw] == i) & (gold[y:y + bh, x:x + bw] != 0)
+            if np.count_nonzero(component) < 8:
+                continue
+            level = float(np.percentile(hsv[y:y + bh, x:x + bw, 2][component], 80))
+            left, top = max(0, 2 * x - 18), max(0, 2 * y - 18)
+            patch = crop[top:2 * (y + bh) + 18, left:2 * (x + bw) + 18]
+            lit = cv2.convertScaleAbs(patch, alpha=min(1.9, 243.0 / level))
+            hit = self._match_bite_in_crop(lit, rx + left, ry + top, None)
+            if hit is None or hit.cc_score < 0.88 or hit.sq_score < 0.84:
+                continue
+            if best is None or hit.cc_score > best.cc_score:
+                best = hit
+        return best
+
     def tool_tab_scores(self, frame: Frame) -> tuple[float, float]:
         self._sync_horizontal_scale()
         if self._tool_tab is None:
