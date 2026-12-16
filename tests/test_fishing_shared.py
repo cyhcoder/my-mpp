@@ -468,7 +468,7 @@ class FishingSharedTests(unittest.TestCase):
 
         def _fake_finish_dialogue(*_a, recognize_name=False, **_kw):
             seen_recognize_name.append(recognize_name)
-            return SimpleNamespace(name="蓝鳍鱼", is_radiant=True)
+            return fv.CatchOcrResult(name="蓝鳍鱼", is_radiant=True, is_new=True)
 
         with (
             patch.object(fv, "inspect_catch_toast_rarity", return_value=("rare", (10, 20, 30))),
@@ -528,7 +528,7 @@ class FishingSharedTests(unittest.TestCase):
 
         def _finish_dialogue_and_stop(*_a, **_kw):
             rt_new.stopped = True
-            return SimpleNamespace(name="蓝鳍鱼", is_radiant=True)
+            return fv.CatchOcrResult(name="蓝鳍鱼", is_radiant=True, is_new=True)
 
         with (
             patch.object(fv, "inspect_catch_toast_rarity", return_value=("rare", (10, 20, 30))),

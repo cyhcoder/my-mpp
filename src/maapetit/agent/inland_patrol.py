@@ -37,6 +37,7 @@ class Observation:
     reach: float
     bank: Bank | None
     rear: int = 0
+    visible: bool = False
 
 
 @dataclass(frozen=True)
@@ -61,7 +62,9 @@ class PatrolGuide:
         self.outcomes: Counter[str] = Counter()
         self.attempts: Counter[str] = Counter()
         self.scene = self.preferred = ""
-        self._previous_success = float("-inf")
+        self.last_verified: Observation | None = None
+        self.last_strategy = ""
+        self.last_yaw_cost = self.quick_relapses = self.return_escalations = 0
         self._strategy_since = 0.0
         self.phase = Phase.LOCALIZING
         self.route: RouteMemory | None = None
@@ -86,13 +89,14 @@ class PatrolGuide:
         self.recovery_s = 0.0
         self.turn_sign = 0
         self.yaw_cost = 0
-        self.arm_bearing = 0.0
+        self._arm: Observation | None = None
+        self._turn_origin: Observation | None = None
         self._return_turn_until = 0.0
         self._road_sample: tuple[float, float, float] | None = None
         self.reference: Bank | None = None
         self.checkpoint: Observation | None = None
         self.approach: tuple[str, ...] = ()
-        self.returns = self.return_successes = 0
+        self.returns = self.return_successes = self.facing_checks = 0
         self.shore_step = False
         self.last_bank: Bank | None = None
         self.reversed = False
@@ -119,7 +123,7 @@ class PatrolGuide:
         self.return_trial = self._return_arm = None
         self.near_end = False
         self.end_votes = 0
-        self.arm_bearing = 0.0
+        self._arm = self._turn_origin = None
         self._road_sample = None
         self._return_turn_until = 0.0
         self.candidate = None
@@ -164,6 +168,22 @@ class PatrolGuide:
         self.return_trial = self._return_arm = None
         self.returns += 1
 
+    def recheck_facing(self) -> None:
+        # A departure is registered before input in case focus or capture fails.
+        # Reclassify only a completed, measured tap; keep the bank and line check.
+        if self.searching:
+            return
+        if self.approach:
+            self.returns -= 1
+            self.approach = ()
+        self.facing_checks += 1
+        self.phase = Phase.RETURN
+        self._return_side = self.checkpoint.bank.side if self.checkpoint and self.checkpoint.bank else 0
+        self.return_trial = self._return_arm = None
+
+    def just_recovered(self, now: float) -> bool:
+        return self.last_verified is not None and 0 <= now - self.last_verified.time <= 2.0
+
     def begin(self, now: float, reason: str) -> None:
         if self.searching:
             return
@@ -173,7 +193,9 @@ class PatrolGuide:
         self._road_sample = None
         self.turn_sign = 0
         # A cast can rotate the camera. The old tangent must not choose a turn after it.
-        if reason != "return" and last and abs(last.preview) >= 20 and now - last.time < 0.6:
+        if self.just_recovered(now):
+            self.quick_relapses += 1  # Do not seed a new turn from an immediately lost heading.
+        elif reason != "return" and last and abs(last.preview) >= 20 and now - last.time < 0.6:
             self.turn_sign = 1 if last.preview > 0 else -1
         banks = [o.bank for o in self.history if o.bank and abs(o.bearing) < 12 and o.offset < 40]
         self.reference = None
@@ -190,14 +212,17 @@ class PatrolGuide:
                              and abs(self.checkpoint.preview) < 30)
         self.shore_step = self.reversed = False
         self.last_bank = None
-        self.arm_bearing = 0.0
+        self._arm = self._turn_origin = None
         if self.route:
-            if now - self._previous_success < 10:
+            if self.last_verified and now - self.last_verified.time < 10:
                 self.route.relapse()
             self.scene = self.route.scenario(reason)
             self.preferred = self.route.preference(self.scene)
             if not self.reference and self.route.matched and self.route.direction:
                 self.reference = Bank(self.route.direction, self.route.gap, 0.0)
+        if self.phase == Phase.RETURN and not self.approach:
+            # A facing change preserves the side veto, not a distance to walk back.
+            self.reference = None
         self._interrupt_route()
         if self._recovering_loop:
             self.near_end = False
@@ -208,6 +233,7 @@ class PatrolGuide:
         self.ticks = self.consistent = self.trial = self.yaw_cost = 0
         self.candidate = None
         self.losses += 1
+        self.return_escalations += int(reason == "return" and bool(self.approach))
         self.streak += 1
         self.events.append(now)
         self.stable_since = None
@@ -262,9 +288,17 @@ class PatrolGuide:
 
     def _observe_return(self, plan: LineContour2DPlan, obs: Observation, walking: bool) -> Decision | None:
         origin, arm = self.checkpoint, self._return_arm
-        visible = plan.found and not plan.at_dead_end and plan.mask_px >= 600 and obs.reach >= 130
+        visible = obs.visible
+        heading_jump = origin is not None and abs(obs.bearing - origin.bearing) > 42
         # Keep the side across a missing shoreline, never reuse a stale bank distance.
         same_bank = not (self._return_side and obs.bank and self._return_side != obs.bank.side)
+        if (not self.approach and arm is None and self.return_trial is None and not walking and same_bank
+                and not plan.at_dead_end and (not visible or (heading_jump and abs(obs.bearing) <= 55))):
+            # One settling frame after a measured turn, without steering on the old tangent.
+            if obs.bank:
+                self._return_side = obs.bank.side
+            self._return_arm = obs
+            return Decision(hold=True)
         if arm is not None:
             # Exactly one stationary check. Only a fresh view of the original
             # forward ribbon may proceed to the normal, braked walking trial.
@@ -272,11 +306,21 @@ class PatrolGuide:
             fresh = not walking and same_bank and 0 < obs.time - arm.time <= 0.6
             resumed = (fresh and visible and origin is not None and self._forward_ribbon(obs)
                        and abs(obs.bearing - origin.bearing) <= 22 and abs(obs.preview - origin.preview) <= 22)
+            if (not self.approach and fresh and visible and arm.visible and origin and origin.bank and arm.bank and obs.bank
+                    and origin.bank.side == arm.bank.side == obs.bank.side
+                    and max(abs(origin.bearing), abs(origin.preview)) <= 55
+                    and max(abs(origin.bank.gap - obs.bank.gap), abs(arm.bank.gap - obs.bank.gap)) <= 25
+                    and self._forward_ribbon(arm) and self._forward_ribbon(obs)
+                    and abs(arm.bearing - obs.bearing) <= 12 and abs(arm.offset - obs.offset) <= 12):
+                # Two centred views on the same bank can replace a pre-cast heading,
+                # never the subsequent walking check.
+                self.checkpoint = obs
+                resumed = True
             if not resumed:
                 self.begin(arm.time, "return")
                 self.ticks = 1  # Charge the held frame to the original recovery budget.
-                if fresh and obs.bearing * obs.preview >= 0:
-                    self.arm_bearing = arm.bearing
+                if fresh and self.approach and obs.bearing * obs.preview >= 0:
+                    self._arm = arm
                 return None
         elif (visible and same_bank and origin is not None and not walking and self.return_trial is None
               and 55 < abs(obs.bearing) <= 98 and obs.bearing * obs.preview >= 0
@@ -286,8 +330,7 @@ class PatrolGuide:
                 self._return_side = obs.bank.side
             return Decision(hold=True)
         elif (not visible or not same_bank or obs.offset > 75 or abs(obs.bearing) > 55
-              or (origin and abs(obs.bearing - origin.bearing) > 42
-                  and not self._straightened_return(origin, obs, walking))):
+              or (origin and heading_jump and not self._straightened_return(origin, obs, walking))):
             self.begin(obs.time, "return")
             return None
 
@@ -297,11 +340,16 @@ class PatrolGuide:
                 self._return_side = obs.bank.side
             self.phase = Phase.RETURN
             return Decision()  # Centered live line: one walking check before new fish.
+        trial = self.return_trial
+        if (not 0 < obs.time - trial.time <= 0.6
+                or (trial.bearing * obs.bearing < 0 and abs(trial.bearing - obs.bearing) > 22)):
+            self.begin(obs.time, "return")
+            return None
         self._finish_return()
         return None
 
     def _finish_return(self) -> None:
-        self.return_successes += 1
+        self.return_successes += int(bool(self.approach))
         self.return_trial = self._return_arm = None
         self.approach = ()
         self._return_side = 0
@@ -312,11 +360,13 @@ class PatrolGuide:
         road_connected: bool = False,
     ) -> Decision:
         last = self.recent(now)
-        obs = Observation(now, plan.bearing_deg, plan.preview_bearing_deg, plan.dist_to_line_px,
-                          plan.reach_px, bank, plan.rear_px)
+        obs = Observation(
+            now, plan.bearing_deg, plan.preview_bearing_deg, plan.dist_to_line_px, plan.reach_px, bank, plan.rear_px,
+            visible=plan.found and not plan.at_dead_end and plan.mask_px >= 600 and plan.reach_px >= 130,
+        )
         parallel = is_parallel_lane(plan)
         if not self.searching:
-            if self.approach:
+            if self.phase == Phase.RETURN:
                 decision = self._observe_return(plan, obs, walking)
                 if decision is not None:
                     return decision
@@ -346,17 +396,20 @@ class PatrolGuide:
                 self._recovering_loop = False
         else:
             self.stable_since = None
-        if plan.found and not plan.at_dead_end and plan.mask_px >= 600 and obs.offset <= 100 and obs.reach >= 130:
+        if obs.visible and obs.offset <= 100:
             self.history.append(obs)
         self.phase = Phase.TURN if abs(obs.preview) > 18 or abs(obs.bearing) > 15 else Phase.PATROL
         return Decision()
 
-    def _verified(self, now: float) -> Decision:
+    def _verified(self, obs: Observation) -> Decision:
         assert self.started is not None
-        if self.approach:
+        now = obs.time
+        if self.approach or self.reason == "return":
             self._finish_return()
         self._record(now, True)
-        self._previous_success = now
+        self.last_verified = obs
+        self.last_strategy = self.strategy
+        self.last_yaw_cost = self.yaw_cost
         self.successes += 1
         self.recovery_s += now - self.started
         self.started = None
@@ -416,15 +469,16 @@ class PatrolGuide:
         sign = 1 if obs.bearing > 0 else -1
         if self.reason == "return" and self.turn_sign and obs.time >= self._return_turn_until:
             self.turn_sign = 0
-            self.arm_bearing = 0.0
+            self._arm = None
         usable = (
-            plan.found and not plan.at_dead_end and not parallel
-            and (obs.offset <= 95 or self._probe_progress(plan, obs))
-            and obs.reach >= 130 and plan.mask_px >= 600 and abs(obs.bearing) <= 55
+            obs.visible and not parallel and (obs.offset <= 95 or self._probe_progress(plan, obs))
+            and abs(obs.bearing) <= 55
             and same_side and (not self.turn_sign or obs.bearing * self.turn_sign > -22)
         )
         prev = self.candidate
-        fresh = prev is not None and obs.time - prev.time <= 0.6
+        fresh = (prev is not None and 0 <= obs.time - prev.time <= 0.6
+                 and (not self.trial or (walking and obs.time > prev.time))
+                 and not (prev.bank and bank and prev.bank.side != bank.side))
         continuous = prev is not None and fresh and abs(obs.offset - prev.offset) <= 45 and (
             abs(obs.bearing - prev.bearing) <= 22 or self._continues_bend(prev, obs, walking)
         )
@@ -471,16 +525,23 @@ class PatrolGuide:
                and (55 < abs(obs.bearing) <= 98 or trim) and obs.reach >= 110 and obs.offset <= 225
                and same_side and self.reason not in ("spin", "parallel")
                and (not self.turn_sign or sign == self.turn_sign))
-        confirmed_arm = arm and self.arm_bearing * obs.bearing > 0
+        prior_arm = self._arm
+        confirmed_arm = (
+            arm and prior_arm is not None and 0 < obs.time - prior_arm.time <= 0.6
+            and prior_arm.bearing * obs.bearing > 0 and prior_arm.bearing * prior_arm.preview >= 0
+            and obs.bearing * obs.preview >= 0 and not (prior_arm.bank and bank and prior_arm.bank.side != bank.side)
+        )
         # Blind sweeps can spend most of the yaw budget before a real corner appears.
         # Allow one final stationary correction only if the last turn visibly helped.
         finishing_turn = (
             confirmed_arm and self.strategy == "corner" and self.yaw_cost <= _SEARCH_YAW_LIMIT
             and self.ticks <= 26  # Leave four frames for stationary and walking verification.
-            and abs(obs.bearing) <= 68 and abs(self.arm_bearing) - abs(obs.bearing) >= 4
+            and abs(obs.bearing) <= 68 and prior_arm is not None and abs(prior_arm.bearing) - abs(obs.bearing) >= 4
             and obs.offset <= 75 and obs.reach >= 200 and obs.preview * obs.bearing > 0
         )
-        self.arm_bearing = obs.bearing if arm else 0.0
+        self._arm = obs if arm else None
+        if not arm:
+            self._turn_origin = None
         # A quick return may walk off a short straight in one step. Only that
         # walking frame can start a rear-only vote; recheck from rest without steering.
         step = self.return_trial
@@ -498,11 +559,11 @@ class PatrolGuide:
         if not rear_only:
             self.return_trial = None
         if (self.near_end and plan.at_dead_end and plan.rear_px >= 900 and same_side and not self.yaw_cost
-                and (not self.approach or rear_only or (plan.found and obs.offset <= 65 and abs(obs.bearing) < 30))):
+                and (self.reason != "return" or rear_only or (plan.found and obs.offset <= 65 and abs(obs.bearing) < 30))):
             self.end_votes += 1
             self._last_end_vote = obs.time
             if self.end_votes >= 3:
-                return self._verified(obs.time)
+                return self._verified(obs)
         else:
             self.end_votes = 0
         if usable or shortening or reached_end:
@@ -516,17 +577,24 @@ class PatrolGuide:
             if self.trial < 2:
                 self.trial += 1
                 return Decision()
-            return self._verified(obs.time)
+            return self._verified(obs)
         self.consistent = self.trial = 0
         self.candidate = None
         self.phase = Phase.UNCERTAIN if self.ticks <= 5 else Phase.SEARCH
         turn_step = _CORNER_YAW_STEP // 2 if trim else _CORNER_YAW_STEP
-        if (self.align_camera and confirmed_arm
+        # Allow one frame of camera lag. A stalled arm vetoes further pivots,
+        # not the scheduled pitch reset or a later search if the line disappears.
+        start = self._turn_origin
+        stalled = (start is not None and start.bearing * obs.bearing > 0
+                   and abs(obs.bearing) > abs(start.bearing) - 4 and obs.offset > start.offset - 12)
+        if (self.align_camera and confirmed_arm and not stalled
                 and (self.yaw_cost + turn_step <= _SEARCH_YAW_LIMIT or finishing_turn)):
-            self._use("corner", obs.time)
+            if self.reason == "return" or self.just_recovered(self.started):
+                self._turn_origin = prior_arm if self.strategy == "corner" else None
             if self.reason == "return":
                 self.turn_sign = sign
                 self._return_turn_until = obs.time + 1.2
+            self._use("corner", obs.time)
             self.yaw_cost += turn_step
             return Decision(hold=True, yaw=sign * turn_step)
         previous, self.last_bank = self.last_bank, bank
@@ -574,6 +642,7 @@ class PatrolGuide:
                 return Decision(hold=True, yaw=yaw)
         if self.ticks == 13 and self.align_camera:
             self._use("reinit", obs.time)
+            self._arm = None
             self.history.clear()
             return Decision(hold=True, pitch=True)
         return Decision(hold=True)

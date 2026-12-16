@@ -7,6 +7,7 @@ import pytest
 from maapetit.agent import fishing_shared as shared, fishing_vision as vision
 from maapetit.agent.action import inland_lake_fishing as pond
 from maapetit.agent import inland_recovery as recovery
+from maapetit.agent.daily.runtime import OCRHit
 from maapetit.agent.inland_recovery import RodRecovery
 
 from . import test_inland_lake_fishing as lake
@@ -208,7 +209,7 @@ def test_incomplete_pond_opening_never_authorizes_a_different_page(ending):
     result = settle_pond_opening(runtime, first, detect)
     assert not runtime.pressed_keys
     if ending == "purchase":
-        assert result == shared.CastCaught(name="草鱼", is_new=True, dialogue_blocked=True)
+        assert result == shared.CastCaught(name="草鱼", dialogue_blocked=True)
     else:
         assert isinstance(result, shared.CastMiss) and result.cause == "dialogue_unconfirmed"
 
@@ -216,7 +217,11 @@ def test_incomplete_pond_opening_never_authorizes_a_different_page(ending):
 def test_pond_waits_for_typing_book_before_verifying_the_catch():
     first, full, idle = (make_blank_frame() for _ in range(3))
     full[580:610, 490:570] = 230
-    runtime = FakeRuntime(ocr_fn=lambda roi, f: texts("钓到了" if f is first else "钓到了草鱼的焕彩个体！"))
+    hits = [
+        OCRHit("钓到了不止会食蚊的食蚊鱼的焕彩个体。", (450, 611, 369, 21), 0.99878),
+        OCRHit("更好的生态让生物焕发了新光彩!", (483, 573, 301, 21), 0.973758),
+    ]
+    runtime = FakeRuntime(ocr_fn=lambda roi, f: texts("更好的") if f is first else hits)
     runtime.capture = lambda: idle if runtime.pressed_keys else full
 
     def detect(frame):
@@ -225,18 +230,20 @@ def test_pond_waits_for_typing_book_before_verifying_the_catch():
         return SimpleNamespace(kind="typing" if frame is first else "teardrop")
 
     result = settle_pond_opening(runtime, first, detect)
-    assert result == shared.CastCaught(name="草鱼", is_radiant=True, is_new=True)
+    assert result == shared.CastCaught(name="食蚊鱼", is_radiant=True)
     assert runtime.pressed_keys == ["skip"]
 
 
-def test_transient_typing_receipt_does_not_authorize_an_unrelated_first_page():
+@pytest.mark.parametrize("first_catch", [False, True])
+def test_transient_typing_receipt_does_not_authorize_an_unrelated_first_page(first_catch):
     first, unrelated = make_blank_frame(), make_blank_frame()
     unrelated[580:610, 450:680] = 180
+    receipt = "第一次钓到了草鱼的焕彩个体！" if first_catch else "钓到了草鱼的焕彩个体！"
     runtime = FakeRuntime(frames=[unrelated], ocr_fn=lambda _, f: texts(
-        "钓到了草鱼的焕彩个体！" if f is first else "欢迎来到这里。"))
+        receipt if f is first else "欢迎来到这里。"))
     result = settle_pond_opening(runtime, first, lambda f: SimpleNamespace(kind="typing" if f is first else "waiting"))
     assert not runtime.pressed_keys
-    assert result == shared.CastCaught(name="草鱼", is_new=True, is_radiant=True, dialogue_blocked=True)
+    assert result == shared.CastCaught(name="草鱼", is_new=first_catch, is_radiant=True, dialogue_blocked=True)
 
 
 def test_pond_does_not_mistake_a_reused_typing_buffer_for_stable_text():
@@ -253,7 +260,7 @@ def test_pond_does_not_mistake_a_reused_typing_buffer_for_stable_text():
     runtime = FakeRuntime(frames=[page], on_capture=fill,
                           ocr_fn=lambda _, f: texts("钓到了草鱼。" if f[580, 490, 0] == 200 else "钓到了"))
     result = settle_pond_opening(runtime, page, detect)
-    assert result == shared.CastCaught(name="草鱼", is_new=True)
+    assert result == shared.CastCaught(name="草鱼")
     assert runtime.pressed_keys == ["skip"]
 
 
@@ -353,6 +360,7 @@ def test_late_pond_catch_advances_plain_pages_but_stops_at_purchase(purchase):
     record.assert_called_once()
     caught = record.call_args.args[0]
     assert caught.name == "草鱼" and caught.is_radiant == (not purchase)
+    assert not caught.is_new
     assert caught.dialogue_blocked == purchase
 
 
@@ -387,15 +395,24 @@ def test_choice_appearing_during_slow_confirmation_uses_new_image(late):
     assert result.succeeded is not late
 
 
-def test_changed_dialogue_preserves_catch_but_prevents_followup_actions():
+@pytest.mark.parametrize("first_catch", [False, True])
+def test_changed_dialogue_preserves_catch_but_prevents_followup_actions(tmp_path, first_catch):
+    first, choice = make_blank_frame(), make_blank_frame()
+    receipt = "第一次钓到了草鱼的焕彩个体！" if first_catch else "钓到了草鱼的焕彩个体！"
+    runtime = FakeRuntime(frames=[choice], ocr_fn=lambda *_: texts(receipt))
+    caught = settle_pond_opening(runtime, first, lambda f: SimpleNamespace(kind="choice" if f is choice else "waiting"))
+    assert not runtime.pressed_keys
     world = straight()
+    tracker = lake.FishingSessionTracker("inland_lake", record_harvest=True, root=tmp_path)
     aim = Mock(side_effect=lambda *a, **kw: lake.AimResult("hit_cast", world.capture()))
     with lake._patrol_clock(world):
         result = run_world(world, idle_rod(), params={"max_catches": 1, "approach_shore": False},
                            fish_detector_fn=lambda _: [lake._shadow(875, 405)], aim_side_effect=aim,
-                           reel_side_effect=lambda *a, **kw: shared.CastCaught(name="草鱼", is_new=True, dialogue_blocked=True))
+                           reel_side_effect=lambda *a, **kw: caught, stats_tracker=tracker)
     assert not result.succeeded and result.stop_reason == "overlay_blocked"
     assert result.catches == result.casts == aim.call_count == 1
+    assert tracker.catches == tracker.radiant_catches == 1
+    assert tracker.new_catches == int(first_catch)
     assert not world._active_key_codes
 
 

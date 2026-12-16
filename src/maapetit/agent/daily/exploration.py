@@ -2628,6 +2628,7 @@ class Exploration(Runtime):
                             caught_name = None
                             catch_rarity = None
                             caught_radiant = False
+                            caught_new = False
                             if result.outcome in ("caught", "new_catch"):
                                 try:
                                     from maapetit.agent.fishing_vision import (
@@ -2656,6 +2657,7 @@ class Exploration(Runtime):
                                     )
                                     caught_name = catch_info.name
                                     caught_radiant = catch_info.is_radiant
+                                    caught_new = catch_info.is_new
                                 except Exception:
                                     caught_name = None
                                 uid_probe_frame = (
@@ -2669,7 +2671,7 @@ class Exploration(Runtime):
                                     caught_name=caught_name,
                                     rarity=catch_rarity,
                                     is_radiant=caught_radiant,
-                                    is_new=(result.outcome == "new_catch"),
+                                    is_new=caught_new,
                                     red_events=result.red_events,
                                     used_background=bool(result.used_background),
                                     now=wall_time.monotonic(),

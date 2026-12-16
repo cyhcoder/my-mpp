@@ -69,6 +69,34 @@ def test_one_splash_then_clear_water_allows_a_late_recheck_not_a_full_timeout():
     assert len([t for t in water.times if t >= 11.5]) >= 5
 
 
+def test_landing_ring_across_two_scans_requires_sustained_clear_water_late_in_cast():
+    water = Water()
+    pull = water.trigger(lambda t: {"ripple": t <= 1.45}, until=19)
+    assert pull is not None and 12.9 <= pull < 15
+    assert len([t for t in water.times if t >= 11.5]) >= 5
+
+
+@pytest.mark.parametrize("scene", ["separate", "persistent", "neighbor", "unstable", "late_shadow", "interrupted"])
+def test_two_scan_landing_never_overrides_vetoes(scene):
+    water = Water()
+    runtime = FakeRuntime()
+    water.check, water.reset = pond._make_inland_escape_checker(lambda _: [], FLOAT, scan_escape=water.scan, runtime=runtime)
+
+    def render(t):
+        if scene == "interrupted" and t == 1.3:
+            water.reset()
+        return {
+            "ripple": (t <= (1.9 if scene == "persistent" else 1.45)
+                       and not (scene == "separate" and 1.10 <= t < 1.30)),
+            "hits": [_shadow(920, 405)] if scene == "neighbor" and t <= 1.5 else [],
+            "bobber": None if scene == "unstable" and 1.30 <= t <= 1.55 else FLOAT,
+            "shadow": (916, 415) if scene == "late_shadow" and t > 11.5 else None,
+        }
+
+    assert water.trigger(render, until=19) is None
+    assert any("继续等咬钩" in text and "原因=" in text for text in runtime.logs)
+
+
 def test_brief_second_ripple_between_paired_scans_vetoes_a_pull():
     water = Water()
     # The model runs at 3.60s and 4.35s, but the bite loop sees more frames.

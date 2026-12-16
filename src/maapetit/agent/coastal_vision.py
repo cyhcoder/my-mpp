@@ -3599,6 +3599,24 @@ def detect_runtime_reticle(
     return coastal.detect_cast_reticle(frame, hint_xy=hint_xy, vertical_scale=scale)
 
 
+def _pond_flick_patch(frame: Frame) -> Frame | None:
+    if frame.shape != (720, 1280, 3):
+        return None
+    crop = cv2.resize(frame[120:600, 160:1120], (240, 120), interpolation=cv2.INTER_AREA)
+    return cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+
+def _pond_flick_pan(before: Frame | None, frame: Frame) -> tuple[float, float] | None:
+    # Only veto gain learning; background motion must never create a fish match.
+    if before is None or (after := _pond_flick_patch(frame)) is None:
+        return None
+    window = cv2.createHanningWindow((240, 120), cv2.CV_32F)
+    (x, y), confidence = cv2.phaseCorrelate(before, after, window)
+    if confidence >= 0.3 and 3 <= math.hypot(x, y) <= 40:
+        return 4 * x, 4 * y
+    return None
+
+
 def _fish_tracking_radius(dt: float) -> float:
     return max(75.0, min(145.0, 55.0 + 180.0 * max(0.0, dt)))
 
@@ -3769,6 +3787,24 @@ class _PondCastLock:
     unique_fix: bool = False
     covered_ring: tuple[int, int] | None = None
 
+    def track_during_flick(
+        self, ret: CastReticle, target: _TrackedFish, raw: list[FishShadow], now: float,
+    ) -> _TrackedFish | None:
+        # These observations may refresh position only. Never turn a moving
+        # ring into a release vote or use it to authorize a later blind cast.
+        self.unique_fix = False
+        age = now - target.last_seen_at
+        nearby = [f for f in raw if math.hypot(f.cx - target.x, f.cy - target.y) <= _CAST_TARGET_HIT_RADIUS]
+        if not 0 < age <= _POND_TARGET_TTL_S or len(nearby) != 1:
+            return None
+        fish = nearby[0]
+        if (fish.is_gold != target.is_gold or not target.area * 2 / 3 <= fish.area_px <= target.area * 1.5
+                or math.hypot(fish.cx - target.x, fish.cy - target.y) > min(60.0, 16 + age * 180)
+                or (abs(fish.cx - ret.cx) <= 72 and abs(fish.cy - ret.cy) <= 50)):
+            return None
+        # Camera drift during a long input is not swimming velocity.
+        return _TrackedFish.from_live(fish, now)
+
     def covered_hit(
         self, ret: CastReticle, target: _TrackedFish, raw: list[FishShadow], now: float, checked_at: float,
     ) -> bool:
@@ -3819,6 +3855,14 @@ class _PondCastLock:
         self, ret: CastReticle, fishes: list[FishShadow], target: _TrackedFish, now: float, quality: str,
     ) -> list[FishShadow]:
         if target.first_live_snap:
+            if target.first_snap_miss_streak >= 3:
+                # One final close-camera check, not another wide re-anchor.
+                if len(fishes) != 1 or now - target.last_seen_at > _POND_CENTERED_GRACE_S:
+                    return []
+                fish = fishes[0]
+                if (math.hypot(fish.cx - target.x, fish.cy - target.y) > _CAST_DIRECT_MIN_DISTANCE
+                        or not target.area * 0.5 <= fish.area_px <= target.area * 2):
+                    return []
             return [f for f in fishes if self._plausible_snap(target, f)]
 
         # Zoom can change size on entry, not between locked-camera frames.
@@ -4113,6 +4157,14 @@ class _ReticleServo:
         travel, _, progress = sample
         threshold = min(4.0, travel * 0.25) if near else min(8.0, travel * 0.35)
         return progress < threshold
+
+    def inconsistent_flick(self, ret: CastReticle) -> bool:
+        sample = self._history.motion_sample(ret)
+        if sample is None:
+            return False
+        dx, dy, rx, ry = sample
+        return any((abs(sent) < 40 and abs(moved) >= 40) or (sent * moved < 0 and abs(moved) >= 12)
+                   for sent, moved in ((dx, rx), (dy, ry)))
 
     def response_detail(self, ret: CastReticle, count: int) -> str:
         sample = self.response(ret)
@@ -5187,6 +5239,8 @@ def aim_and_cast_reticle(
     settle_count = 0
     previous_sample: CastReticle | None = None
     previous_pixels: Frame | None = None
+    flick_scene: Frame | None = None
+    flick_origin: _TrackedFish | None = None
     quality_policy = normalize_fish_target_quality(target_quality)
     generation = getattr(adapter, "generation", None) if approach_tuning is not None else None
     adapter.release()
@@ -5425,7 +5479,8 @@ def aim_and_cast_reticle(
                 drift = math.hypot(ret.cx - previous.cx, ret.cy - previous.cy) if previous else 0.0
                 # Copy a small frame sample; some backends reuse their capture buffer.
                 pixels = frame[::16, ::16]
-                duplicate = previous_pixels is not None and drift == 0 and np.array_equal(previous_pixels, pixels)
+                same_pixels = previous_pixels is not None and np.array_equal(previous_pixels, pixels)
+                duplicate = previous is not None and drift == 0 and same_pixels
                 moving = drift > _CAST_DIRECT_DRIFT_PX
                 if trial is not None and previous is not None:
                     prior_gap = math.hypot(previous.cx - cur_target.x, previous.cy - cur_target.y)
@@ -5443,11 +5498,28 @@ def aim_and_cast_reticle(
                         loop_exit = _ExitNeedCancelPull(reason="timeout", abort_triggered=False, target=cur_target)
                         break
                     previous_sample = ret
-                    previous_pixels = pixels.copy()
                     near_or_moving = gap <= _CAST_DIRECT_NEAR_PX or moving
-                    runtime.sleep(_CAST_AIM_STEP_SETTLE_S if near_or_moving else _CAST_DIRECT_SAMPLE_GAP_S)
+                    delay = _CAST_AIM_STEP_SETTLE_S if near_or_moving else _CAST_DIRECT_SAMPLE_GAP_S
+                    if (pond_lock is not None and not same_pixels and gap > _CAST_DIRECT_NEAR_PX
+                            and cur_target.live_synced and isinstance(phase, _ApproachTarget)
+                            and now_t - cur_target.last_seen_at <= _POND_TARGET_TTL_S):
+                        raw = _scan_fish(frame, (ret.cx, ret.cy), False)
+                        _check_hold()
+                        refreshed = pond_lock.track_during_flick(ret, cur_target, raw, now_t)
+                        if refreshed is not None:
+                            phase = replace(phase, target=refreshed)
+                        delay = max(0.015, delay - (task_time.monotonic() - now_t))
+                    previous_pixels = pixels.copy()
+                    runtime.sleep(delay)
                     continue
-                if moving or duplicate:
+                pan = _pond_flick_pan(flick_scene, frame)
+                if pond_lock is not None and (pan is not None or servo.inconsistent_flick(ret)):
+                    reason = "首段场景平移" if pan else "首段落点反向或横漂"
+                    if trial is not None:
+                        trial.rejected = reason
+                    runtime.log(f"鱼塘甩狙：{reason}，跳过该次标定。", detail=True)
+                    servo.clear_history()
+                elif moving or duplicate:
                     servo.clear_history()
                 active_tracker.record_flick_result(
                     overshot=ret.state != "hit" and servo.crossed_target(ret, cur_target),
@@ -5599,7 +5671,7 @@ def aim_and_cast_reticle(
                             servo.clear_history()
                             runtime.sleep(_CAST_AIM_STEP_SETTLE_S)
                             continue
-                        pond_lock.last_crc = crc if ret.state == "hit" else None
+                        pond_lock.last_crc = crc if ret.state == "hit" or first_snap else None
                     all_fishes = pond_lock.guard_slip(ret, all_fishes, cur_target, now_t)
                 phase = _refresh_phase_from_scan(
                     phase,
@@ -5619,11 +5691,31 @@ def aim_and_cast_reticle(
             if pond_lock is not None and isinstance(phase, (_ApproachTarget, _MicroProbing)):
                 target = phase.target
                 decision = pond_lock.observe(ret, target, now_t)
+                if landed and flick_origin is not None:
+                    trend = f"场景平移 ({pan[0]:.0f},{pan[1]:.0f})px" if pan else "无可靠大幅平移"
+                    if target.last_seen_at == now_t:
+                        dx, dy = pan or (0.0, 0.0)
+                        trend += f"，鱼影相对位移 ({target.x - flick_origin.x - dx:.0f},{target.y - flick_origin.y - dy:.0f})px"
+                    runtime.log(f"鱼塘首段复核：{trend}，鱼影距落点 {math.hypot(ret.cx - target.x, ret.cy - target.y):.0f}px，"
+                                f"上次匹配 {(now_t - target.last_seen_at) * 1000:.0f}ms 前。", detail=True)
+                if (landed and decision == "steer" and ret.state == "hit"
+                        and math.hypot(ret.cx - target.x, ret.cy - target.y) <= _CAST_DIRECT_MIN_DISTANCE):
+                    # A first solid edge can move inward as the camera settles.
+                    # Give it one fresh observation, never a relaxed release radius.
+                    decision = "wait"
                 if covered and decision == "wait":
                     runtime.log("鱼塘锁鱼复核：已确认的鱼影被连续两帧稳定实线遮挡，松手抛竿。", detail=True)
                     decision = "release"
                     if trial is not None:
                         trial.rejected = "实线遮挡"
+                if (decision == "lost" and trace_approach and pond_lock.close_target and not target.is_gold
+                        and target.first_live_snap and target.first_snap_miss_streak == 3
+                        and ret.state == "miss" and pond_lock.last_crc is not None
+                        and task_time.monotonic() - target.last_seen_at < _POND_CENTERED_GRACE_S):
+                    # Keep the original deadline and the three fresh release votes.
+                    runtime.log("鱼塘锁鱼复核：切换视角后近鱼暂未匹配，原地复查一次。", detail=True)
+                    runtime.sleep(_CAST_DIRECT_SAMPLE_GAP_S)
+                    continue
                 if decision == "lost":
                     reason = "切换视角后未匹配" if not target.live_synced else "跟踪超时"
                     runtime.log(
@@ -5748,6 +5840,10 @@ def aim_and_cast_reticle(
             if trace_approach:
                 response = _CastResponse(task_time.monotonic() + _CAST_RESPONSE_TIMEOUT_S, near=near_correction)
             settling = step_outcome.direct
+            if settling and pond_lock is not None:
+                previous_pixels = frame[::16, ::16].copy()
+                flick_scene = _pond_flick_patch(frame)
+                flick_origin = _phase_target(phase)
             delay = _CAST_DIRECT_SETTLE_S if settling else _CAST_AIM_STEP_SETTLE_S
             if approach_tuning is not None:
                 approach_moves += 1

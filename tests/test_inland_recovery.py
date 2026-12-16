@@ -482,7 +482,7 @@ def test_recovery_during_user_stop_leaves_no_input():
 
 def test_weak_line_never_authorizes_reverse_pulse():
     world = straight()
-    approach = SimpleNamespace(keys=("right",), moved_pulses=1, cum_dx=80, cum_dy=0)
+    approach = pond._ShoreApproachResult(None, world.capture(), ("right",), 1, 80, 0, False)
     fragment = pond.LineContour2DPlan(True, False, mask_px=180, reach_px=60, dist_to_line_px=100)
     with patch.object(pond, "_hold_keys_pulse") as move:
         pond._return_to_white_line(world, world, approach, plan_line_fn=lambda _: fragment, skip_zones=[],

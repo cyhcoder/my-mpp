@@ -1,7 +1,7 @@
 """Relative pond geometry. A side is the visually travelled straight between two bends."""
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -115,6 +115,7 @@ class RouteMemory:
         self._banks.clear()
         self._yaw = self._total_yaw = self._bending = self._exiting = 0
         self._peak = 0.0
+        self._turn_votes: Counter[int] = Counter()
 
     def interrupt(self) -> None:
         """Lost heading: keep confirmed laps, but do not stitch across a gap."""
@@ -159,6 +160,9 @@ class RouteMemory:
                 self.bends += 1
             self._bending += 1
             self._peak = max(self._peak, angle)
+            # A flash or S-bend can have the same net camera input as a corner.
+            if angle >= 30 and plan.bearing_deg * plan.preview_bearing_deg > 0:
+                self._turn_votes[1 if plan.bearing_deg > 0 else -1] += 1
             self._exiting = self._exiting + 1 if angle <= 12 and plan.dist_to_line_px <= 85 else 0
             if self._bending > 80:
                 self.interrupt()
@@ -166,6 +170,7 @@ class RouteMemory:
                 if self._peak < 30 and self._total_yaw < 400:
                     self._yaw = self._total_yaw = self._bending = self._exiting = 0
                     self._peak = 0.0
+                    self._turn_votes.clear()
                     self.bends -= 1
                 else:
                     self._finish_turn()
@@ -185,12 +190,12 @@ class RouteMemory:
 
     def _finish_turn(self) -> None:
         angle = abs(self._yaw) / YAW_PX_PER_DEG
+        sign = 1 if self._yaw > 0 else -1
         if (not 67 <= angle <= 113 or abs(self._yaw) < 0.8 * self._total_yaw
-                or self._peak < 30 or self._bending < 5):
+                or self._turn_votes[sign] < 2 or self._turn_votes[-sign] >= 2 or self._bending < 5):
             self.interrupt()
             return
         self.corners += 1
-        sign = 1 if self._yaw > 0 else -1
         same_bank = [abs(g) for g in self._banks if g * sign > 0]
         if (self.direction != sign or self.distance < 80 or len(same_bank) < 3
                 or len(same_bank) < 0.8 * len(self._banks)):

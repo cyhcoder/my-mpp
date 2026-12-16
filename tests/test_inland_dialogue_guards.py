@@ -40,6 +40,16 @@ def test_catch_receipt_cannot_authorize_a_new_ordinary_dialogue(switch):
     assert info == vision.CatchOcrResult("草鱼", dialogue_blocked=True)
 
 
+def test_other_species_on_later_page_cannot_override_the_confirmed_catch():
+    first, other, idle = (make_blank_frame() for _ in range(3))
+    runtime = FakeRuntime(ocr_fn=lambda _, f: texts("钓到了草鱼。" if f is first else "第一次钓到了食蚊鱼的焕彩个体。"))
+    runtime.capture = lambda: (first, other, idle)[len(runtime.pressed_keys)]
+    info = finish(runtime, first, lambda f: None if f is idle else SimpleNamespace(kind="teardrop"))
+    assert info == vision.CatchOcrResult("草鱼", dialogue_blocked=True)
+    assert runtime.pressed_keys == ["skip"]
+    assert any("第 2 页" in line and "鱼名" in line for line in runtime.logs)
+
+
 def test_choice_appearing_during_full_screen_ocr_never_receives_skip():
     page, choice = make_blank_frame(), make_blank_frame()
     runtime = FakeRuntime(frames=[page])
@@ -84,6 +94,70 @@ def test_unrelated_animation_during_both_full_screen_scans_allows_one_skip(width
     info = finish(runtime, first, lambda f: None if f is idle else SimpleNamespace(kind="waiting"))
     assert info == vision.CatchOcrResult("草鱼")
     assert runtime.pressed_keys == ["skip"]
+
+
+@pytest.mark.parametrize("event", ["settled", "shimmer", "choice", "purchase", "new_button", "changed_name",
+                                    "changed_text", "focus", "unknown", "panel", "shift", "labeled"])
+def test_pond_rechecks_animated_radiant_receipt_before_input(event):
+    # The display fish moves during both full-screen scans, not the text/controls.
+    first, moving, third, final, idle = (make_blank_frame() for _ in range(5))
+    for n, frame in enumerate((moving, third, final), 1):
+        frame[288:304, 640:656] = 20 * n
+    if event == "shift":
+        import numpy as np
+
+        texture = np.random.default_rng(8).integers(0, 255, (144, 140, 3), dtype=np.uint8)
+        for n, frame in enumerate((first, moving, third, final)):
+            frame[256:400, 608:736] = texture[:, 4 * n:4 * n + 128]
+    if event == "settled":
+        final[:] = third
+    elif event == "new_button":
+        final[422:464, 905:1120] = 255
+    elif event == "panel":
+        final[124:338, 325:725] = 255
+    scans = 0
+    runtime = FakeRuntime()
+    runtime._viewport_generation = 0
+    runtime.capture = lambda: idle if runtime.pressed_keys else (first, moving, third, final)[scans]
+
+    def ocr(roi, frame):
+        nonlocal scans
+        fish = "草鱼" if frame is third and event == "changed_name" else "食蚊鱼"
+        hits = [OCRHit("更好的生态让生物焕发了新光彩！", (483, 573, 301, 21)),
+                OCRHit(f"钓到了不止会食蚊的{fish}的焕彩个体。", (450, 611, 369, 21))]
+        if roi == vision.FULL_ROI:
+            scans += 1
+            hits.append(OCRHit("38.1", (204, 52, 45, 20)))  # Performance overlay, outside the modal.
+            if scans == 1:  # The first full scan missed the exclamation mark.
+                hits[0] = OCRHit("更好的生态让生物焕发了新光彩", (483, 573, 301, 21))
+            if event == "unknown":
+                return []
+            if event == "labeled" and scans == 3:
+                hits.append(OCRHit("再来一次", (480, 402, 140, 31)))
+            if scans == 3:
+                if event == "purchase":
+                    hits.append(OCRHit("确认购买", (920, 430, 175, 38)))
+                if event == "changed_text":
+                    hits[0] = OCRHit("你还想做什么？", (483, 573, 301, 21))
+                if event == "focus":
+                    runtime._viewport_generation += 1
+        return hits
+
+    def detect(frame):
+        if frame is idle:
+            return None
+        return SimpleNamespace(kind="choice" if event == "choice" and frame is final else "teardrop")
+
+    runtime.ocr_fn = ocr
+    info = finish(runtime, first, detect)
+    assert info.name == "食蚊鱼" and info.is_radiant
+    if event in ("settled", "shimmer", "shift"):
+        assert not info.dialogue_blocked and runtime.pressed_keys == ["skip"]
+        assert scans == 3
+    else:
+        assert info.dialogue_blocked == (event != "focus") and not runtime.pressed_keys
+        assert runtime.logs
+    assert scans <= 3
 
 
 def test_button_outside_unchanged_bubble_during_ocr_blocks_skip():

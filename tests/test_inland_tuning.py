@@ -191,6 +191,32 @@ def test_empty_only_ocr_cache_rechecks_new_text_and_periodically_refreshes(monke
         assert check() == "背包已满" and ocr.call_count == 4
 
 
+@pytest.mark.parametrize("initial,reuse", [("1", True), ("Y/", True), ("背包", False), ("bag", False), ("生机", False),
+                                          ("unknown", False)])
+def test_walking_ocr_short_noise_never_masks_a_stop_cue(monkeypatch, initial, reuse):
+    now = [1.0]
+    monkeypatch.setattr(pond.task_time, "monotonic", lambda: now[0])
+    runtime = FakeRuntime()
+    runtime.capture_horizontal_scale = 1.0
+    frame = np.zeros((720, 1280, 3), np.uint8)
+    state = pond._PatrolPopupState()
+    short = lake.OCRHit(initial, (0, 0, 16, 16))
+    full = lake.OCRHit("背包已满", (0, 0, 130, 28))
+    exhausted = lake.OCRHit("联机生机值已耗尽", (0, 0, 210, 28))
+    with patch.object(runtime, "ocr", side_effect=[[short], [short], [full], [exhausted]]) as ocr:
+        def check():
+            return pond._pond_stop_cue(runtime, frame, crop=True, state=state)
+        assert check() is None
+        now[0] += 0.16
+        assert check() is None and ocr.call_count == (1 if reuse else 2)
+        if reuse:
+            now[0] += 0.10
+            assert check() is None and ocr.call_count == 2
+        cv2.putText(frame, "bag is full", (450, 200), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+        assert check() == "背包已满"
+        assert check() == "联机生机值已耗尽"
+
+
 def test_faster_scan_tier_requires_steady_low_cost_straights():
     load = SimpleNamespace(has_headroom=True)
     perf = pond._PondPerformance(True, load)

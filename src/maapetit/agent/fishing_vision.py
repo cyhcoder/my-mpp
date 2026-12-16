@@ -18,7 +18,7 @@ from uuid import uuid4
 import cv2
 import numpy as np
 
-from maapetit.agent.img_types import Frame
+from maapetit.agent.img_types import Frame, MaskBool
 from maapetit.agent.time_budget import timed_fn
 from maapetit.agent.daily.runtime import FULL_ROI, OCRHit, RESOURCE, capture_original_frame
 from maapetit.agent import debug_hud
@@ -205,6 +205,8 @@ _DIALOGUE_TAIL_NAME_RADIANT_RE = re.compile(
 _NON_NAME_CHARS_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9·•\-]")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _RADIANT_KEYWORDS = ("焕彩个体", "焕发了新光彩", "焕彩")
+_FIRST_CATCH_RE = re.compile(r"(?<!不是)(?<!非)(?:第一次|首次|初次)(?:钓到|钓上|钓获|捕获|获得)|(?<!更)新[图圖][鉴鑑]")
+_ENGLISH_FIRST_CATCH_RE = re.compile(r"\b(?:my first|first time)\b")
 _SAFE_LONG_CHINESE_ALIASES: dict[str, str] = {
     alias: target for alias, target in CHINESE_FISH_ALIASES.items() if len(alias) >= 3
 }
@@ -275,11 +277,12 @@ class CatchPageInterrupted(NavigationError):
 
 @dataclass(frozen=True)
 class CatchOcrResult:
-    """Structured result of fish-catch OCR (species name + radiant `焕彩` flag)."""
+    """A catch can be radiant, a first catch, both, or neither."""
 
     name: str | None = None
     is_radiant: bool = False
     dialogue_blocked: bool = False
+    is_new: bool = False
 
 
 def is_radiant_catch_text(texts: Iterable[str]) -> bool:
@@ -358,7 +361,7 @@ def extract_catch_info(
     dialogue_only: bool = False,
     observed_rarity: str | None = None,
 ) -> CatchOcrResult:
-    """Extract fish species name and radiant (`焕彩`) flag from dialogue or toast OCR lines."""
+    """Extract the species and independent radiant and first-catch markers from OCR lines."""
     lines = [t.strip() for t in texts if t.strip()]
     if not lines:
         return CatchOcrResult()
@@ -368,11 +371,20 @@ def extract_catch_info(
     joined_spaced = " ".join(lines)
 
     if dialogue_only:
-        english_match = _ENGLISH_CATCH_NAME_RE.search(normalize_english_ocr_text(joined_spaced))
+        english_text = normalize_english_ocr_text(joined_spaced)
+        english_match = _ENGLISH_CATCH_NAME_RE.search(english_text)
         if english_match:
-            return CatchOcrResult(ENGLISH_FISH_ALIASES[english_match["name"]], is_radiant)
+            return CatchOcrResult(
+                ENGLISH_FISH_ALIASES[english_match["name"]], is_radiant,
+                is_new=bool(_ENGLISH_FIRST_CATCH_RE.search(english_text)),
+            )
 
-        compact_joined = "".join(joined.split()).replace("煥", "焕").replace("發", "发")
+        compact_joined = "".join(joined.split()).replace("煥", "焕").replace("發", "发").replace("釣", "钓")
+        is_new = bool(_FIRST_CATCH_RE.search(compact_joined))
+
+        def dialogue_result(name: str | None = None) -> CatchOcrResult:
+            return CatchOcrResult(name=name, is_radiant=is_radiant, is_new=is_new)
+
         has_radiant_suffix = _RADIANT_SUFFIX_RE.search(compact_joined) is not None
         core = _RADIANT_SUFFIX_RE.sub("", compact_joined)
 
@@ -388,13 +400,13 @@ def extract_catch_info(
             candidate = _NON_NAME_CHARS_RE.sub("", bracket_match.group(1))
             if 2 <= len(candidate) <= 10 and _CJK_RE.search(candidate):
                 if not any(bad in candidate for bad in _HARVEST_IGNORE_SUBSTRINGS):
-                    return CatchOcrResult(name=normalize_fish_lookup_name(candidate), is_radiant=is_radiant)
+                    return dialogue_result(normalize_fish_lookup_name(candidate))
 
         # Mid-typing radiant dialogues already show line 1 ("焕发了新光彩！") while line 2 is still
         # revealing descriptive modifiers ("钓到了难得一见的" / "钓到了会发生" / "钓到了尾巴亮黄色的蓝唐").
         # Wait until the radiant suffix or terminal punctuation appears rather than misreading the prefix.
         if is_radiant and not clause_complete:
-            return CatchOcrResult(name=None, is_radiant=True)
+            return dialogue_result()
 
         # 2. Exact catalog match on real 《星布谷地》 catch dialogues (handles descriptive modifiers
         #    like "第一次钓到了和海里的鲷鱼有点像的罗非鱼" and "……草鱼的焕彩个体").
@@ -402,14 +414,14 @@ def extract_catch_info(
         if has_catch_cue:
             tail_known = _match_known_fish_at_tail(catch_clause_core)
             if tail_known:
-                return CatchOcrResult(name=tail_known, is_radiant=is_radiant)
+                return dialogue_result(tail_known)
             if clause_complete:
                 known = _match_known_fish_in_text(catch_clause_core, prefer_rightmost=True)
                 if known:
-                    return CatchOcrResult(name=known, is_radiant=is_radiant)
+                    return dialogue_result(known)
 
         if not clause_complete:
-            return CatchOcrResult(name=None, is_radiant=is_radiant)
+            return dialogue_result()
 
         # 3. Future-species clause-tail fallback for complete descriptive sentences not yet in catalog.
         tail_pattern = _DIALOGUE_TAIL_NAME_RADIANT_RE if has_radiant_suffix else _DIALOGUE_TAIL_NAME_RE
@@ -424,7 +436,7 @@ def extract_catch_info(
                 and "是" not in candidate
                 and not any(bad in candidate for bad in _HARVEST_IGNORE_SUBSTRINGS)
             ):
-                return CatchOcrResult(name=normalize_fish_lookup_name(candidate), is_radiant=is_radiant)
+                return dialogue_result(normalize_fish_lookup_name(candidate))
 
         # 4. Short prefix-stripped fallback for complete bare catch sentences without "的/是".
         for raw in lines:
@@ -445,8 +457,8 @@ def extract_catch_info(
                 and "是" not in cleaned
                 and not any(bad in cleaned for bad in _HARVEST_IGNORE_SUBSTRINGS)
             ):
-                return CatchOcrResult(name=normalize_fish_lookup_name(cleaned), is_radiant=is_radiant)
-        return CatchOcrResult(name=None, is_radiant=is_radiant)
+                return dialogue_result(normalize_fish_lookup_name(cleaned))
+        return dialogue_result()
 
     # Non-dialogue (left-side gain toast):
     # 1. Exact catalog & alias match across all toast lines (Chinese, zh-TW, English, OCR/wiki aliases).
@@ -803,7 +815,10 @@ def recognize_catch_info(
     best_name = dialogue_info.name
     note_radiant(dialogue_info, dialogue_frame)
     if _is_known_fish_name(best_name) and (screenshot_dir is None or is_radiant):
-        return CatchOcrResult(name=best_name, is_radiant=is_radiant)
+        return dialogue_info
+
+    def result(name: str | None) -> CatchOcrResult:
+        return CatchOcrResult(name=name, is_radiant=is_radiant, is_new=dialogue_info.is_new)
 
     # Cache only this catch's primary OCR crops. The badge outside the crop can
     # still change rarity, and the stacked fallback searches a different region.
@@ -842,7 +857,7 @@ def recognize_catch_info(
         note_radiant(info, frame, toast=True)
         best_name = _pick_better_catch_name(best_name, info.name)
         if _is_known_fish_name(best_name) and (screenshot_dir is None or is_radiant):
-            return CatchOcrResult(name=best_name, is_radiant=is_radiant)
+            return result(best_name)
 
     # Secondary check on wider stacked-toast ROI (top buffered frame only) in case a 2nd item
     # shifted the fish toast upward.
@@ -858,17 +873,17 @@ def recognize_catch_info(
         note_radiant(info, toast_frames[0], toast=True)
         best_name = _pick_better_catch_name(best_name, info.name)
         if _is_known_fish_name(best_name) and (screenshot_dir is None or is_radiant):
-            return CatchOcrResult(name=best_name, is_radiant=is_radiant)
+            return result(best_name)
 
     if live_fallback and best_name is None:
         live = runtime.capture()
         if not isinstance(live, np.ndarray) or not live.size:
-            return CatchOcrResult(name=best_name, is_radiant=is_radiant)
+            return result(best_name)
         info = extract_catch_info(toast_texts(live, clear=score_catch_toast_frame(live) > 0.0))
         note_radiant(info, live, toast=True)
         if _is_known_fish_name(info.name):
-            return CatchOcrResult(name=info.name, is_radiant=is_radiant)
-    return CatchOcrResult(name=best_name, is_radiant=is_radiant)
+            return result(info.name)
+    return result(best_name)
 
 
 def _dialogue_text_changed(
@@ -961,67 +976,132 @@ def _catch_page_unsafe(hits: Sequence[OCRHit], vertical_scale: float = 1.0) -> b
     ))
 
 
-def _pond_dialogue_ui_changed(checked: Frame, live: Frame, vertical_scale: float) -> bool:
+def _moving_catch_patch(checked: Frame, live: Frame, tiles: MaskBool) -> bool:
+    # A fish can straddle the top of the button band. Only accept a small
+    # translation of existing texture, never a newly drawn panel or label.
+    x, y, w, h = (n * 16 for n in cv2.boundingRect(tiles.astype(np.uint8)))
+    if checked.shape[:2] != (720, 1280) or not (32 <= w <= 320 and 32 <= h <= 320 and x >= 192 and y + h <= 496):
+        return False
+    old = checked[y:y + h, x:x + w]
+    new = live[y + 8:y + h - 8, x + 8:x + w - 8]
+    _, _, (dx, dy), _ = cv2.minMaxLoc(cv2.matchTemplate(old, new, cv2.TM_SQDIFF))
+    if (dx, dy) == (8, 8) or cv2.absdiff(old[8:-8, 8:-8], new).mean() < 8:
+        return False
+    aligned = old[dy:dy + h - 16, dx:dx + w - 16]
+    return bool(cv2.absdiff(aligned, new).max() < 18)
+
+
+def _pond_dialogue_change(checked: Frame, live: Frame, vertical_scale: float) -> str | None:
     from maapetit.agent.daily.exploration import CHOICE_ROI
 
     if _dialogue_text_changed(checked, live, vertical_scale) is not False:
-        return True
-    # A single changed 16px tile matters in the modal or choice controls, not
-    # in the scenery. Never mask a region just because it was moving earlier.
+        return "气泡文字变化"
     blocks = cv2.resize(cv2.absdiff(checked, live), (80, 45), interpolation=cv2.INTER_AREA)
     changed = blocks.max(axis=2) >= 12
-    for x, y, w, h in (BLOCKING_MODAL_ROI, CHOICE_ROI, GUIDE_CONFIRM_ROI):
+    for roi, reason in ((CHOICE_ROI, "选项区变化"), (GUIDE_CONFIRM_ROI, "确认区变化")):
+        x, y, w, h = roi
         if changed[y // 16:(y + h + 15) // 16, x // 16:(x + w + 15) // 16].any():
-            return True
-    # Independent action pills can span the lower screen outside the modal
-    # (same band as _unknown_overlay_button_xy). A lone animated strip is not a pill.
-    lower = changed[380 // 16:]
-    tall = lower[:-1] & lower[1:]
-    return bool((tall[:, :-2] & tall[:, 1:-1] & tall[:, 2:]).any())
+            return reason
+    # Independent action pills may appear outside the modal. Check them even
+    # if the pixels underneath were already moving during the previous scan.
+    tall = changed[:-1] & changed[1:]
+    dense = tall[:, :-2] & tall[:, 1:-1] & tall[:, 2:]
+    if dense.any() and _moving_catch_patch(checked, live, changed):
+        return "展示区微动"
+    if dense[380 // 16:].any():
+        return "按钮区变化"
+    x, y, w, h = BLOCKING_MODAL_ROI
+    modal = changed[y // 16:(y + h + 15) // 16, x // 16:(x + w + 15) // 16]
+    if not modal.any():
+        return None
+    # Only small, scattered changes above the action band can be shimmer.
+    if (modal[(380 // 16 - y // 16):].any() or dense[:, x // 16:(x + w + 15) // 16].any()):
+        return "弹窗区变化"
+    return "展示区微动"
+
+
+def _pond_receipt_text(hits: Sequence[OCRHit], scale: float, name: str) -> str:
+    from maapetit.agent.daily.exploration import CHOICE_ROI
+
+    roi = scale_bottom_anchored_roi(DIALOGUE_TEXT_ROI, scale, pad_y=4)
+    x, y, w, h = roi
+    bubble = []
+    for hit in hits:
+        box = getattr(hit, "box", None)
+        if box is None:
+            return ""
+        cx, cy = box[0] + box[2] / 2, box[1] + box[3] / 2
+        if x <= cx <= x + w and y <= cy <= y + h:
+            bubble.append(hit)
+        elif cy >= 380 or any(cx >= left and cy >= top for left, top, _, _ in (BLOCKING_MODAL_ROI, CHOICE_ROI)):
+            return ""  # Extra labels in the modal, choice or action area are not scenery.
+    lines = filter_catch_ocr_hits(bubble, roi=roi, min_score=DIALOGUE_CATCH_MIN_OCR_SCORE, single_line=False)
+    if extract_catch_info(lines, dialogue_only=True).name != name:
+        return ""
+    return re.sub(r"[\s!！。.]", "", "".join(lines))
 
 
 def pond_dialogue_action(
     runtime: _FinishCatchDialogueRuntime, detect_dialogue: Callable[[Frame], DialogueHit | None],
-    *, initial_frame: Frame | None = None, opening_name: str | None = None,
+    *, initial_frame: Frame | None = None, opening_name: str | None = None, page_number: int = 1,
 ) -> Literal["skip", "closed", "blocked"]:
-    # A button can appear outside the bubble while OCR is running. Never reuse
-    # that verdict for a different screen, including a reused capture buffer.
     generation = getattr(runtime, "_viewport_generation", None)
+    scale = runtime.capture_vertical_scale
     checked = None
-    for scan in range(3):
+    receipt = ""
+    same_receipt = opening_name is not None and _is_known_fish_name(opening_name)
+
+    def reject(reason: str) -> Literal["blocked"]:
+        runtime.log(f"鱼塘对话第 {page_number} 页：{reason}，未翻页。")
+        return "blocked"
+
+    # Two full scans as usual, plus one bounded recheck for an independently
+    # identified catch. Never extend that exception to patrol or unnamed pages.
+    for scan in range(4):
         if runtime.stopped:
             return "closed"
         live = initial_frame if not scan and initial_frame is not None else runtime.capture()
         if generation != getattr(runtime, "_viewport_generation", None):
+            runtime.log(f"鱼塘对话第 {page_number} 页：焦点或视口变化，未翻页。")
             return "closed"
         if live is None:
-            return "blocked"
+            return reject("截图不可用")
         hit = detect_dialogue(live)
-        # Patrol enters here directly, without the catch settlement's typing wait.
         if not scan and initial_frame is not None and hit is not None and hit.kind == "typing":
             live, hit = wait_for_catch_dialogue_settle(runtime, detect_dialogue, live, hit, guard_pages=True)
         if hit is None or runtime.stopped:
             return "closed"
         if hit.kind not in ("typing", "waiting", "teardrop"):
-            return "blocked"
+            return reject(f"控件类型为 {hit.kind}")
         if checked is not None:
             if checked.shape != live.shape:
-                return "blocked"
+                return reject("画面尺寸变化")
             if np.array_equal(checked, live):
                 return "skip"
-            # Any change gets a second full scan. Only tolerate unrelated motion
-            # after that scan and a fresh dialogue/choice check.
-            if scan == 2 and not _pond_dialogue_ui_changed(checked, live, runtime.capture_vertical_scale):
-                return "skip"
-        if scan == 2:
-            break
-        checked = live.copy()
-        # Only inherit the verdict if the fresh screen still shows the same catch.
+            if scan >= 2:
+                change = _pond_dialogue_change(checked, live, scale)
+                if change is None:
+                    return "skip"
+                if change != "展示区微动" or hit.kind == "typing":
+                    return reject(change)
+                if not same_receipt:
+                    return reject("展示区变化，未能确认同一渔获文案")
+                if scan == 3:
+                    return "skip"
+                runtime.log(f"鱼塘对话第 {page_number} 页：{change}，同一渔获再复核一次。")
+        checked = live.copy()  # The next capture may overwrite the same buffer.
         if opening_name is not None and _read_catch_dialogue(runtime, live).name != opening_name:
-            return "blocked"
-        if _catch_page_unsafe(runtime.ocr(roi=FULL_ROI, frame=live), runtime.capture_vertical_scale):
-            return "blocked"
-    return "blocked"
+            return reject("鱼名不一致或未识别")
+        hits = runtime.ocr(roi=FULL_ROI, frame=live)
+        if _catch_page_unsafe(hits, scale):
+            return reject("检测到选择、确认或交易提示")
+        if same_receipt and opening_name is not None:
+            text = _pond_receipt_text(hits, scale, opening_name)
+            same_receipt = bool(text) and (not scan or text == receipt)
+            if scan == 2 and not same_receipt:
+                return reject("复核时渔获文案变化")
+            receipt = text
+    return reject("复核次数已达上限")
 
 
 def finish_catch_dialogue(
@@ -1044,26 +1124,32 @@ def finish_catch_dialogue(
     hit = detect_dialogue(frame)
     name: str | None = None
     radiant = False
+    is_new = False
 
     def interrupted() -> bool:
         # A fresh capture replaces Runtime's viewport generation before the key guard runs.
         return guard_pages and bool(generation != getattr(runtime, "_viewport_generation", None))
 
     def result(*, blocked: bool = False) -> CatchOcrResult:
-        return CatchOcrResult(name if recognize_name else None, radiant, dialogue_blocked=blocked)
+        return CatchOcrResult(name if recognize_name else None, radiant, dialogue_blocked=blocked, is_new=is_new)
 
     def read_page(image: Frame, *, opening: bool) -> bool:
-        nonlocal name, radiant
+        nonlocal name, radiant, is_new
         info = _read_catch_dialogue(runtime, image)
         # A transient receipt does not authorize a different page. Only after
         # our first skip may a follow-up consist solely of descriptive prose.
+        if guard_pages and name and info.name and name != info.name:
+            return False
         if guard_pages and opening:
-            if not _is_known_fish_name(info.name) or (name is not None and name != info.name):
+            if not _is_known_fish_name(info.name):
                 return False
             if verify_dialogue is not None and not verify_dialogue(image):
                 return False
         name = _pick_better_catch_name(name, info.name)
-        if info.is_radiant and not radiant:
+        same_catch = info.name is None or info.name == name
+        if same_catch and info.is_new:
+            is_new = True
+        if same_catch and info.is_radiant and not radiant:
             radiant = True
             if screenshot_dir is not None:
                 snapshot = image.copy() if guard_pages else image
@@ -1084,11 +1170,14 @@ def finish_catch_dialogue(
                 if interrupted() or hit is None:
                     return result(blocked=name is None)
                 if hit.kind not in ("typing", "waiting", "teardrop"):
+                    runtime.log(f"鱼塘对话第 {page + 1} 页：控件类型为 {hit.kind}，未翻页。")
                     return result(blocked=True)
             if not read_page(frame, opening=page == 0):
+                runtime.log(f"鱼塘对话第 {page + 1} 页：鱼名未确认或与首个气泡不符，未翻页。")
                 return result(blocked=True)
             if guard_pages:
-                action = pond_dialogue_action(runtime, detect_dialogue, opening_name=name if page == 0 else None)
+                action = pond_dialogue_action(runtime, detect_dialogue, opening_name=name if page == 0 else None,
+                                              page_number=page + 1)
                 if interrupted():
                     return result()
                 if action == "blocked":
@@ -1113,6 +1202,7 @@ def finish_catch_dialogue(
         else:
             if guard_pages:
                 # A ninth page must not spill into the patrol's independent skip loop.
+                runtime.log("鱼塘对话超过 8 页，停止翻页。")
                 return result(blocked=True)
 
         needs_name = recognize_name and (name is None or (bool(toast_frames) and not _is_known_fish_name(name)))

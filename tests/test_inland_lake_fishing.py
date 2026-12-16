@@ -1846,6 +1846,68 @@ class InlandControlTests(unittest.TestCase):
             )
         return result, moves, len(seen)
 
+    def test_flick_observation_refreshes_only_a_unique_live_shadow_without_new_input(self) -> None:
+        # A long, moving first response followed by one occluded scan (M8, M317).
+        # The release still needs three live hits after the gap.
+        start = _shadow(938, 308)
+
+        def ring(x, y, state="miss"):
+            return CastReticle(state, x, y, 0.95, 0.97, 0, 195)
+
+        for scene in ("visible", "missing", "ambiguous", "wrong_grade", "ring_glow", "frozen"):
+            samples = [(ring(921, 458), [start])]
+            for i, (x, y) in enumerate(((862, 387), (854, 395), (844, 392)), 1):
+                fish = _shadow(938 - i * 12, 308)
+                hits = {"missing": [], "ambiguous": [fish, _shadow(955, 310)],
+                        "wrong_grade": [_shadow(fish.cx, fish.cy, gold=True)], "ring_glow": [_shadow(x, y)]}
+                samples.append((ring(x, y), hits.get(scene, [fish])))
+            samples += [(ring(843, 390), []), (ring(899, 309, "hit"), [_shadow(900, 308)])]
+            with self.subTest(scene=scene):
+                result, moves, count = self._replay_pond_lock(start, samples, latency=0.14, fresh=scene != "frozen")
+                if scene == "visible":
+                    self.assertEqual((result.status, result.drop_xy, count), ("hit_cast", (899, 309), 8))
+                    self.assertEqual(sum(dx for dx, _ in moves), round(17 * 3.2 * 0.86))
+                    self.assertEqual(sum(dy for _, dy in moves), round(-150 * 3.2 * 0.86))
+                else:
+                    self.assertEqual(result.cancel_reason, "target_lost")
+
+    def test_pond_scene_motion_vetoes_flick_learning_without_moving_the_target(self) -> None:
+        target = _shadow(850, 400)
+        start = CastReticle("miss", 640, 400, 0.9, 0.45, 8, 60)
+        hit = CastReticle("hit", 835, 400, 0.95, 0.97, 0, 195)
+        water = np.random.default_rng(33).integers(0, 255, self.frame.shape, dtype=np.uint8)
+        for shift in (0, -24):
+            tracker = CoastalAdaptiveTracker()
+            tracker.begin_flick(self.world, "pond", account_profile=True)
+            moved = np.roll(water, shift, axis=1)
+            index = 0
+
+            def capture():
+                nonlocal index
+                self.frame[:] = water if not index else moved
+                index += 1
+                self.frame[0, 0, 0] = index
+                return self.frame
+
+            with self.subTest(shift=shift), patch.object(self, "_capture_reused_frame", side_effect=capture):
+                samples = [(start, [target]), (hit, [_shadow(850 + shift, 400)])]
+                result, moves, seen = self._replay_pond_lock(target, samples, tracker=tracker, fresh=True)
+                self.assertEqual((result.drop_xy, seen), ((835, 400), 4))
+                self.assertEqual(sum(dx for dx, _ in moves), round(210 * 3.2 * 0.86))
+                tracker.finish_flick(self.world, result)
+                self.assertEqual(tracker.reticle_gain is None, bool(shift))
+
+    def test_pond_flick_rechecks_a_borderline_hit_before_steering(self) -> None:
+        target = _shadow(912, 348)
+        start = CastReticle("miss", 824, 315, 0.9, 0.45, 8, 60)
+        solid = CastReticle("hit", 847, 330, 0.95, 0.97, 0, 195)
+        samples = [(start, [target]), (solid, [target]), (solid, [_shadow(883, 338)])]
+        result, moves, seen = self._replay_pond_lock(target, samples, fresh=True)
+        self.assertEqual((result.status, seen), ("hit_cast", 5))
+        self.assertEqual(len(moves), 1)  # Do not nudge before the second fresh view.
+        result, _, _ = self._replay_pond_lock(target, samples[:2] + [(solid, [])], fresh=True)
+        self.assertEqual(result.cancel_reason, "target_lost")
+
     def test_pond_flick_can_confirm_a_recent_unique_fish_under_two_fresh_solid_rings(self) -> None:
         target = _shadow(850, 400)
         start = CastReticle("miss", 640, 400, 0.9, 0.45, 8, 60)
@@ -1946,6 +2008,21 @@ class InlandControlTests(unittest.TestCase):
         # A still ring over changing ground needs the full response window for range classification.
         result, _, _ = self._replay_pond_lock(fish, [(start, [fish])], fresh=True, soft_timeout_s=0.2)
         self.assertEqual(result.cancel_reason, "out_of_range")
+
+    def test_pond_camera_change_allows_one_local_recheck_but_not_a_neighbour(self) -> None:
+        near = _shadow(758, 453)
+        start = CastReticle("miss", 665, 402, 0.9, 0.45, 8, 60)
+        solid = CastReticle("hit", 743, 436, 0.95, 0.97, 0, 195)
+        for scene, hits in (("local", [near]), ("empty", []), ("ambiguous", [near, _shadow(748, 414)]),
+                            ("other", [_shadow(890, 441)]), ("wrong grade", [_shadow(758, 453, gold=True)])):
+            samples = [(start, [])] * 3 + [(solid, hits)]
+            with self.subTest(scene=scene):
+                result, moves, seen = self._replay_pond_lock(near, samples, fresh=True, latency=0.04)
+                if scene == "local":
+                    self.assertEqual((result.drop_xy, moves, seen), ((743, 436), [], 6))
+                else:
+                    self.assertEqual((result.cancel_reason, moves), ("target_lost", [(0, 240)]))
+                    self.assertLessEqual(seen, 4)
 
     def test_pond_near_snap_waits_for_local_fish_instead_of_sweeping_across_player(self) -> None:
         initial = _shadow(694, 387)
@@ -2563,7 +2640,10 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                     reel_side_effect=lambda *_a, **_kw: CastCaught(name="test"),
                     inland_segmenter=SimpleNamespace(backend="test", segment=segment),
                 )
-                metrics = profile.snapshot()["counters"]
+                snapshot = profile.snapshot()
+                self.assertGreater(snapshot["stages"]["pond.capture"]["count"], 0)
+                self.assertGreater(snapshot["stages"]["pond.guard"]["count"], 0)
+                metrics = snapshot["counters"]
             self.assertIsNone(stop_budget())
             self.assertFalse(world._active_key_codes)
             return (capture.call_count, scans, attempts, world.key_holds, result), metrics
@@ -3322,6 +3402,8 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             with (
                 self.subTest(outcome=type(outcome).__name__), tempfile.TemporaryDirectory() as tmp,
                 patch("maapetit.agent.fishing_shared.wait_for_bite", return_value=outcome),
+                patch.dict(os.environ, PI_MAAPETIT_DEV_MODE="1"),
+                patch.object(world, "diagnostic", create=True) as diagnostic,
             ):
                 tracker = FishingSessionTracker("inland_lake", record_harvest=False, root=Path(tmp))
                 scans = iter([[_shadow(875, 405)]] * 2)
@@ -3332,6 +3414,10 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                     aim_side_effect=lambda *_a, **_kw: AimResult("hit_cast", frame, drop_xy=(875, 405)),
                 )
                 self.assertEqual((tracker.escaped, tracker.timeouts), expected)
+                self.assertEqual(diagnostic.call_count, expected[1])
+                if expected[1]:
+                    self.assertEqual(diagnostic.call_args.args[0], "pond_bite_timeout")
+                    self.assertIsNotNone(diagnostic.call_args.kwargs["image"])
                 self.assertEqual(world.swings, 0)  # The live idle rod must suppress both timeout and escape clicks.
 
     def test_near_opposite_bank_is_not_a_replacement_after_a_short_shore_step(self) -> None:

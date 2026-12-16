@@ -93,6 +93,7 @@ class CatchDialogueTests(unittest.TestCase):
                     )
                 screenshot.assert_called_once_with(runtime, second, directory, mask_uid=True)
                 self.assertTrue(info.is_radiant)
+                self.assertFalse(info.is_new)
                 self.assertEqual(info.name, "蓝唐王鱼" if record_names else None)
                 self.assertEqual(reads, [first, second, third])
                 self.assertEqual(skips, ["skip"] * 3)
@@ -345,9 +346,9 @@ class CatchOcrFilteringTests(unittest.TestCase):
             ["上钩了！第一次钓到了和海里的鲷鱼有点像的罗非鱼。"],
             dialogue_only=True,
         )
-        self.assertEqual(res1, fv_mod.CatchOcrResult(name="罗非鱼", is_radiant=False))
+        self.assertEqual(res1, fv_mod.CatchOcrResult(name="罗非鱼", is_new=True))
 
-        # Real first-time dialogue without brackets using em-dash phrasing.
+        # A rare fish description alone does not prove this was a first catch.
         res2 = fv_mod.extract_catch_info(
             ["呼、哈……钓到了——竟然是少见的白云金丝鱼！"],
             dialogue_only=True,
@@ -359,7 +360,7 @@ class CatchOcrFilteringTests(unittest.TestCase):
             ["上钩了！第一次钓到了薄荷炫彩灯鱼。"],
             dialogue_only=True,
         )
-        self.assertEqual(res3, fv_mod.CatchOcrResult(name="薄荷炫彩灯鱼", is_radiant=False))
+        self.assertEqual(res3, fv_mod.CatchOcrResult(name="薄荷炫彩灯鱼", is_new=True))
 
         # Real radiant ("焕彩个体") dialogue, including multi-line OCR split.
         res4 = fv_mod.extract_catch_info(

@@ -892,9 +892,10 @@ def settle_catch_outcome(
             return CastMiss(stopped=runtime.stopped, after_bite=True, cause="dialogue_unconfirmed")
         caught_name, caught_radiant = catch_info.name if record_harvest else None, catch_info.is_radiant
         name_tag = f"「{caught_name}」" if caught_name else ""
+        new_tag = "【新图鉴】" if catch_info.is_new else ""
         radiant_tag = "【焕彩】" if caught_radiant else ""
         runtime.log(
-            f"第 {cast_idx} 竿触发新图鉴/渔获气泡{name_tag}{radiant_tag}（红线控线 {red_pauses} 次）{new_catch_log_suffix}。",
+            f"第 {cast_idx} 竿触发渔获气泡{name_tag}{new_tag}{radiant_tag}（红线控线 {red_pauses} 次）{new_catch_log_suffix}。",
             detail=True,
         )
         return CastCaught(
@@ -902,7 +903,7 @@ def settle_catch_outcome(
             rarity=catch_rarity,
             badge_bgr=catch_badge_bgr,
             is_radiant=caught_radiant,
-            is_new=True,
+            is_new=catch_info.is_new,
             stopped=bool(runtime.stopped),
             dialogue_blocked=(guard_pages or verify_dialogue is not None) and catch_info.dialogue_blocked,
         )
