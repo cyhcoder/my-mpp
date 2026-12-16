@@ -147,6 +147,7 @@ _DEFAULT_RETICLE_GAIN = 3.2
 _CAST_DIRECT_NEAR_PX = 50.0
 _CAST_DIRECT_DRIFT_PX = 8.0
 _POND_TARGET_TTL_S = 0.40
+_POND_CENTERED_GRACE_S = 0.65  # A slow first flick and two obscured samples, never a release vote.
 
 
 @dataclass(frozen=True)
@@ -165,6 +166,7 @@ class ReticleApproachTuning:
     red_stall_frames: int = 0
     flick_lead_s: float = 0.0
     early_feedback_s: float = 0.0
+    close_target_px: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -3751,16 +3753,68 @@ class _PondCastLock:
     """Require a stable ring on the tracked fish, not just any solid ring."""
 
     required_frames: int
+    close_target: bool
     anchor: tuple[int, int] | None = None
     frames: int = 0
     gaps: int = 0
     acquired: bool = False
     outside: tuple[float, float] | None = None
     last_crc: int | None = None
+    last_gold: _TrackedFish | None = None
 
     def reset(self) -> None:
         self.anchor = self.outside = None
         self.frames = self.gaps = 0
+
+    @staticmethod
+    def centered(ret: CastReticle, target: _TrackedFish) -> bool:
+        return math.hypot(target.x - ret.cx, target.y - ret.cy) <= _CAST_DIRECT_NEAR_PX
+
+    def _plausible_snap(self, target: _TrackedFish, fish: FishShadow) -> bool:
+        if fish.is_gold != target.is_gold:
+            return False
+        dx = target.x - PLAYER_SCREEN_CENTER[0]
+        new_dx = fish.cx - PLAYER_SCREEN_CENTER[0]
+        if self.close_target:
+            # A close fish may move towards the centre during zoom. A nearly
+            # head-on fish has no reliable side, so keep the search local there.
+            if math.hypot(fish.cx - target.x, fish.cy - target.y) > _CAST_TARGET_SNAP_RADIUS:
+                return False
+            if abs(dx) < 40:
+                return abs(new_dx - dx) <= _CAST_DIRECT_NEAR_PX
+            if dx * new_dx < 0 and abs(new_dx) > 2 * _CAST_DIRECT_DRIFT_PX:
+                return False
+        return abs(dx) < 120 or math.copysign(1, dx) * new_dx >= 40
+
+    def candidates(
+        self, ret: CastReticle, fishes: list[FishShadow], target: _TrackedFish, now: float, quality: str,
+    ) -> list[FishShadow]:
+        if target.first_live_snap:
+            return [f for f in fishes if self._plausible_snap(target, f)]
+
+        # Zoom can change size on entry, not between locked-camera frames.
+        same = [f for f in fishes if f.is_gold == target.is_gold and target.area * 0.5 <= f.area_px <= target.area * 2]
+        if not target.is_gold or ret.state != "hit" or not self.centered(ret, target):
+            return same
+        under_ring = [f for f in fishes if math.hypot(f.cx - ret.cx, f.cy - ret.cy) <= _CAST_DIRECT_NEAR_PX]
+        if len(under_ring) > 1:
+            return []  # Never vote for a neighbour just because its rim is still visible.
+        if not under_ring or under_ring[0].is_gold:
+            return same
+
+        # The solid ring can hide the rim. Compare to the last *gold* fix, not
+        # the last ordinary body: small frame-to-frame jumps must not accumulate.
+        fix = self.last_gold
+        if quality == "gold_only" or fix is None or now - fix.last_seen_at > _POND_CENTERED_GRACE_S:
+            return []
+        radius = _fish_tracking_radius(now - target.last_seen_at)
+        if match_fish_shadow(same, (target.x, target.y), max_distance=radius) is not None:
+            return []
+        body = under_ring[0]
+        if (fix.area * 2 / 3 <= body.area_px <= fix.area * 1.5
+                and math.hypot(body.cx - fix.x, body.cy - fix.y) <= 2 * _CAST_DIRECT_DRIFT_PX):
+            return [body]
+        return []
 
     def guard_slip(
         self, ret: CastReticle, fishes: list[FishShadow], target: _TrackedFish, now: float,
@@ -3773,8 +3827,8 @@ class _PondCastLock:
         if self.anchor is None:
             # The first solid highlight can hide the fish. Only the aiming camera's
             # recent live position may seed a guard, never a vote for release.
-            if (not target.live_synced or now - target.last_seen_at > _POND_TARGET_TTL_S
-                    or math.hypot(target.x - ret.cx, target.y - ret.cy) > _CAST_DIRECT_NEAR_PX):
+            if (not target.live_synced or now - target.last_seen_at > _POND_CENTERED_GRACE_S
+                    or not self.centered(ret, target)):
                 return fishes
             self.anchor = (ret.cx, ret.cy)
         if not fishes:
@@ -3793,7 +3847,9 @@ class _PondCastLock:
     def hold_through_gap(self, ret: CastReticle | None, target: _TrackedFish, now: float) -> bool:
         # A flickering ring is not permission to sweep. Preserve only the location,
         # never the release votes, for at most two observations at the same spot.
-        if self.anchor is None or self.gaps >= 2 or now - target.last_seen_at > _POND_TARGET_TTL_S:
+        centered = ret is not None and ret.state == "hit" and self.centered(ret, target)
+        ttl = _POND_CENTERED_GRACE_S if centered else _POND_TARGET_TTL_S
+        if self.anchor is None or self.gaps >= 2 or now - target.last_seen_at > ttl:
             return False
         if ret is None or ret.state != "hit":
             self.outside = None
@@ -3808,20 +3864,22 @@ class _PondCastLock:
     ) -> Literal["steer", "wait", "release", "lost"]:
         if not target.live_synced:
             return "lost" if target.first_snap_miss_streak >= 3 else "wait"
+        # A missing observation breaks the streak. Only a stationary solid ring
+        # over the last known fish may wait beyond the normal steering deadline.
+        if ret.state == "hit" and target.last_seen_at != now:
+            if self.hold_through_gap(ret, target, now):
+                return "wait"
+            self.reset()
         if now - target.last_seen_at > _POND_TARGET_TTL_S:
             return "lost"
         if ret.state != "hit":
             self.reset()
             return "steer"
-        # A missing observation must break the release streak. Never correct
-        # a solid ring towards a position that only existed before the miss.
         if target.last_seen_at != now:
-            if not self.hold_through_gap(ret, target, now):
-                self.reset()
             return "wait"
         # Lead is useful on a dashed ring, but moving an already valid lock can
         # hand it to a neighbour. Only a live fish outside the ring warrants steering.
-        if math.hypot(target.x - ret.cx, target.y - ret.cy) > _CAST_DIRECT_NEAR_PX:
+        if not self.centered(ret, target):
             self.reset()
             return "steer"
         if self.anchor is None or math.dist(self.anchor, (ret.cx, ret.cy)) > 2 * _CAST_DIRECT_DRIFT_PX:
@@ -5074,7 +5132,10 @@ def aim_and_cast_reticle(
     if (approach_tuning is not None and approach_tuning.track_initial_target
             and initial_target is not None and verify_fish_before_release):
         # Neither pond strategy may release on a stable but empty foreground ring.
-        pond_lock = _PondCastLock(required_frames=3 if direct_pending else 2)
+        pond_lock = _PondCastLock(
+            required_frames=3 if direct_pending else 2,
+            close_target=initial_target.dist_to_player <= approach_tuning.close_target_px,
+        )
         lead_s = approach_tuning.flick_lead_s if predictive_lead else 0.0
     relock_pending = approach_tuning is not None and direct_pending
     approach_moves = 0
@@ -5188,7 +5249,13 @@ def aim_and_cast_reticle(
             evidence.last_frame = frame
             evidence.last_aim_frame = frame
 
+            cur_target = _phase_target(phase)
             hint = pond_lock.anchor if pond_lock is not None and pond_lock.anchor else servo.predict_hint()
+            if (pond_lock is not None and settling and hint is None and cur_target is not None
+                    and cur_target.live_synced and now_t - cur_target.last_seen_at <= _POND_TARGET_TTL_S):
+                # A red start has no white-ring prediction. Try local templates at
+                # the live destination before falling back to the full-frame scan.
+                hint = (round(cur_target.x), round(cur_target.y))
             ret = _detect_reticle(frame, None if missing_ret_streak > 0 or retry_pixels is not None else hint)
             evidence.last_ret = ret
             if ret is None or ret.state != "red":
@@ -5256,7 +5323,6 @@ def aim_and_cast_reticle(
                 continue
 
             missing_ret_streak = 0
-            cur_target = _phase_target(phase)
             if debug_hud.is_active():
                 debug_hud.update_fishing(
                     phase="aiming",
@@ -5461,16 +5527,7 @@ def aim_and_cast_reticle(
                     ret_exclude = None
                 all_fishes = _scan_fish(frame, ret_exclude, _phase_first_live_snap(phase))
                 if pond_lock is not None and cur_target is not None:
-                    # A side fish cannot become a different fish at the player's feet
-                    # just because the aiming camera zoomed or the target disappeared.
-                    dx = cur_target.x - PLAYER_SCREEN_CENTER[0]
-                    all_fishes = [
-                        f for f in all_fishes if f.is_gold == cur_target.is_gold
-                        and (not cur_target.first_live_snap or abs(dx) < 120
-                             or math.copysign(1, dx) * (f.cx - PLAYER_SCREEN_CENTER[0]) >= 40)
-                        # Zoom can change size on the first snap, not between locked-camera frames.
-                        and (cur_target.first_live_snap or cur_target.area * 0.5 <= f.area_px <= cur_target.area * 2)
-                    ]
+                    all_fishes = pond_lock.candidates(ret, all_fishes, cur_target, now_t, quality_policy)
                     if isinstance(fish_detector, TrackingFishDetector) and fish_detector.frame_crc is not None:
                         crc = fish_detector.frame_crc()
                         if ret.state == "hit" and crc is not None and crc == pond_lock.last_crc:
@@ -5491,11 +5548,21 @@ def aim_and_cast_reticle(
                     quality_policy=quality_policy,
                     runtime=runtime,
                 )
+                if pond_lock is not None and any(f.is_gold for f in all_fishes):
+                    matched = _phase_target(phase)
+                    if matched is not None and matched.live_synced and matched.last_seen_at == now_t:
+                        pond_lock.last_gold = matched
 
             if pond_lock is not None and isinstance(phase, (_ApproachTarget, _MicroProbing)):
                 target = phase.target
                 decision = pond_lock.observe(ret, target, now_t)
                 if decision == "lost":
+                    reason = "切换视角后未匹配" if not target.live_synced else "跟踪超时"
+                    runtime.log(
+                        f"鱼塘锁鱼复核：{reason}，落点 {ret.state}，距上次鱼影 "
+                        f"{math.hypot(target.x - ret.cx, target.y - ret.cy):.0f}px，"
+                        f"未匹配 {(now_t - target.last_seen_at) * 1000:.0f}ms。", detail=True,
+                    )
                     loop_exit = _ExitNeedCancelPull(reason="target_lost", abort_triggered=ret.state == "red", target=target)
                     break
                 if decision == "wait":
@@ -5683,8 +5750,9 @@ def aim_and_cast_reticle(
         set_left_hold(adapter, False, allow_background=False)
 
     if approach_tuning is not None and not runtime.stopped:
+        label = "落点接近" if isinstance(plan, _ReleaseCastNow) else "瞄准未抛出"
         runtime.log(
-            f"落点接近：移动 {approach_moves} 次，瞄准总耗时 {(task_time.monotonic() - init_now) * 1000:.0f}ms。",
+            f"{label}：移动 {approach_moves} 次，瞄准总耗时 {(task_time.monotonic() - init_now) * 1000:.0f}ms。",
             detail=True,
         )
     if isinstance(plan, _ReleaseStamina):

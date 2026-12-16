@@ -15,6 +15,32 @@ from maapetit.agent.navigation.line_contour import LineContour2DPlan as Plan
 from .test_inland_patrol import straight
 
 
+def test_return_hold_stops_walking_before_the_next_observation():
+    from .test_inland_patrol import replay
+    from .test_inland_lake_fishing import _patrol_clock
+
+    world = straight()
+    original = PatrolGuide.observe
+    states = []
+
+    def observe(guide, plan, now, *, walking, **kwargs):
+        if walking and not states:
+            guide.leave_line()
+            guide.return_to_line(("right",))
+            states.append(walking)
+            return pond.Decision(hold=True)
+        if len(states) == 1:
+            states.append(walking)
+            assert not world._active_key_codes
+        return original(guide, plan, now, walking=walking, **kwargs)
+
+    with _patrol_clock(world), patch.object(PatrolGuide, "observe", observe):
+        result = replay(world)
+    assert states == [True, False]
+    assert result.stop_reason == "max_steps_reached"
+    assert not world._active_key_codes
+
+
 def _snowy_bend(side, stop, block=False):
     frame = np.full((720, 1280, 3), (234, 187, 148), np.uint8)
     path = np.array([(764, 719), (676, 384), (1279, 324)], np.int32)

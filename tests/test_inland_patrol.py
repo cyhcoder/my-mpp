@@ -823,6 +823,160 @@ def _fast_return(origin=_SHORT_RETURN, trial=_SHORT_RETURN, route=None):
     return guide, guide.observe(trial, 10, walking=False)
 
 
+@pytest.mark.parametrize("side", [-1, 1])
+def test_single_side_arm_after_fishing_waits_at_rest_then_checks_the_original_line(side):
+    from dataclasses import replace
+    from maapetit.agent.inland_motion import Bank
+    from maapetit.agent.inland_patrol import PatrolGuide, Phase
+
+    guide = PatrolGuide()
+    bank = Bank(side, 130, 0)
+    line = lake.LineContour2DPlan(True, False, bearing_deg=11.5 * side, preview_bearing_deg=12 * side,
+                                  reach_px=360, dist_to_line_px=35, mask_px=7400, rear_px=2700)
+    guide.observe(line, 0, walking=True, bank=bank)
+    guide.leave_line()
+    guide.return_to_line(("right" if side > 0 else "left",))
+    arm = replace(line, bearing_deg=76.9 * side, preview_bearing_deg=80 * side,
+                  reach_px=665, mask_px=14720, rear_px=4992)
+    stop = guide.observe(arm, 10, walking=False, bank=bank)
+    assert stop.hold and not stop.yaw and not stop.pulse and not stop.pitch
+    assert guide.phase == Phase.RETURN and not guide.searching
+    walk = guide.observe(line, 10.2, walking=False, bank=bank)
+    assert not walk.hold and guide.phase == Phase.RETURN and not guide.return_successes
+    guide.observe(replace(line, dist_to_line_px=25), 10.4, walking=True, bank=bank)
+    assert guide.phase == Phase.PATROL and guide.return_successes == 1
+    assert not guide.searching and not guide.losses
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+@pytest.mark.parametrize("scene", ["corner", "opposite", "stale", "duplicate", "lost", "preview", "interrupted"])
+def test_return_arm_reuses_only_a_fresh_consistent_vote(side, scene):
+    from dataclasses import replace
+    from maapetit.agent.inland_patrol import Phase
+
+    line = replace(_SHORT_RETURN, reach_px=320)
+    arm = replace(line, bearing_deg=92 * side, preview_bearing_deg=92 * side, dist_to_line_px=95, reach_px=180)
+    guide, stop = _fast_return(line, arm)
+    assert stop.hold and not stop.yaw and not guide.searching
+    if scene == "interrupted":
+        guide.interrupt()
+        guide.leave_line()
+        guide.return_to_line(("right",))
+    second = {
+        "opposite": replace(arm, bearing_deg=-92 * side, preview_bearing_deg=-92 * side),
+        "lost": lake.LineContour2DPlan(False, False),
+        "preview": replace(arm, preview_bearing_deg=-70 * side),
+    }.get(scene, arm)
+    now = {"stale": 10.7, "duplicate": 10.0}.get(scene, 10.2)
+    decision = guide.observe(second, now, walking=False)
+    assert guide.searching and decision.hold and not decision.pulse
+    assert decision.yaw == (230 * side if scene == "corner" else 0)
+    assert guide.losses == 1 and guide.return_successes == 0
+    if scene == "corner":
+        assert guide.observe(arm, 40, walking=False).hold
+        assert guide.phase == Phase.FAILED  # The held frame must not extend the deadline.
+
+
+@pytest.mark.parametrize("switch", ["first", "recheck", "walk", "missing_recheck"])
+def test_return_arm_never_uses_a_conflicting_live_bank(switch):
+    from dataclasses import replace
+    from maapetit.agent.inland_motion import Bank
+    from maapetit.agent.inland_patrol import PatrolGuide
+
+    guide = PatrolGuide()
+    bank, wrong = Bank(1, 130, 0), Bank(-1, 130, 0)
+    line = replace(_SHORT_RETURN, reach_px=320)
+    arm = replace(line, bearing_deg=80, preview_bearing_deg=80)
+    guide.observe(line, 0, walking=True, bank=bank if switch == "first" else None)
+    guide.leave_line()
+    guide.return_to_line(("right",))
+    decision = guide.observe(arm, 10, walking=False, bank=wrong if switch == "first" else bank)
+    if switch != "first":
+        assert decision.hold and not guide.searching
+        shore = {"recheck": wrong, "missing_recheck": None}.get(switch, bank)
+        decision = guide.observe(line, 10.2, walking=False, bank=shore)
+    if switch in ("walk", "missing_recheck"):
+        assert not decision.hold and not guide.searching
+        decision = guide.observe(line, 10.4, walking=True, bank=wrong)
+    assert guide.searching and decision.hold and not decision.yaw and not guide.return_successes
+    for tick in range(3):
+        # Recovery must not certify the opposite shore on the next clear frame either.
+        decision = guide.observe(line, 10.6 + tick * 0.2, walking=False, bank=wrong)
+        assert decision.hold and guide.searching and not guide.return_successes
+
+
+def test_return_side_arm_cannot_restart_the_wait_after_a_clear_recheck():
+    from dataclasses import replace
+
+    line = replace(_SHORT_RETURN, reach_px=320)
+    arm = replace(line, bearing_deg=-76, preview_bearing_deg=-80)
+    guide, stop = _fast_return(line, arm)
+    assert stop.hold and not guide.searching
+    assert not guide.observe(line, 10.2, walking=False).hold
+    again = guide.observe(arm, 10.4, walking=False)
+    assert again.hold and not again.yaw and guide.searching and not guide.return_successes
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_return_to_same_bank_finishes_when_walk_straightens_past_old_heading(side):
+    from maapetit.agent.inland_motion import Bank
+    from maapetit.agent.inland_patrol import PatrolGuide, Phase
+
+    def lane(angle, offset):
+        return lake.LineContour2DPlan(True, False, bearing_deg=angle * side, preview_bearing_deg=angle * side,
+                                      dist_to_line_px=offset, reach_px=390, mask_px=8100, rear_px=3200)
+
+    guide = PatrolGuide()
+    bank = Bank(side, 130, 0)
+    guide.observe(lane(54, 40), 0, walking=True, bank=bank)
+    guide.leave_line()
+    guide.return_to_line(("right" if side > 0 else "left",))
+    first = guide.observe(lane(18, 33), 10, walking=False, bank=bank)
+    assert not first.hold and guide.phase == Phase.RETURN and not guide.searching
+    assert guide.return_successes == 0
+
+    # Steering made the ribbon straighter, but it is now 46 degrees from the pre-cast view.
+    next_step = guide.observe(lane(8, 22), 10.2, walking=True, bank=bank)
+    assert not next_step.hold and not guide.searching
+    assert guide.phase == Phase.PATROL and guide.return_successes == 1 and not guide.approach
+
+
+@pytest.mark.parametrize("scene", [
+    "no_trial", "not_walking", "stale", "same_frame", "no_progress", "wrong_bank", "no_bank",
+    "other_lane", "fork", "corner", "lost", "no_rear", "short", "end",
+])
+def test_return_heading_exception_needs_fresh_progress_on_the_same_arm(scene):
+    from dataclasses import replace
+    from maapetit.agent.inland_motion import Bank
+    from maapetit.agent.inland_patrol import PatrolGuide
+
+    guide = PatrolGuide()
+    bank = Bank(1, 130, 0)
+    line = lake.LineContour2DPlan(True, False, bearing_deg=8, preview_bearing_deg=8,
+                                  dist_to_line_px=22, reach_px=390, mask_px=8100, rear_px=3200)
+    guide.observe(replace(line, bearing_deg=54, preview_bearing_deg=54), 0, walking=True, bank=bank)
+    guide.leave_line()
+    guide.return_to_line(("right",))
+    if scene != "no_trial":
+        trial = replace(line, bearing_deg=18, dist_to_line_px=33)
+        assert not guide.observe(trial, 10, walking=False, bank=bank).hold
+
+    live = {
+        "no_progress": replace(line, dist_to_line_px=33),
+        "fork": replace(line, preview_bearing_deg=-7),
+        "corner": replace(line, bearing_deg=-76.9, preview_bearing_deg=-78),
+        "lost": lake.LineContour2DPlan(False, False),
+        "no_rear": replace(line, rear_px=0),
+        "short": replace(line, reach_px=150),
+        "end": replace(line, at_dead_end=True),
+    }.get(scene, line)
+    shore = {"wrong_bank": Bank(-1, 130, 0), "no_bank": None, "other_lane": Bank(1, 225, 0)}.get(scene, bank)
+    now = {"same_frame": 10.0, "stale": 10.7}.get(scene, 10.2)
+    decision = guide.observe(live, now, walking=scene not in ("no_trial", "not_walking"), bank=shore)
+    assert guide.searching and decision.hold and not decision.yaw and not decision.pulse
+    assert not guide.return_successes and guide.losses == 1
+
+
 @pytest.mark.parametrize("interval", [0.1, 0.25])
 def test_fast_return_walk_to_rear_only_end_needs_consecutive_confirmation(interval):
     guide, trial = _fast_return()

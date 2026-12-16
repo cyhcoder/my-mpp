@@ -80,6 +80,8 @@ class PatrolGuide:
         self._last_end_vote = float("-inf")
         self.near_end = False
         self.return_trial: Observation | None = None
+        self._return_arm: Observation | None = None
+        self._return_side = 0
         self.streak = self.losses = self.successes = 0
         self.recovery_s = 0.0
         self.turn_sign = 0
@@ -113,7 +115,8 @@ class PatrolGuide:
         self.history.clear()
         self.reference = self.checkpoint = self.last_bank = None
         self.approach = ()
-        self.return_trial = None
+        self._return_side = 0
+        self.return_trial = self._return_arm = None
         self.near_end = False
         self.end_votes = 0
         self.arm_bearing = 0.0
@@ -157,13 +160,15 @@ class PatrolGuide:
     def return_to_line(self, keys: tuple[str, ...]) -> None:
         self.phase = Phase.RETURN
         self.approach = keys
-        self.return_trial = None
+        self._return_side = self.checkpoint.bank.side if self.checkpoint and self.checkpoint.bank else 0
+        self.return_trial = self._return_arm = None
         self.returns += 1
 
     def begin(self, now: float, reason: str) -> None:
         if self.searching:
             return
         last = self.recent(now)
+        self._return_arm = None
         self._return_turn_until = 0.0
         self._road_sample = None
         self.turn_sign = 0
@@ -234,6 +239,74 @@ class PatrolGuide:
             or self.yaw_cost > _SEARCH_YAW_LIMIT + _CORNER_YAW_STEP
         )
 
+    @staticmethod
+    def _forward_ribbon(obs: Observation) -> bool:
+        return (obs.offset <= 65 and obs.reach >= 170 and obs.rear >= 900
+                and abs(obs.bearing) <= 24 and abs(obs.preview) <= 20
+                and obs.bearing * obs.preview >= 0 and abs(obs.bearing - obs.preview) <= 12)
+
+    def _straightened_return(self, origin: Observation, obs: Observation, walking: bool) -> bool:
+        # Steering can put a now-centred ribbon farther from the pre-cast
+        # bearing. Only a fresh, converging walking trial overrides that angle.
+        step = self.return_trial
+        if not walking or step is None or not 0 < obs.time - step.time <= 0.6:
+            return False
+        return bool(
+            origin.bank and step.bank and obs.bank and origin.bank.side == step.bank.side == obs.bank.side
+            and abs(step.bank.gap - obs.bank.gap) <= 25
+            and max(abs(origin.bearing), abs(origin.preview)) <= 55
+            and self._forward_ribbon(step) and self._forward_ribbon(obs)
+            and step.bearing * obs.bearing >= 0 and abs(obs.bearing) <= abs(step.bearing) - 4
+            and obs.offset < step.offset - 2
+        )
+
+    def _observe_return(self, plan: LineContour2DPlan, obs: Observation, walking: bool) -> Decision | None:
+        origin, arm = self.checkpoint, self._return_arm
+        visible = plan.found and not plan.at_dead_end and plan.mask_px >= 600 and obs.reach >= 130
+        # Keep the side across a missing shoreline, never reuse a stale bank distance.
+        same_bank = not (self._return_side and obs.bank and self._return_side != obs.bank.side)
+        if arm is not None:
+            # Exactly one stationary check. Only a fresh view of the original
+            # forward ribbon may proceed to the normal, braked walking trial.
+            self._return_arm = None
+            fresh = not walking and same_bank and 0 < obs.time - arm.time <= 0.6
+            resumed = (fresh and visible and origin is not None and self._forward_ribbon(obs)
+                       and abs(obs.bearing - origin.bearing) <= 22 and abs(obs.preview - origin.preview) <= 22)
+            if not resumed:
+                self.begin(arm.time, "return")
+                self.ticks = 1  # Charge the held frame to the original recovery budget.
+                if fresh and obs.bearing * obs.preview >= 0:
+                    self.arm_bearing = arm.bearing
+                return None
+        elif (visible and same_bank and origin is not None and not walking and self.return_trial is None
+              and 55 < abs(obs.bearing) <= 98 and obs.bearing * obs.preview >= 0
+              and obs.offset <= 95 and obs.reach >= 170 and obs.rear >= 900 and plan.mask_px >= 1500):
+            self._return_arm = obs
+            if obs.bank:
+                self._return_side = obs.bank.side
+            return Decision(hold=True)
+        elif (not visible or not same_bank or obs.offset > 75 or abs(obs.bearing) > 55
+              or (origin and abs(obs.bearing - origin.bearing) > 42
+                  and not self._straightened_return(origin, obs, walking))):
+            self.begin(obs.time, "return")
+            return None
+
+        if self.return_trial is None or not walking:
+            self.return_trial = obs
+            if obs.bank:
+                self._return_side = obs.bank.side
+            self.phase = Phase.RETURN
+            return Decision()  # Centered live line: one walking check before new fish.
+        self._finish_return()
+        return None
+
+    def _finish_return(self) -> None:
+        self.return_successes += 1
+        self.return_trial = self._return_arm = None
+        self.approach = ()
+        self._return_side = 0
+        self.checkpoint = None
+
     def observe(
         self, plan: LineContour2DPlan, now: float, *, walking: bool, bank: Bank | None = None,
         road_connected: bool = False,
@@ -244,21 +317,9 @@ class PatrolGuide:
         parallel = is_parallel_lane(plan)
         if not self.searching:
             if self.approach:
-                origin = self.checkpoint
-                if (not plan.found or plan.at_dead_end or plan.dist_to_line_px > 75
-                        or plan.mask_px < 600 or plan.reach_px < 130
-                        or (origin and origin.bank and bank and bank.side != origin.bank.side)
-                        or (origin and abs(plan.bearing_deg - origin.bearing) > 42)):
-                    self.begin(now, "return")
-                elif not self.return_trial or not walking:
-                    self.return_trial = obs
-                    self.phase = Phase.RETURN
-                    return Decision()  # Centered live line: one walking check before new fish.
-                else:
-                    self.return_successes += 1
-                    self.return_trial = None
-                    self.approach = ()
-                    self.checkpoint = None
+                decision = self._observe_return(plan, obs, walking)
+                if decision is not None:
+                    return decision
             elif not plan.found and not plan.at_dead_end:
                 self.begin(now, "missing")
             elif parallel:
@@ -293,10 +354,7 @@ class PatrolGuide:
     def _verified(self, now: float) -> Decision:
         assert self.started is not None
         if self.approach:
-            self.return_successes += 1
-            self.return_trial = None
-            self.approach = ()
-            self.checkpoint = None
+            self._finish_return()
         self._record(now, True)
         self._previous_success = now
         self.successes += 1
@@ -351,7 +409,8 @@ class PatrolGuide:
     ) -> Decision:
         assert self.started is not None
         bank, reference = obs.bank, self.reference
-        same_side = not (bank and reference and bank.side != reference.side)
+        same_side = not (bank and ((reference and bank.side != reference.side)
+                                  or (self._return_side and bank.side != self._return_side)))
         # Only a repeated lateral arm authorizes a real pivot.  A single stub
         # behind the feet can be either an overshot bend or another road.
         sign = 1 if obs.bearing > 0 else -1

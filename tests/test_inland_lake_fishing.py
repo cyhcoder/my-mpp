@@ -1816,6 +1816,133 @@ class InlandControlTests(unittest.TestCase):
                 self.assertEqual(len(scans), 3)
                 self.assertAlmostEqual(scans[-1] - scans[0], 2 * expected)
 
+    def _replay_pond_lock(self, initial, samples, *, quality="all", latency=0.0):
+        # Each sample pairs the ring and the fish detections from the same camera frame.
+        moves, seen = [], []
+        def ring(*_args, **_kw):
+            if moves and moves[-1] == (0, 240):
+                return CastReticle("red", 640, 600, 0.9, 0.4, 8, 50)
+            ret, fish = samples[min(len(seen), len(samples) - 1)]
+            seen.append(fish)
+            return ret
+
+        with (
+            _patrol_clock(self.world) as clock,
+            patch.object(self.world, "sleep", side_effect=clock.sleep),
+            patch.object(self.world, "capture", side_effect=self.frame.copy),
+            patch("maapetit.agent.fishing_vision.set_left_hold", return_value=True),
+            patch("maapetit.agent.navigation.controller.relative_camera",
+                  side_effect=lambda _, dx, dy, **kw: moves.append((dx, dy)) or True),
+            patch("maapetit.agent.coastal_vision.detect_runtime_reticle", side_effect=ring),
+        ):
+            result = aim_and_cast_reticle(
+                self.world, self.world, _DummyCoastalVision(), _DummyFishingVision(), initial_target=initial,
+                fish_detector=lambda _: clock.sleep(latency) or seen[-1], cancel_direction="down",
+                target_quality=quality, direct_first_move=True, verify_fish_before_release=True,
+                approach_tuning=ilf._INLAND_AIM_TUNING, initial_evidence_frame=self.frame,
+            )
+        return result, moves, len(seen)
+
+    def test_pond_near_snap_waits_for_local_fish_instead_of_sweeping_across_player(self) -> None:
+        initial = _shadow(694, 387)
+        start = CastReticle("miss", 759, 300, 0.9, 0.45, 8, 60)
+        hit = CastReticle("hit", 750, 290, 0.95, 0.97, 0, 195)
+        for neighbour in (_shadow(264, 296), _shadow(608, 374), _shadow(980, 370)):
+            samples = [(start, []), (start, [neighbour])]
+            with self.subTest(neighbour=neighbour.cx):
+                result, moves, _ = self._replay_pond_lock(initial, samples)
+                self.assertEqual(result.cancel_reason, "target_lost")
+                self.assertEqual(moves, [(0, 240)])  # Only the safe cancel pull.
+                result, moves, _ = self._replay_pond_lock(initial, samples + [(hit, [_shadow(750, 290)])])
+                self.assertEqual(result.drop_xy, (750, 290))
+                self.assertFalse(moves)
+
+        # A genuine zoom from a distant corner still needs the wide reacquisition.
+        result, _, _ = self._replay_pond_lock(_shadow(1043, 522), [(start, []), (hit, [_shadow(750, 290)])])
+        self.assertEqual(result.status, "hit_cast")
+
+    def test_near_center_fish_cannot_relock_onto_the_opposite_bank(self) -> None:
+        for side in (1, -1):
+            near = _shadow(640 + side * 39, 375)
+            other = _shadow(640 - side * 160, 375)
+            hit = CastReticle("hit", int(other.cx), 375, 0.95, 0.97, 0, 195)
+            with self.subTest(side=side):
+                result, moves, _ = self._replay_pond_lock(near, [(hit, [other])])
+                self.assertEqual((result.cancel_reason, moves), ("target_lost", [(0, 240)]))
+
+    def test_pond_gold_rim_occlusion_requires_a_unique_live_body_under_the_ring(self) -> None:
+        initial, gold = _shadow(769, 306, gold=True), _shadow(735, 299, gold=True)
+        start = CastReticle("miss", 872, 355, 0.9, 0.45, 8, 60)
+        hit = CastReticle("hit", 745, 322, 0.95, 0.97, 0, 195)
+        body = _shadow(735, 299)
+        result, _, count = self._replay_pond_lock(initial, [(start, [gold]), (hit, [body])])
+        self.assertEqual(result.status, "hit_cast")
+        self.assertEqual(count, 4)  # Three live, centered confirmations after the flick.
+        for quality, first, visible in (
+            ("gold_only", [gold], [body]), ("all", [body], [body]), ("all", [gold], []),
+            ("all", [gold], [_shadow(768, 300)]), ("all", [gold], [body, _shadow(743, 301)]),
+            ("all", [gold], [body, _shadow(775, 317, gold=True)]),
+        ):
+            with self.subTest(quality=quality, first=first, visible=visible):
+                result, _, _ = self._replay_pond_lock(initial, [(start, first), (hit, visible)], quality=quality)
+                self.assertEqual(result.cancel_reason, "target_lost")
+
+    def test_pond_rim_occlusion_uses_last_gold_fix_not_a_chain_of_neighbours(self) -> None:
+        gold = _shadow(735, 299, gold=True)
+        start = CastReticle("miss", 872, 355, 0.9, 0.45, 8, 60)
+        hit = CastReticle("hit", 745, 322, 0.95, 0.97, 0, 195)
+        drifting = [(hit, [_shadow(x, 299)]) for x in (750, 765, 780)]
+        result, _, _ = self._replay_pond_lock(gold, [(start, [gold]), *drifting])
+        self.assertEqual(result.cancel_reason, "target_lost")
+
+    def test_pond_rim_occlusion_ignores_gold_outside_tracking_range(self) -> None:
+        gold = _shadow(735, 299, gold=True)
+        start = CastReticle("miss", 872, 355, 0.9, 0.45, 8, 60)
+        hit = CastReticle("hit", 745, 322, 0.95, 0.97, 0, 195)
+        fish = [_shadow(735, 299), _shadow(1010, 450, gold=True)]
+        result, _, _ = self._replay_pond_lock(gold, [(start, [gold]), (hit, fish)])
+        self.assertEqual(result.status, "hit_cast")
+        self.assertTrue(result.target_is_gold)
+
+    def test_pond_slow_centered_flash_requires_new_votes_after_occlusion(self) -> None:
+        fish = _shadow(735, 299)
+        hit = CastReticle("hit", 745, 322, 0.95, 0.97, 0, 195)
+        samples = [(hit, [fish]), (hit, []), (hit, [])]
+        result, moves, count = self._replay_pond_lock(fish, samples + [(hit, [fish])], latency=0.20)
+        self.assertEqual((result.status, moves, count), ("hit_cast", [], 6))
+        result, _, count = self._replay_pond_lock(fish, samples, latency=0.20)
+        self.assertEqual(result.cancel_reason, "target_lost")
+        self.assertLessEqual(count, 5)
+
+    def test_pond_flick_from_red_rechecks_local_templates_before_declaring_ring_missing(self) -> None:
+        target = _shadow(831, 398)
+        red = CastReticle("red", 908, 557, 0.95, 0.6, 0, 150)
+        hit = CastReticle("hit", 831, 398, 0.95, 0.97, 0, 195)
+        hints = []
+
+        def ring(*args, hint_xy=None):
+            hints.append(hint_xy)
+            if len(hints) == 1 or (move.called and move.call_args.args[1:3] == (0, 240)):
+                return red
+            # A coarse full-frame search missed it. A local full-scale search can see it.
+            return hit if hint_xy == (831, 398) else None
+
+        with (
+            _patrol_clock(self.world) as clock,
+            patch.object(self.world, "sleep", side_effect=clock.sleep),
+            patch.object(self.world, "capture", side_effect=self.frame.copy),
+            patch("maapetit.agent.fishing_vision.set_left_hold", return_value=True),
+            patch("maapetit.agent.navigation.controller.relative_camera", return_value=True) as move,
+            patch("maapetit.agent.coastal_vision.detect_runtime_reticle", side_effect=ring),
+        ):
+            result = aim_and_cast_reticle(
+                self.world, self.world, _DummyCoastalVision(), _DummyFishingVision(), initial_target=_shadow(891, 446),
+                fish_detector=lambda _: [target], cancel_direction="down", direct_first_move=True,
+                verify_fish_before_release=True, unhide_upward_on_miss=True, approach_tuning=ilf._INLAND_AIM_TUNING,
+            )
+        self.assertEqual(result.status, "hit_cast")
+        self.assertEqual(hints, [None, (831, 398), (831, 398), (831, 398)])
+
     def test_pond_flick_rejects_solid_ring_in_front_of_player_for_side_fish(self) -> None:
         target = _shadow(850, 400)
         front = CastReticle("hit", 640, 310, 0.95, 0.97, 0, 195)

@@ -30,13 +30,15 @@ class Water:
         self.times.append(self.now)
         return self.seg, self.hits
 
-    def render(self, now, *, bobber=FLOAT, shadow=None):
+    def render(self, now, *, bobber=FLOAT, shadow=None, ripple=False):
         self.now = now
         np.copyto(self.frame, self.background)
         self.frame[0, 0, 0] = round(now * 20) % 256
         if bobber:
             cv2.circle(self.frame, bobber, 14, (225, 225, 225), 2)
             cv2.circle(self.frame, bobber, 7, (50, 75, 195), -1)
+            if ripple:
+                cv2.circle(self.frame, bobber, 30, (220, 220, 220), 5)
         if shadow:
             cv2.ellipse(self.frame, shadow, (18, 8), 10, 0, 360, (59, 79, 42), -1)
         return self.frame
@@ -57,6 +59,101 @@ def test_clear_empty_starts_observing_before_the_gate_without_pulling_before_six
     assert len(water.times) <= 18  # Baseline: 18 paired scans to 7.35s at 20 Hz.
     assert min(np.diff(water.times[:7])) >= 0.34
     assert water.times[-1] - water.times[-2] < 0.3
+
+
+def test_one_splash_then_clear_water_allows_a_late_recheck_not_a_full_timeout():
+    water = Water()
+    pull = water.trigger(lambda t: {"ripple": t < 1.3}, until=19)
+    assert pull is not None and 12.9 <= pull < 15
+    assert len(water.times) <= 22  # No burst inference while watching the float.
+    assert len([t for t in water.times if t >= 11.5]) >= 5
+
+
+def test_brief_second_ripple_between_paired_scans_vetoes_a_pull():
+    water = Water()
+    # The model runs at 3.60s and 4.35s, but the bite loop sees more frames.
+    assert water.trigger(lambda t: {"ripple": t < 1.3 or 3.85 <= t <= 4.15}, until=19) is None
+    assert water.times[-1] < 4.35
+
+
+def test_splash_may_hide_a_previously_visible_fish():
+    def scene(t):
+        return {"ripple": 1.3 <= t < 1.7, "hits": [_shadow(990, 400)] if t < 1.3 else []}
+
+    assert Water().trigger(scene, until=19) is None
+
+
+@pytest.mark.parametrize("scene", [
+    "repeat", "echo", "late", "contact", "return", "shadow", "drift", "lost", "dark", "bank",
+])
+def test_ripple_protects_the_entire_cast_on_any_further_bite_or_visibility_risk(scene):
+    water = Water(color=(24, 22, 20) if scene == "dark" else DAY, edge=815 if scene == "bank" else 710)
+
+    def render(t):
+        if scene == "late":
+            return {"ripple": 5.4 <= t < 6.5}
+        if t < 1.3:
+            return {"ripple": True, "hits": [_shadow(875, 400)] if scene == "contact" else []}
+        if scene == "echo":
+            return {"ripple": 1.65 <= t < 2}
+        if 2 <= t <= 3:
+            return {
+                "repeat": {"ripple": True}, "return": {"hits": [_shadow(990, 400)]},
+                "shadow": {"shadow": (916, 415)}, "drift": {"bobber": (874, 400)},
+                "lost": {"bobber": None},
+            }.get(scene, {})
+        return {}
+
+    assert water.trigger(render, until=19) is None
+    assert water.times[-1] < 7  # Confirmed or uncertain ripples no longer need paired scans.
+
+
+@pytest.mark.parametrize("event", ["duplicate", "gap", "popup", "missing_water"])
+def test_interruption_after_splash_does_not_turn_it_into_a_clean_miss(event):
+    water = Water()
+    seg = water.seg
+    assert not water.check(water.render(1, ripple=True), 1, 0)
+    if event == "popup":
+        water.reset()
+    if event == "missing_water":
+        water.seg = None
+    t = 2.2 if event == "gap" else 1.4
+    frame = water.frame if event == "duplicate" else water.render(t)
+    assert not water.check(frame, t, 0)
+    water.seg = seg
+    for tick in range(1, 43):
+        now = t + tick * 0.4
+        assert not water.check(water.render(now), now, 0)
+
+
+@pytest.mark.parametrize("event", ["bite", "fish", "ripple", "empty"])
+def test_splash_recheck_still_yields_to_late_bites_and_new_evidence(event):
+    water = Water()
+    now = 0.0
+    runtime = FakeRuntime()
+    hook = SimpleNamespace(scale=1.0)
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def capture():
+        water.hits = [_shadow(880, 400)] if event == "fish" and now >= 12.8 else []
+        return water.render(now, ripple=now < 1.3 or (event == "ripple" and now >= 12.8))
+
+    runtime.sleep, runtime.capture = sleep, capture
+    fishing = FakeFishingVision(detect_bite_fn=lambda _: hook if event == "bite" and now >= 12.8 else None)
+    with patch.object(shared.task_time, "monotonic", side_effect=lambda: now):
+        result = shared.wait_for_bite(
+            runtime, FakeForegroundInput(), fishing, FakeDialogueDetector(), FakeFoodVision(),
+            initial_frame=None, bite_timeout=20, check_escape=water.check, reset_escape=water.reset,
+        )
+    if event == "empty":
+        assert isinstance(result, shared.BiteEscaped) and 12.9 <= now < 15
+    elif event == "bite":
+        assert isinstance(result, shared.BiteDetected) and 12.8 <= now < 13
+    else:
+        assert isinstance(result, shared.BiteTimeout) and 20 <= now < 20.1
 
 
 def test_partly_open_daylight_has_a_separate_conservative_window():

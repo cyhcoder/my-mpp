@@ -232,6 +232,7 @@ ESCAPE_CLEAR_EMPTY_STREAK: int = 4
 ESCAPE_EMPTY_CHECK_AFTER_S: float = 11.5
 ESCAPE_STALE_CHECK_AFTER_S: float = 7.5
 ESCAPE_CHECK_INTERVAL_S: float = 0.35
+ESCAPE_SPLASH_WATCH_INTERVAL_S: float = 0.70
 ESCAPE_BURST_INTERVAL_S: float = 0.20
 ESCAPE_VERIFY_INTERVAL_S: float = 0.12
 ESCAPE_DEPARTED_EMPTY_S: float = 4.7
@@ -292,6 +293,7 @@ _INLAND_AIM_TUNING = ReticleApproachTuning(
     direct_settle_s=0.105,
     step_settle_s=0.055,
     track_initial_target=True,
+    close_target_px=SHORE_APPROACH_CLOSE_FISH_PX,
     red_stall_frames=3,
 )
 
@@ -2127,8 +2129,8 @@ def _make_inland_escape_checker(
     `water_mask` whenever available (falling back to `drop_xy`), so even a false-positive reticle
     hit with a drifted `drop_xy` retracts quickly (~3.4–3.8 s) instead of waiting out the full
     bite timeout. Tightens the required proximity radius after `ESCAPE_STALE_CHECK_AFTER_S` so
-    unalerted fish lingering ~80–105 px away also retract cleanly. Once a ripple is seen at
-    the confirmed bobber, leave this cast to the normal bite detector and timeout.
+    unalerted fish lingering ~80–105 px away also retract cleanly. Only a single early splash
+    over continuously clear water may be reconsidered, using the late empty-water window.
     """
     uses_water = segment_frame is not None or scan_escape is not None
     paired = scan_escape is not None
@@ -2142,12 +2144,15 @@ def _make_inland_escape_checker(
     history: deque[tuple[float, list[FishShadow]]] = deque(maxlen=4 if paired else 2)
     anchored_bobber_xy: tuple[int, int] | None = None
     pending_bobber_xy: tuple[int, int] | None = None
-    ripple_seen = False
+    splash: Literal["clear", "uncertain", "watching", "protected"] = "clear"
+    splash_water: Frame | None = None
 
     generation = getattr(runtime, "_viewport_generation", None)
 
     def _discard_evidence() -> None:
-        nonlocal evidence, pending_bobber_xy
+        nonlocal evidence, pending_bobber_xy, splash
+        if splash == "watching":
+            splash = "protected"  # A popup, duplicate or lost view breaks the splash observation.
         evidence = _FloatEvidence()
         pending_bobber_xy = None
         history.clear()
@@ -2162,8 +2167,8 @@ def _make_inland_escape_checker(
     def _check(frame: Frame, now_b: float, bite_start: float) -> bool:
         nonlocal last_check_at, anchored_bobber_xy, pending_bobber_xy, last_scan_crc
         nonlocal fish_was_close, suspect_near, contact_xy, approach, generation
-        nonlocal ripple_seen
-        if ripple_seen:
+        nonlocal splash, splash_water
+        if splash == "protected":
             return False
         current_generation = getattr(runtime, "_viewport_generation", None)
         if current_generation != generation:
@@ -2179,6 +2184,11 @@ def _make_inland_escape_checker(
         if elapsed < FLOAT_WATCH_AFTER_S:
             return False
         if last_check_at is not None and now_b - last_check_at < evidence.interval:
+            # Only throttle the model scans. A brief second ripple between scans
+            # can veto a pull, but cached water must never prove an empty cast.
+            if (splash == "watching" and splash_water is not None and anchored_bobber_xy is not None
+                    and detect_inland_bobber_ripple(frame, splash_water, anchored_bobber_xy)):
+                splash = "protected"
             return False
         if last_check_at is not None and now_b - last_check_at > 1.0:
             _discard_evidence()
@@ -2221,12 +2231,6 @@ def _make_inland_escape_checker(
         else:
             pending_bobber_xy = None
 
-        if anchored_bobber_xy is not None and detect_inland_bobber_ripple(frame, water_mask, anchored_bobber_xy):
-            ripple_seen = True
-            if runtime is not None:
-                runtime.log(f"浮漂周围检测到水波纹（{elapsed:.1f}s），本竿不再按鱼影游走提前收竿，继续等咬钩。", detail=True)
-            return False
-
         ref_xy = anchored_bobber_xy if anchored_bobber_xy is not None else drop_xy
         if ref_xy is None:
             return False
@@ -2255,6 +2259,35 @@ def _make_inland_escape_checker(
             view = evidence.water.inspect(frame, water_mask, ref_xy, detected)
         else:
             evidence.water.previous = None
+        ripple = anchored_bobber_xy is not None and detect_inland_bobber_ripple(frame, water_mask, anchored_bobber_xy)
+        # A ripple can hide a fish already approaching before the flash.
+        watching = splash == "watching"
+        if watching or (splash == "clear" and elapsed < ESCAPE_CHECK_AFTER_S):
+            if not fast or view != "open" or any(
+                math.dist((f.cx, f.cy), ref_xy) <= ESCAPE_OUTER_WATCH_PX for f in detected
+            ):
+                splash = "protected" if watching else "uncertain"
+        if ripple or watching or splash == "protected":
+            if (splash in ("uncertain", "protected") or fish_was_close or approach is not None
+                    or (ripple and (watching or elapsed >= ESCAPE_CHECK_AFTER_S))):
+                splash = "protected"
+                if runtime is not None:
+                    runtime.log(f"浮漂波纹持续或无法确认空水（{elapsed:.1f}s），本竿继续等咬钩。", detail=True)
+                return False
+            if ripple:
+                splash = "watching"
+                if runtime is not None:
+                    runtime.log(f"浮漂周围首次出现水波纹（{elapsed:.1f}s），暂缓提前收竿，继续复核。", detail=True)
+                return False
+            splash_water = water_mask
+            evidence.observe(view, fast=False, burst=False)
+            if elapsed < ESCAPE_EMPTY_CHECK_AFTER_S:
+                # Watch for a second short ring at normal cadence during landing.
+                if elapsed >= ESCAPE_CHECK_AFTER_S:
+                    evidence.interval = ESCAPE_SPLASH_WATCH_INTERVAL_S
+                return False
+            evidence.empty += 1
+            return evidence.empty >= ESCAPE_EMPTY_MISS_STREAK - 1 and evidence.propose("empty", paired=True)
         if view == "near_shadow":
             suspect_near = fish_was_close = True
         # A second, distant fish must not cancel the conservative wait for an
@@ -4750,6 +4783,12 @@ def run_inland_lake_fishing(
                             cache.clear()
                         patrol.recover_tick(runtime, adapter, frame, decision, now_t, align_camera=align_camera)
                         continue
+                elif guide.phase == Phase.RETURN and decision.hold:
+                    # Recheck a sudden side arm from rest before walking, turning or targeting another fish.
+                    recovery_trace.clear()
+                    fast_recheck_until = 0.0
+                    patrol.recover_tick(runtime, adapter, frame, decision, now_t, align_camera=False)
+                    continue
                 elif plan.at_dead_end or guide.phase == Phase.RETURN:
                     detected = []
             if plan.found and not plan.at_dead_end and (not guide or (not guide.searching and not guide.approach)):
