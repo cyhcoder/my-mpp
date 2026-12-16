@@ -56,6 +56,9 @@ def main():
     agent_log_dir = data_dir / "debug" / "agent"
     agent_log_dir.mkdir(parents=True, exist_ok=True)
     Tasker.set_log_dir(str(agent_log_dir))
+    # The Agent has its own MaaFramework globals; only FailureEvidence masks the UID.
+    if not Tasker.set_save_on_error(False):
+        raise RuntimeError("Failed to disable MaaFramework SaveOnError")
     configure_agent_log_rotation(agent_log_dir, Tasker.set_log_dir)
     if len(sys.argv) < 2:
         print("Usage: python main.py <socket_id>")

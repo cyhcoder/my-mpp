@@ -77,6 +77,12 @@ pub fn configure_logging(dir: &Path) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+// Native failure screenshots bypass the Agent's UID mask. SaveDraw is user-controlled.
+pub(super) fn disable_error_screenshots() -> Result<(), String> {
+    maa_framework::set_save_on_error(false)
+        .map_err(|error| format!("Failed to disable MaaFramework SaveOnError: {error}"))
+}
+
 impl Library {
     pub fn load(&self, path: Option<PathBuf>) -> Result<String, String> {
         let mut library = self.0.lock().map_err(|e| e.to_string())?;
@@ -114,6 +120,7 @@ impl Library {
         }
 
         // 只有动态库成功加载后才能调用 FFI，并提交可供查询的状态。
+        disable_error_screenshots()?;
         let version = maa_framework::maa_version().to_string();
         log::info!(
             "MaaFramework loaded from {:?}, version: {}",

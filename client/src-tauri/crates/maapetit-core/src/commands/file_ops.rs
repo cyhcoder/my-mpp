@@ -10,8 +10,11 @@ use std::sync::Arc;
 
 use maapetit_storage::{get_app_data_dir, get_exe_directory, normalize_path};
 use maapetit_maa::maa_library_filename;
+use maapetit_telemetry::{copy_for_diagnostics, is_maafw_log_path};
 
 pub mod feedback;
+#[cfg(test)]
+mod privacy_tests;
 
 /// 导出 zip 的大小上限（字节）。GitHub issue 附件上限为 25 MB，余量用于导出时仍在增长的日志。
 const MAX_ARCHIVE_BYTES: u64 = 24_500_000;
@@ -257,7 +260,7 @@ where
     let copied = if let Some(bytes) = prepared {
         zip.write_all(bytes)
     } else {
-        io::copy(&mut file, zip).map(|_| ())
+        copy_for_diagnostics(path, &mut file, zip)
     };
     if let Err(e) = copied {
         log::warn!("写入 zip 失败 {}: {}", archive_name, e);
@@ -272,12 +275,12 @@ where
 const ZIP_LOCAL_HEADER_OVERHEAD: u64 = 64;
 
 /// 计算 deflate 后的字节数——与 zip crate 内部压缩同算法。数据直接丢弃，不占内存。
-fn deflated_size(reader: &mut impl io::Read) -> io::Result<u64> {
+fn deflated_size(path: &Path, reader: &mut impl io::Read) -> io::Result<u64> {
     use flate2::write::DeflateEncoder;
     use flate2::Compression;
 
     let mut encoder = DeflateEncoder::new(io::sink(), Compression::default());
-    io::copy(reader, &mut encoder)?;
+    copy_for_diagnostics(path, reader, &mut encoder)?;
     encoder.try_finish()?;
     Ok(encoder.total_out())
 }
@@ -288,7 +291,7 @@ fn open_log_tail(path: &Path, start: u64) -> io::Result<io::BufReader<std::fs::F
     file.seek(SeekFrom::Start(start))?;
     let mut reader = io::BufReader::new(file);
     if start > 0 {
-        reader.read_until(b'\n', &mut Vec::new())?;
+        reader.skip_until(b'\n')?;
     }
     Ok(reader)
 }
@@ -384,9 +387,10 @@ impl<W: Write + Seek> BudgetedZip<W> {
                 };
             }
             if has_extension(path, &["png"]) {
+                let full_frame = entry.archive_name.starts_with("on_error/");
                 let sanitized = std::fs::read(path)
                     .map_err(|error| error.to_string())
-                    .and_then(|bytes| maapetit_telemetry::sanitize_png(&bytes));
+                    .and_then(|bytes| maapetit_telemetry::sanitize_png(&bytes, full_frame));
                 match sanitized {
                     Ok(bytes) if bytes.len() as u64 > available => {
                         return AddOutcome::TooLarge {
@@ -402,7 +406,8 @@ impl<W: Write + Seek> BudgetedZip<W> {
             }
             options = options.compression_method(zip::CompressionMethod::Stored);
         } else {
-            let measured = std::fs::File::open(path).and_then(|mut file| deflated_size(&mut file));
+            let measured = std::fs::File::open(path)
+                .and_then(|mut file| deflated_size(path, &mut file));
             match measured {
                 Ok(compressed) if compressed > available => {
                     return AddOutcome::TooLarge { compressed };
@@ -472,7 +477,10 @@ impl<W: Write + Seek> BudgetedZip<W> {
         let mut keep = scale_bytes(raw_size, target, compressed);
         for _ in 0..3 {
             let start = raw_size.saturating_sub(keep);
-            let measured = deflated_size(&mut open_log_tail(&entry.source_path, start)?)?;
+            let measured = deflated_size(
+                &entry.source_path,
+                &mut open_log_tail(&entry.source_path, start)?,
+            )?;
             if measured > available {
                 keep = scale_bytes(keep, target, measured);
                 continue;
@@ -481,7 +489,7 @@ impl<W: Write + Seek> BudgetedZip<W> {
             self.zip
                 .start_file(tail_name.as_str(), self.options)
                 .map_err(io::Error::other)?;
-            io::copy(&mut reader, &mut self.zip)?;
+            copy_for_diagnostics(&entry.source_path, &mut reader, &mut self.zip)?;
             self.record_added(&tail_name);
             self.truncated.push(format!(
                 "{} keeps the last {} of {} bytes",
@@ -1183,14 +1191,6 @@ pub async fn export_logs(
     .map_err(|e| format!("导出任务执行失败: {}", e))?
 }
 
-fn is_maafw_log_path(path: &Path) -> bool {
-    has_extension(path, &["log"])
-        && path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| name.to_ascii_lowercase().starts_with("maafw"))
-}
-
 fn export_logs_blocking(
     project_name: Option<String>,
     project_version: Option<String>,
@@ -1511,7 +1511,8 @@ fn build_export_manifest(
     let _ = write!(
         text,
         "\nIncluded files: {}\nOmitted files: {} ({:.1} MB before compression)\n  \
-         Archive limit: {:.1} MB; newest logs and failure evidence are kept first.\n",
+         Archive limit: {:.1} MB; newest logs and failure evidence are kept first.\n\
+         MaaFramework logs: source locations and timings only; raw messages excluded.\n",
         added,
         omitted.len(),
         omitted_bytes as f64 / 1e6,

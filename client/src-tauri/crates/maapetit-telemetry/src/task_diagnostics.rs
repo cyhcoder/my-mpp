@@ -367,24 +367,23 @@ pub fn build_diagnostic_logs(selection: &mut TaskEvidenceSelection) -> Diagnosti
         }
         let read_start = entry.end.saturating_sub(read_len);
         match read_log_slice(entry, read_start, read_len) {
-            Ok(bytes) if !bytes.is_empty() => {
+            Ok((bytes, raw_bytes)) => {
+                // Charge the original slice even if filtering discards its entire payload.
+                result.selected_raw_bytes = result.selected_raw_bytes.saturating_add(raw_bytes);
+                result.truncated |= read_len < selected_len;
                 let content = String::from_utf8_lossy(&bytes)
                     .trim_matches('\0')
                     .to_string();
                 if content.trim().is_empty() {
                     continue;
                 }
-                result.selected_raw_bytes =
-                    result.selected_raw_bytes.saturating_add(bytes.len() as u64);
-                result.truncated |= read_len < selected_len;
                 result.entries.push(DiagnosticLog {
                     source: entry.archive_name.clone(),
                     kind: log_kind(&entry.archive_name),
                     content,
-                    raw_bytes: bytes.len() as u64,
+                    raw_bytes,
                 });
             }
-            Ok(_) => {}
             Err(error) => result
                 .warnings
                 .push(format!("read_log_failed:{}:{error}", entry.archive_name)),
@@ -634,12 +633,12 @@ fn file_stamp(metadata: &std::fs::Metadata) -> FileStamp {
     }
 }
 
-fn read_log_slice(entry: &mut LogSlice, start: u64, len: u64) -> Result<Vec<u8>, io::Error> {
+fn read_log_slice(entry: &mut LogSlice, start: u64, len: u64) -> io::Result<(Vec<u8>, u64)> {
     entry.source.seek(SeekFrom::Start(start))?;
     let mut selected = (&mut entry.source).take(len);
     let mut bytes = Vec::with_capacity(len.min(usize::MAX as u64) as usize);
-    selected.read_to_end(&mut bytes)?;
-    Ok(bytes)
+    super::copy_for_diagnostics(Path::new(&entry.archive_name), &mut selected, &mut bytes)?;
+    Ok((bytes, len - selected.limit()))
 }
 
 fn write_image<W: Write + Seek>(
@@ -653,7 +652,7 @@ fn write_image<W: Write + Seek>(
         ImageBundleError::Io(format!("read attachment [{}]: {error}", entry.archive_name))
     })?;
     if entry.archive_name.to_ascii_lowercase().ends_with(".png") {
-        bytes = super::diagnostic_images::sanitize_png(&bytes)
+        bytes = super::diagnostic_images::sanitize_png(&bytes, true)
             .map_err(|error| ImageBundleError::Io(format!("sanitize screenshot: {error}")))?;
     }
     archive

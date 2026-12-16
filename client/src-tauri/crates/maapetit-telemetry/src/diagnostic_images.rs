@@ -12,13 +12,13 @@ struct Policy {
     uid_roi: [u32; 4],
 }
 
-pub fn sanitize_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
+pub fn sanitize_png(bytes: &[u8], full_frame: bool) -> Result<Vec<u8>, String> {
     let mut image = image::load_from_memory_with_format(bytes, ImageFormat::Png)
         .map_err(|error| error.to_string())?
         .to_rgba8();
     let (width, height) = image.dimensions();
-    // The native path has no full-frame flag. Skip images outside game frame bounds.
-    if !geometry::is_game_frame(width, height) {
+    // Native on_error PNGs are full captures even below the game-frame threshold.
+    if !full_frame && !geometry::is_game_frame(width, height) {
         return Ok(bytes.to_vec());
     }
     let policy: Policy = serde_json::from_str(include_str!(

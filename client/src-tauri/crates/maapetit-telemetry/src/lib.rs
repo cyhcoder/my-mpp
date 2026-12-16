@@ -1,12 +1,16 @@
 //! Telemetry lifecycle, task evidence and diagnostic uploads.
 mod diagnostic_images;
+mod diagnostic_logs;
 mod diagnostic_upload;
+#[cfg(test)]
+mod privacy_tests;
 mod task_diagnostics;
 mod telemetry;
 
 use serde::{Deserialize, Serialize};
 
 pub use diagnostic_images::sanitize_png;
+pub use diagnostic_logs::{copy_for_diagnostics, is_maafw_log_path};
 pub use telemetry::{
     begin_posting, capture_library_load_failure, init_at_startup, on_app_exit, on_node_event,
     on_run_start_failed, on_run_cancelled, on_run_finished, on_run_start, on_task_finished, on_task_start,

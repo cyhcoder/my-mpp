@@ -225,6 +225,8 @@ pub fn init(state: &MaaState, lib_dir: Option<String>) -> Result<String, String>
         Err(_) => warn!("Failed to init toolkit option: MaaToolkit unavailable"),
     }
 
+    // Toolkit initialization may have reapplied global options from disk.
+    super::maa_library::disable_error_screenshots()?;
     info!("maa_init success, version: {}", version);
 
     Ok(version)
