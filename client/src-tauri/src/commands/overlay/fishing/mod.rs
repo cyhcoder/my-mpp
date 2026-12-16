@@ -5,7 +5,7 @@
 //! 2. Windows 下调用 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`，排除在
 //!    WGC / DXGI / ScreenDC 截图采集之外，尽量避免干扰视觉识别与 ONNX 检测；
 //! 3. 设置 `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，避免出现在任务栏/Alt+Tab 并减少抢焦；
-//! 4. 后台单协调线程跟踪游戏窗口客户区（Per-Monitor DPI 感知），支持六方位预设锚定与自由拖动相对偏移，
+//! 4. 协调线程跟踪游戏窗口（Per-Monitor DPI 感知），支持窗内定位、拖动和允许远程捕获的窗外右侧停靠，
 //!    Windows 下默认在游戏未启动、客户区未就绪或最小化时自动隐藏（仅在设置页临时开启桌面预览时回退到工作区显示）；
 //! 5. 智能鼠标穿透：面板主体始终穿透（不拦截 `SendInput` 模拟点击），仅当物理鼠标悬停在
 //!    顶部抬头栏且未被锁定时临时允许点击展开/收起或拖动（按住 Alt 亦可临时解锁）；
@@ -19,6 +19,14 @@ pub(in crate::commands) mod window;
 
 use serde::{Deserialize, Serialize};
 const DEFAULT_POSITION: &str = "top-right";
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PondOverlayRun {
+    pub task_id: Option<u64>,
+    pub started_at: Option<u64>,
+    pub startup_plan: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FishingOverlayOptions {
@@ -43,6 +51,8 @@ pub struct FishingOverlayOptions {
     #[serde(default)]
     pub fishing_active: bool,
     #[serde(default)]
+    pub pond_run: Option<PondOverlayRun>,
+    #[serde(default)]
     pub preview: bool,
     #[serde(default)]
     pub preview_reset_nonce: Option<u64>,
@@ -54,6 +64,12 @@ pub struct FishingOverlayOptions {
     pub sync_seq: Option<u64>,
     #[serde(default)]
     pub config_seq: u64,
+}
+
+impl FishingOverlayOptions {
+    fn outside_right(&self) -> bool {
+        self.position == "outside-right"
+    }
 }
 
 fn default_position() -> String {
@@ -82,6 +98,7 @@ impl Default for FishingOverlayOptions {
             opacity: default_opacity(),
             header_height: default_header_height(),
             fishing_active: false,
+            pond_run: None,
             preview: false,
             preview_reset_nonce: None,
             language: None,

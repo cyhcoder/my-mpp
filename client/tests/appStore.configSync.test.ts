@@ -391,6 +391,33 @@ describe('multi-client config sync stability (WebUI + Desktop)', () => {
     expect(h.saved).toHaveLength(0);
   });
 
+  it('starts with a compact fishing meter without overriding a saved opt-out', () => {
+    const config = makeConfig();
+    const { importConfig } = useAppStore.getState();
+    importConfig(config);
+    const defaults = useAppStore.getState().fishingOverlay;
+    expect(defaults).toMatchObject({ enabled: true, collapsed: true, position: 'top-center', showMode: 'fishing' });
+    config.settings.fishingOverlay = { ...defaults, enabled: false, collapsed: false, position: 'bottom-right' };
+    importConfig(config);
+    expect(useAppStore.getState().fishingOverlay).toEqual(config.settings.fishingOverlay);
+    useAppStore.getState().resetFishingOverlayPosition();
+    expect(useAppStore.getState().fishingOverlay.position).toBe('top-center');
+  });
+
+  it.each([true, false])('saves right docking separately from in-game protection (%s)', async (antiCapture) => {
+    const { importConfig, setFishingOverlay } = useAppStore.getState();
+    importConfig(makeConfig());
+    useAppStore.getState().setConfigPersistenceReady(true);
+    setFishingOverlay({ position: 'outside-right', antiCapture });
+    await flushSaveConfigAsync();
+    const saved = h.saved[0].config as unknown as MxuConfig;
+    expect(saved.settings.fishingOverlay).toMatchObject({ position: 'outside-right', antiCapture });
+    importConfig(saved);
+    expect(useAppStore.getState().fishingOverlay.position).toBe('outside-right');
+    setFishingOverlay({ position: 'top-right' });
+    expect(useAppStore.getState().fishingOverlay.antiCapture).toBe(antiCapture);
+  });
+
   it('defaults legacy overlays to protected and persists their capture settings independently', async () => {
     const config = makeConfig();
     const { importConfig, setFishingOverlay, setDebugOverlay } = useAppStore.getState();

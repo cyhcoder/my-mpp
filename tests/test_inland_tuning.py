@@ -10,6 +10,7 @@ import pytest
 
 from maapetit.agent import inland_tuning as tune
 from maapetit.agent.action import inland_lake_fishing as pond
+from maapetit.agent.fishing_stats import FishingSessionTracker, stats_path
 from maapetit.agent.inland_tuning import PondPlan
 from maapetit.agent.task_control import TaskStopped
 
@@ -129,11 +130,12 @@ def test_same_frame_probe_and_near_tie_keep_default(monkeypatch, system):
     assert tune.choose_pond_plan(system.cpu, system.frame, **system.args) == system.cpu
 
 
-def test_patrol_and_followup_use_selected_detector_even_in_serial_mode(monkeypatch):
+@pytest.mark.parametrize(("parallel", "headroom"), [(False, True), (True, True), (True, False)])
+def test_patrol_uses_selected_detector_and_records_observed_execution(monkeypatch, tmp_path, parallel, headroom):
     world = lake._VirtualTileWorld({(0, i): "path" for i in range(-7, 1)}, route_style="line")
     first = SimpleNamespace(backend="onnxruntime", device="dml:0", segment=Mock(return_value=lake._right_bank(755)))
     chosen = SimpleNamespace(backend="onnxruntime", device="cpu", segment=Mock(return_value=lake._right_bank(755)))
-    fish = SimpleNamespace(device="cpu")
+    fish = SimpleNamespace(device="dml:1" if parallel else "cpu", predict=Mock(return_value=object()))
     seen = []
 
     def detect(img, **kwargs):
@@ -145,16 +147,24 @@ def test_patrol_and_followup_use_selected_detector_even_in_serial_mode(monkeypat
     monkeypatch.setattr(pond, "get_fish_detector", lambda: SimpleNamespace(device="dml:0"))
     monkeypatch.setattr(pond, "get_reticle_classifier", lambda: None)
     monkeypatch.setattr(pond, "detect_inland_fish_shadows", detect)
-    pick = Mock(return_value=PondPlan(fish, chosen, parallel=False))
+    monkeypatch.setattr(pond.PondInference, "_can_overlap", lambda _: headroom)
+    pick = Mock(return_value=PondPlan(fish, chosen, parallel=parallel))
     monkeypatch.setattr(pond, "choose_pond_plan", pick)
+    tracker = FishingSessionTracker("inland_lake", root=tmp_path, meta={"maa_task_id": 42})
     result = lake.InlandLakeFishingLoopTests()._run_world(
-        world, params={"max_grid_steps": 1, "max_catches": 1}, fish_detector_fn=None,
+        world, params={"max_grid_steps": 1, "max_catches": 1}, fish_detector_fn=None, stats_tracker=tracker,
         aim_side_effect=lambda *_a, **_kw: lake.AimResult("hit_cast", world.capture(), drop_xy=(850, 410)),
         reel_side_effect=lambda *_a, **_kw: lake.CastCaught(name="test"),
     )
     assert result.catches == 1 and pick.call_count == 1
     assert first.segment.called and chosen.segment.called
     assert len(seen) >= 2 and all(model is fish for model in seen)
+    ledger = json.loads(stats_path(tmp_path).read_text(encoding="utf-8"))
+    meta = ledger["days"][tracker.day_key]["sessions"][0]["meta"]
+    assert meta["maa_task_id"] == 42
+    assert meta["pond_fish_device"] == fish.device and meta["pond_water_device"] == "cpu"
+    assert meta["pond_parallel"] is (parallel and headroom)
+    assert meta["pond_scan_ms"] >= 0
 
 
 def test_empty_only_ocr_cache_rechecks_new_text_and_periodically_refreshes(monkeypatch):

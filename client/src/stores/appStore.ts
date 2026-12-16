@@ -149,6 +149,7 @@ const VALID_OVERLAY_POSITIONS: readonly FishingOverlayPosition[] = [
   'bottom-left',
   'top-center',
   'bottom-center',
+  'outside-right',
   'custom',
 ];
 
@@ -2565,7 +2566,7 @@ export const useAppStore = create<AppState>()(
       set((state) => ({
         fishingOverlay: normalizeFishingOverlaySettings({
           ...state.fishingOverlay,
-          position: 'top-right',
+          position: defaultFishingOverlaySettings.position,
           customX: undefined,
           customY: undefined,
         }),

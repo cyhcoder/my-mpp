@@ -3,7 +3,7 @@ use super::super::{
     build_layout_event, compute_anchor_position, OverlayAnchor, OverlayGeometryState,
     OverlayLayoutEvent, OverlaySizeLimits, ScreenRect,
 };
-use super::super::{compute_custom_drag_offset, Measurement, ResolvedOverlayGeometry};
+use super::super::{compute_custom_drag_offset, Measurement, ResolvedOverlayGeometry, MIN_OVERLAY_FIT_SCALE};
 use super::{
     default_header_height, FishingOverlayDragResult, FishingOverlayOptions, DEFAULT_POSITION,
 };
@@ -11,7 +11,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use DragFinishOutcome::{Discard, PersistGameOffset, StoreTransientPreview};
 use DragKind::{DesktopPreview, GameWindow};
-use OverlayAnchor::{GameActive, GameMinimized, GameNotReady, NoGameWindow};
+use OverlayAnchor::{GameActive, GameMinimized, GameNotReady, NoGameWindow, RightDock};
 use ReconcileAction::{Create, Destroy, Hide, None as NoAction, ShowAndUpdate, WaitDestroy};
 
 pub(super) const DEFAULT_WIDTH_LOGICAL: f64 = 520.0;
@@ -209,13 +209,13 @@ fn should_display_for_anchor(
     if !options.enabled || !options.visible {
         return false;
     }
-    if options.preview {
-        return true;
-    }
+    // A position switch may race the native probe. Never use an old in-game
+    // rectangle for a capture-visible dock, even in desktop preview mode.
     match anchor {
-        GameActive(_) => true,
-        GameMinimized(_) | GameNotReady(_) => false,
-        NoGameWindow(_) => !require_game_on_platform,
+        RightDock { .. } => options.outside_right(),
+        GameActive(_) => !options.outside_right(),
+        GameMinimized(_) | GameNotReady(_) => options.preview && !options.outside_right(),
+        NoGameWindow(_) => options.preview || !require_game_on_platform,
     }
 }
 
@@ -234,7 +234,7 @@ fn classify_drag_start(
     options: &FishingOverlayOptions,
     anchor_state: OverlayAnchor,
 ) -> Option<DragKind> {
-    if !options.enabled || !options.visible {
+    if !options.enabled || !options.visible || options.outside_right() {
         return None;
     }
     if options.preview {
@@ -636,7 +636,13 @@ impl OverlayState {
             options.header_height = self.geometry.last_request.header_css_height;
         }
 
-        let lifecycle_changed = self.options.enabled != options.enabled
+        let dock_changed = self.options.outside_right() != options.outside_right();
+        if dock_changed {
+            self.drag_session = None;
+            self.cursor_sync_dirty = true;
+        }
+        let lifecycle_changed = dock_changed
+            || self.options.enabled != options.enabled
             || self.options.visible != options.visible
             || self.options.preview != options.preview
             || self.options.anti_capture != options.anti_capture;
@@ -747,7 +753,20 @@ impl OverlayState {
 
         let should_display =
             should_display_for_anchor(&self.options, anchor_state, require_game_on_platform);
-        if !should_display {
+        // Below the WebView's minimum scale, fitting the native window alone would
+        // crop the right-hand controls. Use the dock width even during a mode switch.
+        let dock_too_narrow = if let RightDock { area, .. } = anchor_state {
+            const DOCK_WIDTH_CSS: f64 = 296.0; // FishingOverlayApp's fixed side layout.
+            let ratio = if self.geometry.has_measured_size {
+                self.geometry.last_request.pixel_ratio
+            } else {
+                scale
+            };
+            f64::from(area.width()) < (DOCK_WIDTH_CSS * ratio * MIN_OVERLAY_FIT_SCALE).ceil()
+        } else {
+            false
+        };
+        if !should_display || dock_too_narrow {
             if window_exists {
                 if !currently_hidden || !self.hidden_by_game_state || self.needs_config_emit(false)
                 {
@@ -794,14 +813,20 @@ impl OverlayState {
 
         let width_px = self.geometry.width_px();
         let height_px = self.geometry.height_px();
-        let pos = compute_fishing_anchor_position(
-            anchor,
-            width_px,
-            height_px,
-            scale,
-            &self.options,
-            self.preview_custom_pos,
-        );
+        let pos = match anchor_state {
+            RightDock { area, game_top } => (
+                area.left,
+                game_top.clamp(area.top, area.bottom - height_px),
+            ),
+            _ => compute_fishing_anchor_position(
+                anchor,
+                width_px,
+                height_px,
+                scale,
+                &self.options,
+                self.preview_custom_pos,
+            ),
+        };
         let geometry_revision = self.geometry_revision;
         let reposition_revision = self.reposition_revision;
         let pending_resize = self.applied_geometry_revision < geometry_revision;
@@ -827,7 +852,7 @@ impl OverlayState {
         ShowAndUpdate {
             generation: self.lifecycle_gen,
             need_show,
-            anti_capture: self.options.anti_capture,
+            anti_capture: self.options.anti_capture && !self.options.outside_right(),
             resize,
             position: if moved { Some(pos) } else { None },
             anchor,
@@ -987,6 +1012,9 @@ pub(super) fn sync(options: FishingOverlayOptions) -> Option<bool> {
     let need = st.needs_coordinator();
     cvar.notify_one();
     Some(need)
+}
+pub(super) fn outside_right() -> bool {
+    state_pair().0.lock().unwrap().options.outside_right()
 }
 pub(super) fn snapshot() -> FishingOverlayOptions {
     let (lock, _) = state_pair();

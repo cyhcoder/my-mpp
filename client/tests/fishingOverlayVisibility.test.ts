@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  getFishingOverlayTask,
   isFishingOverlayActive,
   shouldShowFishingOverlay,
 } from '@/hooks/useFishingOverlaySync';
@@ -47,6 +48,24 @@ function makeInstance(
 }
 
 describe('fishing overlay visibility & active detection', () => {
+  it('binds the pond meter to this run and drops it on the next fishing task', () => {
+    const pond = { ...makeTask('p', 'fishing_inland_lake', false), runOnce: true };
+    const coastal = makeTask('c', 'fishing_coastal');
+    const params = {
+      instances: [{ ...makeInstance('flow', true, [pond, coastal]), activeRunStartedAt: 6000 }],
+      projectInterface: PROJECT_INTERFACE,
+      maaTaskIdMapping: { flow: { 12: 'p', 15: 'c' } },
+    };
+    expect(getFishingOverlayTask(params)).toEqual({ instanceId: 'flow', pond: true, taskId: 12, startedAt: 6000 });
+    expect(getFishingOverlayTask({ ...params, instanceTaskRunStatus: { flow: { p: 'succeeded', c: 'running' } } }))
+      .toMatchObject({ pond: false, taskId: 15 });
+    expect(getFishingOverlayTask({ ...params, instanceTaskRunStatus: { flow: { p: 'failed' } } })).toBeNull();
+    expect(getFishingOverlayTask({
+      ...params, instances: [makeInstance('queued', true, [coastal]), ...params.instances],
+      instanceTaskRunStatus: { queued: { c: 'pending' }, flow: { p: 'running' } },
+    })).toMatchObject({ instanceId: 'flow', pond: true, taskId: 12 });
+  });
+
   it('stays inactive when no fishing task is running', () => {
     const active = isFishingOverlayActive({
       instances: [

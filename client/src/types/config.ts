@@ -324,6 +324,7 @@ export type FishingOverlayPosition =
   | 'bottom-left'
   | 'top-center'
   | 'bottom-center'
+  | 'outside-right'
   | 'custom';
 
 /** 钓鱼悬浮窗显示时机 */
@@ -331,7 +332,7 @@ export type FishingOverlayShowMode = 'fishing' | 'always';
 
 /** 钓鱼数据悬浮窗设置 */
 export interface FishingOverlaySettings {
-  /** 是否启用屏幕钓鱼数据悬浮窗（默认关闭） */
+  /** 默认随钓鱼任务显示；已有配置保留用户选择。 */
   enabled: boolean;
   /** 显示时机：仅钓鱼挂机时显示 / 游戏运行时常驻 */
   showMode: FishingOverlayShowMode;
@@ -341,7 +342,7 @@ export interface FishingOverlaySettings {
   customX?: number;
   /** 自定义位置下相对游戏窗口客户区左上角的逻辑像素 Y 偏移 */
   customY?: number;
-  /** 是否收起为单行紧凑条 */
+  /** 是否收起为紧凑条 */
   collapsed: boolean;
   /** 鼠标穿透锁定：true 全窗穿透（按住 Alt 悬停抬头临时解锁）；false 智能抬头交互 */
   clickThroughLocked: boolean;
@@ -351,10 +352,10 @@ export interface FishingOverlaySettings {
 }
 
 export const defaultFishingOverlaySettings: FishingOverlaySettings = {
-  enabled: false,
+  enabled: true,
   showMode: 'fishing',
-  position: 'top-right',
-  collapsed: false,
+  position: 'top-center',
+  collapsed: true,
   clickThroughLocked: false,
   antiCapture: true,
   opacity: 84,

@@ -21,6 +21,21 @@ fn work_rect() -> ScreenRect {
 }
 
 #[test]
+fn pond_run_follows_the_config_snapshot_and_clears_for_other_tasks() {
+    let mut state = OverlayState::default();
+    let mut payload = serde_json::json!({
+        "enabled": true, "visible": true, "fishingActive": true,
+        "pondRun": { "taskId": 12, "startedAt": 1700000000000_u64, "startupPlan": null }
+    });
+    assert!(state.apply_synced_options(serde_json::from_value(payload.clone()).unwrap()));
+    let snapshot = serde_json::to_value(state.build_config_snapshot()).unwrap();
+    assert_eq!(snapshot["pondRun"], payload["pondRun"]);
+    payload.as_object_mut().unwrap().remove("pondRun");
+    assert!(state.apply_synced_options(serde_json::from_value(payload).unwrap()));
+    assert!(state.build_config_snapshot().pond_run.is_none());
+}
+
+#[test]
 fn computes_all_corner_and_center_anchors() {
     let anchor = test_rect();
     let mut opts = FishingOverlayOptions {
@@ -1065,6 +1080,108 @@ fn first_placement_commits_before_emit_and_cannot_acknowledge_a_replacement() {
     assert_eq!(st.emitted_visibility, None);
     assert!(!st.build_config_snapshot().visible);
     assert!(st.geometry_revision > st.applied_geometry_revision);
+}
+
+#[test]
+fn dock_uses_visible_frame_edge_and_monitor_work_area() {
+    use super::super::super::right_dock_anchor;
+    let mut state = OverlayState::default();
+    state.apply_synced_options(FishingOverlayOptions {
+        enabled: true,
+        visible: true,
+        position: "outside-right".into(),
+        ..Default::default()
+    });
+    let work = ScreenRect { left: -1920, top: -200, right: 0, bottom: 840 };
+    let frame = ScreenRect { left: -1680, top: -80, right: -300, bottom: 740 };
+    let dock = right_dock_anchor(frame, work).unwrap();
+    for (height, expected_y) in [(130.0, -80), (940.0, -100)] {
+        let req = OverlayGeometryRequest {
+            css_width: 296.0, css_height: height, header_css_height: 38.0, pixel_ratio: 1.0,
+        };
+        state.geometry.apply_measurement(req, FISHING_SIZE_LIMITS, dock.rect(), 1.0);
+        let action = state.plan_reconcile_step(true, Some(false), dock, 1.0, true, Instant::now());
+        assert!(matches!(action, ShowAndUpdate {
+            position: Some((-300, y)), anti_capture: false, ..
+        } if y == expected_y));
+    }
+    // When the game moves right, fit into the narrower strip rather than clamping left.
+    let moved = right_dock_anchor(ScreenRect { right: -220, top: 0, ..frame }, work).unwrap();
+    let action = state.plan_reconcile_step(true, Some(true), moved, 1.0, true, Instant::now());
+    assert!(matches!(action, ShowAndUpdate {
+        position: Some((-220, 0)), resize: Some((220, _)), anti_capture: false, ..
+    }));
+    assert!(state.geometry.resolved.fit_scale < 1.0);
+    assert!(state.options.anti_capture);
+}
+
+#[test]
+fn dock_does_not_crop_the_controls_at_high_dpi() {
+    use super::super::super::right_dock_anchor;
+    let mut state = OverlayState::default();
+    state.apply_synced_options(FishingOverlayOptions {
+        enabled: true,
+        visible: true,
+        position: "outside-right".into(),
+        ..Default::default()
+    });
+    let dock = |width| {
+        let frame = ScreenRect { right: work_rect().right - width, ..test_rect() };
+        right_dock_anchor(frame, work_rect()).unwrap()
+    };
+    let req = OverlayGeometryRequest {
+        css_width: 296.0,
+        css_height: 150.0,
+        header_css_height: 38.0,
+        pixel_ratio: 2.0,
+    };
+    state.geometry.apply_measurement(req, FISHING_SIZE_LIMITS, work_rect(), 2.0);
+    let hidden = state.plan_reconcile_step(true, Some(true), dock(180), 2.0, true, Instant::now());
+    assert!(matches!(hidden, Hide { .. }));
+    let restored = state.plan_reconcile_step(true, Some(false), dock(240), 2.0, true, Instant::now());
+    assert!(matches!(restored, ShowAndUpdate {
+        need_show: true, position: Some((1680, 50)), resize: Some((240, _)), ..
+    }));
+    assert!(state.geometry.resolved.fit_scale > MIN_OVERLAY_FIT_SCALE);
+}
+
+#[test]
+fn dock_hides_without_space_and_resumes_only_outside() {
+    use super::super::super::right_dock_anchor;
+    let mut state = OverlayState::default();
+    let work = work_rect();
+    let game = test_rect();
+    assert!(right_dock_anchor(work, work).is_none());
+    assert!(right_dock_anchor(ScreenRect { right: work.right - 80, ..game }, work).is_none());
+    let dock = right_dock_anchor(game, work).unwrap();
+    let initial = FishingOverlayOptions {
+        enabled: true, visible: true, position: "top-center".into(), ..Default::default()
+    };
+    state.apply_synced_options(initial.clone());
+    let generation = state.lifecycle_gen;
+    assert!(state.begin_drag(GameActive(game)));
+    state.apply_synced_options(FishingOverlayOptions {
+        position: "outside-right".into(), ..initial.clone()
+    });
+    assert!(!state.is_current(generation));
+    assert!(state.drag_session.is_none());
+    assert!(!state.begin_drag(GameActive(game)));
+    assert!(!state.begin_drag(dock));
+    for invalid in [GameActive(game), GameNotReady(game), GameMinimized(work), NoGameWindow(work)] {
+        let action = state.plan_reconcile_step(true, Some(true), invalid, 1.0, true, Instant::now());
+        assert!(matches!(action, Hide { .. }));
+    }
+    let action = state.plan_reconcile_step(true, Some(false), dock, 1.0, true, Instant::now());
+    assert!(matches!(action, ShowAndUpdate {
+        need_show: true, anti_capture: false, position: Some((1380, 50)), ..
+    }));
+    state.options.preview = true;
+    assert!(!should_display_for_anchor(&state.options, GameNotReady(game), true));
+    assert!(should_display_for_anchor(&state.options, NoGameWindow(work), true));
+    state.apply_synced_options(initial);
+    assert!(!should_display_for_anchor(&state.options, dock, true));
+    let action = state.plan_reconcile_step(true, Some(true), GameActive(game), 1.0, true, Instant::now());
+    assert!(matches!(action, ShowAndUpdate { anti_capture: true, .. }));
 }
 
 #[test]

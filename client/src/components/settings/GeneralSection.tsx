@@ -1,7 +1,7 @@
 import { ConfigTransfer } from './ConfigTransfer';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AlertCircle, Eye, EyeOff } from 'lucide-react';
+import { AlertCircle, Eye, EyeOff, PanelRight } from 'lucide-react';
 import clsx from 'clsx';
 
 import { useAppStore } from '@/stores/appStore';
@@ -105,6 +105,8 @@ export function GeneralSection() {
       backendOS: state.backendOS,
     })),
   );
+
+  const docked = fishingOverlay.position === 'outside-right';
 
   // 离开设置页时自动结束临时桌面预览，避免遗忘导致悬浮窗常驻在桌面
   useEffect(() => {
@@ -566,11 +568,12 @@ export function GeneralSection() {
                   <span className="font-semibold text-text-primary">
                     {t('settings.overlayAntiCapture')}
                   </span>
-                  <HelpTip alwaysVisible content={t('settings.overlayAntiCaptureHint')} />
+                  <HelpTip alwaysVisible content={t(docked ? 'settings.fishingOverlayDockHint' : 'settings.overlayAntiCaptureHint')} />
                 </div>
                 <SwitchButton
                   ariaLabel={t('settings.overlayAntiCapture')}
-                  value={fishingOverlay.antiCapture}
+                  value={!docked && fishingOverlay.antiCapture}
+                  disabled={docked}
                   onChange={(v) => setFishingOverlay({ antiCapture: v })}
                 />
               </div>
@@ -655,6 +658,7 @@ export function GeneralSection() {
                       { value: 'bottom-left', label: t('settings.fishingOverlayPosBottomLeft') },
                       { value: 'bottom-center', label: t('settings.fishingOverlayPosBottomCenter') },
                       { value: 'bottom-right', label: t('settings.fishingOverlayPosBottomRight') },
+                      { value: 'outside-right', label: t('settings.fishingOverlayPosOutsideRight') },
                     ] as const
                   ).map((opt) => {
                     const active = fishingOverlay.position === opt.value;
@@ -662,6 +666,7 @@ export function GeneralSection() {
                       <button
                         key={opt.value}
                         type="button"
+                        aria-pressed={active}
                         onClick={() => {
                           setFishingOverlay({
                             position: opt.value,
@@ -674,16 +679,23 @@ export function GeneralSection() {
                         }}
                         className={clsx(
                           'px-2.5 py-1.5 text-xs font-medium rounded-[8px] border transition-colors text-center',
+                          opt.value === 'outside-right' && 'col-span-3 flex items-center justify-center gap-2',
                           active
                             ? 'bg-[var(--mp-selected-bg)] border-accent text-accent font-semibold'
                             : 'bg-bg-elevated border-border text-text-secondary hover:bg-bg-hover hover:text-text-primary',
                         )}
                       >
+                        {opt.value === 'outside-right' && <PanelRight className="size-3.5 shrink-0" />}
                         {opt.label}
                       </button>
                     );
                   })}
                 </div>
+                {docked && (
+                  <p className="text-[11px] leading-relaxed text-text-secondary">
+                    {t('settings.fishingOverlayDockHint')}
+                  </p>
+                )}
                 {fishingOverlay.position === 'custom' && (
                   <p className="text-xs text-accent">
                     {t('settings.fishingOverlayPosCustom', {
@@ -734,7 +746,7 @@ export function GeneralSection() {
                   <div className="grid grid-cols-1 gap-1.5">
                     {(
                       [
-                        { value: false, label: t('settings.fishingOverlaySmartHeader') },
+                        { value: false, label: t(docked ? 'settings.fishingOverlayDockHeader' : 'settings.fishingOverlaySmartHeader') },
                         { value: true, label: t('settings.fishingOverlayLockThrough') },
                       ] as const
                     ).map((opt) => {
@@ -766,7 +778,7 @@ export function GeneralSection() {
                   className="inline-flex items-center gap-1 text-xs font-semibold text-text-primary"
                 >
                   <span>{t('settings.fishingOverlayOpacity')}</span>
-                  <HelpTip alwaysVisible content={t('settings.fishingOverlayOpacityHint')} />
+                  {!docked && <HelpTip alwaysVisible content={t('settings.fishingOverlayOpacityHint')} />}
                 </label>
                 <div className="flex items-center gap-2">
                   <input

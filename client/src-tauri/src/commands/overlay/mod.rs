@@ -25,7 +25,7 @@ use win32_overlay::{
     work_area_for_window,
 };
 use HitArea::{Header, Log};
-use OverlayAnchor::{GameActive, GameMinimized, GameNotReady, NoGameWindow};
+use OverlayAnchor::{GameActive, GameMinimized, GameNotReady, NoGameWindow, RightDock};
 
 const OVERLAY_ANCHOR_MARGIN_LOGICAL: f64 = 12.0;
 const MIN_OVERLAY_FIT_SCALE: f64 = 0.35;
@@ -478,6 +478,7 @@ fn apply_physical_size_if_needed(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OverlayAnchor {
     GameActive(ScreenRect),
+    RightDock { area: ScreenRect, game_top: i32 },
     GameMinimized(ScreenRect),
     GameNotReady(ScreenRect),
     NoGameWindow(ScreenRect),
@@ -486,6 +487,7 @@ enum OverlayAnchor {
 impl OverlayAnchor {
     fn rect(self) -> ScreenRect {
         match self {
+            RightDock { area, .. } => area,
             GameActive(rect) | GameMinimized(rect) | GameNotReady(rect) | NoGameWindow(rect) => {
                 rect
             }
@@ -494,11 +496,35 @@ impl OverlayAnchor {
 }
 
 fn resolve_overlay_anchor(window: Option<&WebviewWindow>) -> OverlayAnchor {
+    resolve_positioned_anchor(window, false)
+}
+
+fn right_dock_anchor(frame: ScreenRect, work: ScreenRect) -> Option<OverlayAnchor> {
+    // ScreenRect::width() floors empty rectangles to one pixel. Reject an unusable
+    // strip before fitting so a desktop edge never becomes an in-game placement.
+    const MIN_DOCK_WIDTH_PX: i32 = 160;
+    if frame.right < work.left || work.right - frame.right < MIN_DOCK_WIDTH_PX
+        || frame.bottom <= work.top || frame.top >= work.bottom
+    {
+        return None;
+    }
+    Some(RightDock {
+        area: ScreenRect { left: frame.right, ..work },
+        game_top: frame.top,
+    })
+}
+
+fn resolve_positioned_anchor(window: Option<&WebviewWindow>, outside_right: bool) -> OverlayAnchor {
     if let Some(game) = probe_game_window() {
         if game.minimized {
             return GameMinimized(work_area_for_window(window));
         }
         if let Some(rect) = game.client_rect {
+            if outside_right {
+                return win32_overlay::right_dock_bounds(&game, rect)
+                    .and_then(|(frame, work)| right_dock_anchor(frame, work))
+                    .unwrap_or(GameNotReady(rect));
+            }
             return GameActive(rect);
         }
         // 游戏窗口存在但客户区尚未就绪（如启动过渡期 < 320x200），单独标记以便钓鱼窗隐藏而调试窗保留工作区回退
@@ -509,7 +535,7 @@ fn resolve_overlay_anchor(window: Option<&WebviewWindow>) -> OverlayAnchor {
 
 fn anchor_to_debug_rect(anchor: OverlayAnchor) -> (ScreenRect, bool) {
     match anchor {
-        GameActive(rect) => (rect, false),
+        GameActive(rect) | RightDock { area: rect, .. } => (rect, false),
         GameMinimized(work) => (work, true),
         GameNotReady(work) => (work, false),
         NoGameWindow(work) => (work, false),
@@ -579,8 +605,14 @@ mod win32_overlay {
         }
     }
 
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmGetWindowAttribute(hwnd: *mut c_void, attr: u32, value: *mut Rect, size: u32) -> i32;
+    }
+
     #[link(name = "user32")]
     extern "system" {
+        fn MonitorFromPoint(point: Point, flags: u32) -> *mut c_void;
         fn SetWindowDisplayAffinity(hwnd: *mut c_void, dw_affinity: u32) -> i32;
         fn EnumWindows(
             lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32,
@@ -748,32 +780,50 @@ mod win32_overlay {
         }
     }
 
+    fn monitor_work_area(monitor: *mut c_void) -> Option<ScreenRect> {
+        let mut info = MonitorInfo::default();
+        if monitor.is_null() || unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+            return None;
+        }
+        let r = info.rc_work;
+        (r.right > r.left && r.bottom > r.top).then_some(ScreenRect {
+            left: r.left, top: r.top, right: r.right, bottom: r.bottom,
+        })
+    }
+
+    pub(super) fn right_dock_bounds(
+        game: &GameWindowAnchor, client: ScreenRect,
+    ) -> Option<(ScreenRect, ScreenRect)> {
+        let _dpi = PerMonitorDpiGuard::enter();
+        let hwnd = game.hwnd as *mut c_void;
+        let mut rect = Rect::default();
+        // The DWM frame excludes invisible resize borders. Probe the pixel just
+        // outside it, not the HUD's previous monitor (which may have another DPI).
+        const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+        let hr = unsafe {
+            DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut rect, size_of::<Rect>() as u32)
+        };
+        if hr < 0 && unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+            return None;
+        }
+        let frame = ScreenRect {
+            left: rect.left, top: rect.top, right: rect.right.max(client.right), bottom: rect.bottom,
+        };
+        let point = Point { x: frame.right, y: client.top + client.height() / 2 };
+        let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+        Some((frame, monitor_work_area(monitor)?))
+    }
+
     /// 优先返回悬浮窗当前所在显示器的工作区，兼容多屏异 DPI 下拖动或无游戏窗口时的正确边界。
     pub(super) fn work_area_for_window(window: Option<&WebviewWindow>) -> ScreenRect {
-        if let Some(win) = window {
-            let _dpi = PerMonitorDpiGuard::enter();
-            if let Ok(raw_hwnd) = win.hwnd() {
-                if !raw_hwnd.0.is_null() {
-                    let hmon = unsafe { MonitorFromWindow(raw_hwnd.0, MONITOR_DEFAULTTONEAREST) };
-                    if !hmon.is_null() {
-                        let mut info = MonitorInfo::default();
-                        let ok = unsafe { GetMonitorInfoW(hmon, &mut info) };
-                        if ok != 0
-                            && info.rc_work.right > info.rc_work.left
-                            && info.rc_work.bottom > info.rc_work.top
-                        {
-                            return ScreenRect {
-                                left: info.rc_work.left,
-                                top: info.rc_work.top,
-                                right: info.rc_work.right,
-                                bottom: info.rc_work.bottom,
-                            };
-                        }
-                    }
-                }
-            }
-        }
-        primary_work_area()
+        let _dpi = PerMonitorDpiGuard::enter();
+        window
+            .and_then(|win| win.hwnd().ok())
+            .filter(|hwnd| !hwnd.0.is_null())
+            .and_then(|hwnd| monitor_work_area(unsafe {
+                MonitorFromWindow(hwnd.0, MONITOR_DEFAULTTONEAREST)
+            }))
+            .unwrap_or_else(primary_work_area)
     }
 
     pub(super) fn configure_overlay_window(window: &WebviewWindow, log_prefix: &str, anti_capture: bool) {
@@ -882,6 +932,12 @@ mod win32_overlay {
     }
 
     pub(super) fn probe_game_window() -> Option<GameWindowAnchor> {
+        None
+    }
+
+    pub(super) fn right_dock_bounds(
+        _game: &GameWindowAnchor, _client: ScreenRect,
+    ) -> Option<(ScreenRect, ScreenRect)> {
         None
     }
 
@@ -1009,12 +1065,23 @@ impl Measurement {
         header: Option<f64>,
         ratio: Option<f64>,
     ) -> Self {
+        Self::read_at(window, resolve_overlay_anchor(window), width, height, header, ratio)
+    }
+
+    fn read_at(
+        window: Option<&WebviewWindow>,
+        anchor: OverlayAnchor,
+        width: f64,
+        height: f64,
+        header: Option<f64>,
+        ratio: Option<f64>,
+    ) -> Self {
         Self {
             scale: window
                 .and_then(|w| w.scale_factor().ok())
                 .map(sanitize_scale)
                 .unwrap_or(1.0),
-            anchor: resolve_overlay_anchor(window).rect(),
+            anchor: anchor.rect(),
             width,
             height,
             header,

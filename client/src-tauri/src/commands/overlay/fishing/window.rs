@@ -1,7 +1,7 @@
 //! Execute the state machine’s decisions on Tauri windows and acknowledge completed effects.
 use super::super::{
     build_size_result, log_geometry_debug, mouse_guard_armed, resolve_overlay_anchor,
-    sanitize_scale,
+    resolve_positioned_anchor, sanitize_scale,
     win32_overlay::{configure_overlay_window, focus_game_window, hide_window, show_no_activate},
     window_origin_px,
     HitArea::Header,
@@ -10,7 +10,7 @@ use super::super::{
 use super::{
     model::{
         begin_drag, cancel_drag, claim_coordinator, create_failed, created, destroyed, finish_drag,
-        may_focus_game, measure, shutdown, snapshot, sync,
+        may_focus_game, measure, outside_right, shutdown, snapshot, sync,
         Effect::{Create, Destroy, Hide, Idle, Place},
         Plan, Poll, DEFAULT_HEIGHT_LOGICAL, DEFAULT_WIDTH_LOGICAL,
     },
@@ -100,9 +100,11 @@ fn apply_plan(plan: Plan<'_>, window: &WebviewWindow, applied_capture: &mut Opti
             resize,
             position,
         } => {
-            if show || *applied_capture != Some(anti_capture) {
-                configure_overlay_window(window, "fishing_overlay", anti_capture);
-                *applied_capture = Some(anti_capture);
+            // Restore protection before moving in, release it only after moving out.
+            let update_capture = show || *applied_capture != Some(anti_capture);
+            if update_capture && anti_capture {
+                configure_overlay_window(window, "fishing_overlay", true);
+                *applied_capture = Some(true);
             }
             if let Some((w, h)) = resize {
                 if window
@@ -116,6 +118,10 @@ fn apply_plan(plan: Plan<'_>, window: &WebviewWindow, applied_capture: &mut Opti
                 if window.set_position(PhysicalPosition::new(x, y)).is_err() {
                     return;
                 }
+            }
+            if update_capture && !anti_capture && plan.is_current() {
+                configure_overlay_window(window, "fishing_overlay", false);
+                *applied_capture = Some(false);
             }
             if show && (!plan.is_current() || !show_no_activate(window)) {
                 return;
@@ -152,7 +158,7 @@ fn ensure_coordinator_running(app: &AppHandle) {
                         .map(sanitize_scale)
                         .unwrap_or(1.0);
                     let native_visible = existing.as_ref().and_then(|w| w.is_visible().ok());
-                    let anchor_state = resolve_overlay_anchor(existing.as_ref());
+                    let anchor_state = resolve_positioned_anchor(existing.as_ref(), outside_right());
 
                     let plan = guard.plan(
                         window_exists,
@@ -264,7 +270,8 @@ pub async fn fishing_overlay_set_size(
     pixel_ratio: Option<f64>,
 ) -> Result<OverlaySizeResult, String> {
     let window = app.get_webview_window(OVERLAY_WINDOW_LABEL);
-    let measurement = Measurement::read(window.as_ref(), width, height, header_height, pixel_ratio);
+    let anchor = resolve_positioned_anchor(window.as_ref(), outside_right());
+    let measurement = Measurement::read_at(window.as_ref(), anchor, width, height, header_height, pixel_ratio);
     let scale = measurement.scale;
 
     let (resolved, changed) = measure(measurement);
@@ -285,8 +292,10 @@ pub async fn fishing_overlay_set_size(
 pub async fn fishing_overlay_begin_drag(app: AppHandle) -> Result<(), String> {
     let window = app.get_webview_window(OVERLAY_WINDOW_LABEL);
     let anchor_state = resolve_overlay_anchor(window.as_ref());
-    let started = begin_drag(anchor_state);
-    if started && !mouse_guard_armed() {
+    if !begin_drag(anchor_state) {
+        return Err("Fishing overlay is not draggable in its current position".to_string());
+    }
+    if !mouse_guard_armed() {
         if let Some(window) = window {
             let _ = window.set_ignore_cursor_events(false);
         }

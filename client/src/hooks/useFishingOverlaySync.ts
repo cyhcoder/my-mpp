@@ -5,6 +5,8 @@ import { useShallow } from 'zustand/react/shallow';
 
 import { useAppStore } from '@/stores/appStore';
 import type { TaskRunStatus } from '@/stores/types';
+import { isTaskSelectedForRun } from '@/utils/taskRunFilter';
+import { pondStartupPlan, type PondOverlayRun } from '@/utils/pondOverlay';
 import type { FishingOverlayShowMode } from '@/types/config';
 import type { Instance, ProjectInterface, SelectedTask } from '@/types/interface';
 import { createOverlaySyncQueue, type OverlaySyncQueue } from '@/utils/fishingOverlayProtocol';
@@ -35,46 +37,46 @@ function isFishingTask(
  * 不把「常驻辅助 → 自动提竿」算作钓鱼挂机：常驻辅助开关在退出钓鱼甚至关闭游戏后仍保持开启，
  * 若计入会导致「仅钓鱼挂机时显示」无法自动隐藏、且悬浮窗抬头一直停在「挂机中」。
  */
-export function isFishingOverlayActive(params: {
-  instances: ReadonlyArray<Pick<Instance, 'id' | 'isRunning' | 'selectedTasks'>>;
+interface OverlayTaskState {
+  instances: ReadonlyArray<Pick<Instance, 'id' | 'isRunning' | 'selectedTasks' | 'activeRunStartedAt'>>;
   instanceTaskRunStatus?: Readonly<Record<string, Readonly<Record<string, TaskRunStatus>> | undefined>>;
   projectInterface: Pick<ProjectInterface, 'task'> | null | undefined;
-}): boolean {
-  const { instances, instanceTaskRunStatus, projectInterface } = params;
+  maaTaskIdMapping?: Record<string, Record<number, string>>;
+}
 
-  const taskEntriesByName = new Map<string, string>();
-  for (const def of projectInterface?.task ?? []) {
-    taskEntriesByName.set(def.name, def.entry);
-  }
-
+export function getFishingOverlayTask(params: OverlayTaskState) {
+  const { instances, instanceTaskRunStatus, projectInterface, maaTaskIdMapping } = params;
+  if (!instances.some((inst) => inst.isRunning)) return null;
+  const entries = new Map(projectInterface?.task?.map((def) => [def.name, def.entry]));
+  let pending = null;
   for (const inst of instances) {
     if (!inst.isRunning) continue;
-
     const statuses = instanceTaskRunStatus?.[inst.id];
-    if (statuses && Object.keys(statuses).length > 0) {
-      const runningTasks = inst.selectedTasks.filter((task) => statuses[task.id] === 'running');
-      if (runningTasks.length > 0) {
-        if (runningTasks.some((task) => isFishingTask(task, taskEntriesByName))) {
-          return true;
-        }
-        continue;
-      }
+    const running = inst.selectedTasks.filter((task) => statuses?.[task.id] === 'running');
+    const task = running.length
+      ? running.find((task) => isFishingTask(task, entries))
+      : statuses && Object.keys(statuses).length
+        ? inst.selectedTasks.find((task) => statuses[task.id] === 'pending')
+        : inst.selectedTasks.find(isTaskSelectedForRun);
+    if (!task || !isFishingTask(task, entries)) continue;
 
-      const nextPendingTask = inst.selectedTasks.find((task) => statuses[task.id] === 'pending');
-      if (nextPendingTask && isFishingTask(nextPendingTask, taskEntriesByName)) {
-        return true;
-      }
-      continue;
-    }
-
-    // 首次点击开始后后端状态尚未回推前，以队列首个启用任务为准
-    const firstEnabledTask = inst.selectedTasks.find((task) => task.enabled);
-    if (firstEnabledTask && isFishingTask(firstEnabledTask, taskEntriesByName)) {
-      return true;
-    }
+    const mapping = maaTaskIdMapping?.[inst.id] ?? {};
+    const ids = Object.entries(mapping).filter(([, id]) => id === task.id);
+    const taskId = ids.length === 1 ? Number(ids[0][0]) : null;
+    const candidate = {
+      instanceId: inst.id,
+      pond: entries.get(task.taskName) === 'MaaPetit_InlandLakeFishing' || task.taskName === 'fishing_inland_lake',
+      taskId: taskId && Number.isSafeInteger(taskId) && taskId > 0 ? taskId : null,
+      startedAt: inst.activeRunStartedAt ?? null,
+    };
+    if (running.length) return candidate;
+    pending ??= candidate;
   }
+  return pending;
+}
 
-  return false;
+export function isFishingOverlayActive(params: OverlayTaskState): boolean {
+  return getFishingOverlayTask(params) !== null;
 }
 
 export function shouldShowFishingOverlay(
@@ -98,6 +100,7 @@ interface FishingOverlaySyncPayload {
   opacity: number;
   headerHeight: number;
   fishingActive: boolean;
+  pondRun: PondOverlayRun | null;
   preview: boolean;
   previewResetNonce: number;
   language: string;
@@ -131,16 +134,24 @@ export function useFishingOverlaySync(ready: boolean) {
   const isWindowsTauri = isTauri() && ready && isWindowsOS(backendOS);
   const trackActive = isWindowsTauri && fishingOverlay.enabled;
 
-  const activeTaskState = useAppStore(
-    useShallow((state) =>
-      trackActive
-        ? {
-            instances: state.instances,
-            instanceTaskRunStatus: state.instanceTaskRunStatus,
-            projectInterface: state.projectInterface,
-          }
-        : null,
-    ),
+  const activeTaskState = useAppStore(useShallow((state) => trackActive ? {
+    instances: state.instances,
+    instanceTaskRunStatus: state.instanceTaskRunStatus,
+    projectInterface: state.projectInterface,
+    maaTaskIdMapping: state.maaTaskIdMapping,
+  } : null));
+  const task = useMemo(() => activeTaskState && getFishingOverlayTask(activeTaskState), [activeTaskState]);
+  const fishingActive = task !== null;
+  const pond = task?.pond ?? false;
+  const taskId = task?.taskId ?? null;
+  const startedAt = task?.startedAt ?? null;
+  // Subscribe to the plan only: new log lines must not re-render the main window.
+  const startupPlan = useAppStore((state) => task?.pond
+    ? pondStartupPlan(state.instanceLogs[task.instanceId], taskId, startedAt)
+    : null);
+  const pondRun = useMemo(
+    () => pond ? { taskId, startedAt, startupPlan } : null,
+    [pond, taskId, startedAt, startupPlan],
   );
 
   const hasActivatedRef = useRef(false);
@@ -165,15 +176,6 @@ export function useFishingOverlaySync(ready: boolean) {
     };
   }, []);
 
-  const fishingActive = useMemo(() => {
-    if (!trackActive || !activeTaskState) return false;
-    return isFishingOverlayActive({
-      instances: activeTaskState.instances,
-      instanceTaskRunStatus: activeTaskState.instanceTaskRunStatus,
-      projectInterface: activeTaskState.projectInterface,
-    });
-  }, [trackActive, activeTaskState]);
-
   // 监听悬浮窗内的交互回写（仅在 Windows 桌面端且悬浮窗开启时挂载，关闭时零订阅开销）
   useEffect(() => {
     if (!trackActive) return;
@@ -183,7 +185,7 @@ export function useFishingOverlaySync(ready: boolean) {
     void listen<{ position?: string; customX?: number; customY?: number }>(
       'fishing-overlay-position-changed',
       (event) => {
-        if (disposed || !event.payload) return;
+        if (disposed || !event.payload || useAppStore.getState().fishingOverlay.position === 'outside-right') return;
         const { customX, customY } = event.payload;
         if (typeof customX === 'number' && typeof customY === 'number') {
           setFishingOverlay({
@@ -234,7 +236,8 @@ export function useFishingOverlaySync(ready: boolean) {
     );
 
     syncQueueRef.current?.enqueue({
-      enabled: fishingOverlay.enabled,
+      // 仅挂机模式结束后释放 WebView 和窗口跟踪线程，游戏最小化仍由原生端暂时隐藏。
+      enabled: visible,
       visible,
       position: fishingOverlay.position,
       customX: fishingOverlay.customX ?? null,
@@ -245,6 +248,7 @@ export function useFishingOverlaySync(ready: boolean) {
       opacity: fishingOverlay.opacity / 100,
       headerHeight: 36,
       fishingActive,
+      pondRun,
       preview,
       previewResetNonce: fishingOverlayPreviewResetNonce,
       language,
@@ -257,6 +261,7 @@ export function useFishingOverlaySync(ready: boolean) {
     fishingOverlayPreview,
     fishingOverlayPreviewResetNonce,
     fishingActive,
+    pondRun,
     language,
   ]);
 }

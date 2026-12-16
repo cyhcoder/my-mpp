@@ -4246,6 +4246,7 @@ def run_inland_lake_fishing(
     ) -> tuple[InlandSegResult | None, list[FishShadow]]:
         # Share a fingerprint only inside this synchronous scan. A later capture can mutate img.
         nonlocal inference
+        started = wall_time.perf_counter() if refine else None
         seg, prediction = inference.scan(img, lambda frame: _segment_frame(frame, refine=refine, crc=crc))
         if inland_seg is None and performance.inference is not None:
             inference.close()
@@ -4253,9 +4254,18 @@ def run_inland_lake_fishing(
             performance.inference = None
         if prediction is not None and diagnostics is not None:
             diagnostics["parallel_scans"] += 1
-        return seg, _detect_fish_with_water(
+        hits = _detect_fish_with_water(
             img, _water_mask(seg), prediction=prediction, tracked=tracked, for_escape=for_escape,
         )
+        # Publish only with the next normal ledger write. A parallel plan may have run inline.
+        if started is not None and fish_detector_fn is None and not water_retry_pending:
+            tracker.meta.update(
+                pond_scan_ms=round((wall_time.perf_counter() - started) * 1000, 1),
+                pond_fish_device=getattr(cpu_detector or fish_ai, "device", "none"),
+                pond_water_device=getattr(inland_seg, "device", "none"),
+                pond_parallel=prediction is not None,
+            )
+        return seg, hits
 
     def _scan_bank(img: Frame, expected: FishShadow) -> tuple[LineContour2DPlan, list[FishShadow]]:
         # The first frame after stepping needs both a refined line and the

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { ChevronDown, ChevronUp, Fish, GripHorizontal, Lock, Sparkles, Unlock } from 'lucide-react';
+import { ChevronDown, ChevronUp, Fish, Gauge, GripHorizontal, Lock, Sparkles, Target, Unlock, Zap } from 'lucide-react';
 
 import type { FishingStatsResponse } from '@/components/FishingReportPanel';
 import { useOverlayWindowSync } from '@/hooks/useOverlayWindowSync';
@@ -16,6 +16,7 @@ import {
   type OverlaySpeciesItem,
 } from '@/utils/fishingOverlayStats';
 import { isTauri } from '@/utils/paths';
+import { buildPondMeter, type PondOverlayRun } from '@/utils/pondOverlay';
 
 interface OverlayBackendConfig {
   enabled: boolean;
@@ -28,6 +29,7 @@ interface OverlayBackendConfig {
   opacity: number;
   headerHeight?: number;
   fishingActive: boolean;
+  pondRun?: PondOverlayRun | null;
   preview?: boolean;
   language?: string | null;
   configSeq?: number;
@@ -90,6 +92,60 @@ function SpeciesRow({ item }: { item: OverlaySpeciesItem }) {
           {item.estimatedRevenue !== null ? `≈${formatNumber(item.estimatedRevenue)}` : '—'}
         </span>
       </div>
+    </div>
+  );
+}
+
+function PondMetrics({ meter }: { meter: ReturnType<typeof buildPondMeter> }) {
+  return (
+    <div className="flex items-center gap-3 whitespace-nowrap text-[11px] font-medium tabular-nums text-slate-300">
+      <span className="flex items-center gap-1">
+        本轮 <b className="text-[15px] leading-none text-white">{meter.catches}</b> 条
+      </span>
+      <span className="flex items-center gap-1 text-emerald-300">
+        <Gauge className="h-3.5 w-3.5" aria-label="效率" />
+        <b className="text-[13px]">{meter.perHour}</b> 条/时
+      </span>
+      <span className="flex items-center gap-1 text-sky-200">
+        <Target className="h-3.5 w-3.5" />上鱼率 <b className="text-[13px]">{meter.catchRate}</b>
+      </span>
+    </div>
+  );
+}
+
+function DockMetrics({ catches, perHour, catchRate }: Pick<ReturnType<typeof buildPondMeter>, 'catches' | 'perHour' | 'catchRate'>) {
+  return (
+    <div className="grid grid-cols-3 divide-x divide-white/10 py-3 text-center text-[11px] text-slate-300 tabular-nums">
+      <div>钓获 / 条<b className="block text-[18px] text-white">{catches}</b></div>
+      <div>每小时 / 条<b className="block text-[18px] text-emerald-300">{perHour}</b></div>
+      <div>上鱼率<b className="block text-[18px] text-sky-200">{catchRate}</b></div>
+    </div>
+  );
+}
+
+function PondScan({ scan, preview, docked }: {
+  scan: ReturnType<typeof buildPondMeter>['scan']; preview: boolean; docked: boolean;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 bg-gradient-to-r from-emerald-400/10 to-transparent px-3 py-1.5 text-[11px] text-slate-300 tabular-nums">
+      <Zap className="h-3.5 w-3.5 text-emerald-300" />
+      {scan ? (
+        <>
+          <span>{scan.ms === null ? '启动方案' : '最近扫描'}</span>
+          <div className={docked ? 'order-last flex w-full flex-wrap items-center gap-x-3' : 'contents'}>
+            <span className={docked ? undefined : 'border-l border-white/20 pl-2'}>鱼影 <b className="text-white">{scan.fish}</b></span>
+            <span>{scan.water ? <>水面 <b className="text-white">{scan.water}</b></> : '纯白线'}</span>
+            {scan.water && (
+              <span className={scan.parallel ? 'text-emerald-300' : 'text-slate-200'}>
+                {scan.parallel ? '同帧并行' : '串行'}
+              </span>
+            )}
+          </div>
+          {scan.ms !== null && <b className="ml-auto text-emerald-300">{scan.ms.toFixed(1)} ms</b>}
+        </>
+      ) : (
+        <span>{preview ? '鱼塘任务启动后显示识别设备与扫描耗时' : '等待本轮鱼影与水面识别数据…'}</span>
+      )}
     </div>
   );
 }
@@ -200,6 +256,14 @@ export function FishingOverlayApp() {
     [stats, nowTick],
   );
 
+  const docked = config.position === 'outside-right';
+  const pondPreview = !!config.preview && !config.fishingActive;
+  const meter = useMemo(() => {
+    if (config.fishingActive && config.pondRun) return buildPondMeter(stats, config.pondRun);
+    if (pondPreview) return buildPondMeter(null, { taskId: null, startedAt: null, startupPlan: null });
+    return null;
+  }, [config.fishingActive, config.pondRun, pondPreview, stats]);
+
   // 监听内容自然尺寸、DPI/文本缩放与可用区域变化，同步原生窗口物理尺寸
   const { fitTransformStyle, requestResync } = useOverlayWindowSync({
     rootRef,
@@ -207,7 +271,7 @@ export function FishingOverlayApp() {
     sizeCommand: 'fishing_overlay_set_size',
     layoutEvent: 'fishing-overlay-layout',
     fallbackHeaderHeight: 36,
-    layoutKey: `${config.collapsed ? 'c' : 'e'}:${vm.speciesCount}:${vm.hourlySlots.length}`,
+    layoutKey: `${config.collapsed ? 'c' : 'e'}:${docked}:${!!meter}:${vm.speciesCount}:${vm.hourlySlots.length}`,
   });
 
   const toggleCollapsed = useCallback(() => {
@@ -253,12 +317,15 @@ export function FishingOverlayApp() {
           void (async () => {
             try {
               await invoke('fishing_overlay_begin_drag');
-              await getCurrentWindow().startDragging();
+              try {
+                await getCurrentWindow().startDragging();
+              } finally {
+                await invoke('fishing_overlay_finish_drag').catch(() => {});
+              }
             } catch {
               // 忽略取消拖动异常
             } finally {
               draggingRef.current = false;
-              await invoke('fishing_overlay_finish_drag').catch(() => {});
               requestResync({ resetCalibration: false });
             }
           })();
@@ -288,6 +355,7 @@ export function FishingOverlayApp() {
   const bgAlpha = Math.max(0.45, Math.min(0.95, config.opacity > 1 ? config.opacity / 100 : config.opacity));
   // 以主窗口实时下发的挂机态为准，避免旧账本异常退出残留的 status="running" 让抬头一直卡在「挂机中」
   const isLive = config.fishingActive;
+  const compactLive = !docked && meter && config.collapsed && isLive;
 
   // 鱼种双栏（列优先，使左栏自然排布金/紫稀有鱼、右栏排布普通鱼）
   const maxShownSpecies = 16;
@@ -310,24 +378,32 @@ export function FishingOverlayApp() {
       ref={rootRef}
       style={{
         backgroundColor: `rgba(14, 24, 34, ${bgAlpha.toFixed(2)})`,
-        width: config.collapsed ? '420px' : '548px',
+        width: docked ? '296px' : config.collapsed ? (meter ? 'max-content' : '420px') : '548px',
+        minWidth: !docked && meter && config.collapsed ? '464px' : undefined,
         ...fitTransformStyle,
       }}
-      className="select-none rounded-xl border border-sky-200/20 text-slate-100 shadow-2xl backdrop-blur-md"
+      className="select-none overflow-hidden rounded-xl border border-sky-200/20 text-slate-100 shadow-2xl backdrop-blur-md"
     >
       {/* 顶部抬头栏：单击展开/收起，按住拖动位置 */}
       <div
         ref={headerRef}
-        onPointerDown={handleHeaderPointerDown}
-        title="单击抬头展开/收起，按住拖动位置"
-        className="flex items-center justify-between gap-2 px-3 py-2 cursor-grab active:cursor-grabbing border-b border-white/10"
+        onPointerDown={docked ? undefined : handleHeaderPointerDown}
+        onClick={docked ? (event) => {
+          if (!(event.target as Element).closest('[data-no-drag]')) toggleCollapsed();
+        } : undefined}
+        title={docked ? '单击抬头展开/收起，已固定在游戏窗外右侧' : '单击抬头展开/收起，按住拖动位置'}
+        className={`flex items-center justify-between gap-2 px-3 py-2 border-b border-white/10 ${
+          docked ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'
+        }`}
       >
         <div className="flex items-center gap-2 min-w-0">
           <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-emerald-400/15 text-emerald-300">
             <Fish className="h-3.5 w-3.5" />
           </div>
-          <span className="text-[12px] font-bold tracking-wide text-white shrink-0">钓鱼日报</span>
-          {config.collapsed ? (
+          <span className="text-[12px] font-bold tracking-wide text-white shrink-0">
+            {meter ? (docked ? '鱼塘 · 本轮' : '鱼塘') : '钓鱼日报'}
+          </span>
+          {docked ? null : meter ? <PondMetrics meter={meter} /> : config.collapsed ? (
             <div className="flex items-center gap-1.5 text-[11px] tabular-nums text-slate-200 truncate">
               <span className="font-bold text-white">{vm.totalCatches}条</span>
               {vm.primaryModeCph > 0 && (
@@ -353,7 +429,10 @@ export function FishingOverlayApp() {
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          <span className="inline-flex items-center gap-1 rounded-full bg-white/8 px-2 py-0.5 text-[10px] font-medium text-slate-200">
+          <span className={compactLive
+            ? 'inline-flex p-1'
+            : 'inline-flex items-center gap-1 rounded-full bg-white/8 px-2 py-0.5 text-[10px] font-medium text-slate-200'
+          }>
             <span
               className={`h-1.5 w-1.5 rounded-full ${
                 isLive
@@ -363,7 +442,9 @@ export function FishingOverlayApp() {
                     : 'bg-slate-400'
               }`}
             />
-            {isLive ? '挂机中' : config.preview ? '预览中' : '已连接'}
+            <span className={compactLive ? 'sr-only' : undefined}>
+              {isLive ? '挂机中' : config.preview ? '预览中' : '已连接'}
+            </span>
           </span>
 
           <button
@@ -402,15 +483,29 @@ export function FishingOverlayApp() {
             )}
           </button>
 
-          <GripHorizontal className="h-3.5 w-3.5 text-slate-400/70" />
+          {!docked && <GripHorizontal className="h-3.5 w-3.5 text-slate-400/70" />}
         </div>
       </div>
+
+      {docked && (meter || config.collapsed) && (
+        <DockMetrics
+          catches={meter?.catches ?? vm.totalCatches}
+          perHour={meter?.perHour ?? (vm.primaryModeCph > 0 ? formatOneDecimal(vm.primaryModeCph) : '—')}
+          catchRate={meter?.catchRate ?? (vm.totalCasts > 0 ? formatOneDecimal(vm.catchRatePct) + '%' : '—')}
+        />
+      )}
+      {meter && <PondScan scan={meter.scan} preview={pondPreview} docked={docked} />}
 
       {/* 展开详情区 */}
       {!config.collapsed && (
         <div className="px-3.5 py-2.5 space-y-2.5">
+          {meter && (
+            <div className="flex items-center gap-2 text-[11px] text-slate-300">
+              <b className="text-white">钓鱼日报</b>{vm.dateBadge}
+            </div>
+          )}
           {/* 核心 5 项 KPI */}
-          <div className="grid grid-cols-5 gap-2 items-end">
+          <div className={docked ? 'grid grid-cols-3 gap-2 items-end' : 'grid grid-cols-5 gap-2 items-end'}>
             <div>
               <div className="text-[10px] text-slate-400">实际总上鱼</div>
               <div className="text-[24px] font-bold leading-none text-white tabular-nums mt-0.5">
@@ -564,7 +659,7 @@ export function FishingOverlayApp() {
                 )}
               </div>
             </div>
-            <div className="flex items-center gap-3 mt-1 text-[11px] tabular-nums pl-11">
+            <div className={docked ? 'flex flex-wrap gap-2 mt-1 text-[11px] tabular-nums' : 'flex items-center gap-3 mt-1 text-[11px] tabular-nums pl-11'}>
               <span>
                 金 <strong className="text-amber-300">{vm.rarityCounts.gold}</strong> 条
               </span>
@@ -592,7 +687,7 @@ export function FishingOverlayApp() {
             </div>
 
             {visibleSpecies.length > 0 ? (
-              <div className="grid grid-cols-2 gap-x-4">
+              <div className={docked ? undefined : 'grid grid-cols-2 gap-x-4'}>
                 <div>
                   {leftSpecies.map((item) => (
                     <SpeciesRow key={item.name} item={item} />
