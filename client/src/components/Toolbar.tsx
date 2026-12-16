@@ -1459,13 +1459,12 @@ export function Toolbar({
 
         return 'started';
       } catch (err) {
-        log.error(`实例 ${targetInstance.name}: 任务启动异常:`, err);
-
         const errMsg = err instanceof Error ? err.message : String(err);
         const cancelled =
           errMsg === PRE_ACTION_CANCELLED_ERROR || errMsg.includes(PRE_ACTION_CANCELLED_ERROR);
         if (cancelled && preparation !== 'submitted') preparation = 'preparationCancelled';
         if (!cancelled) {
+          log.error(`实例 ${targetInstance.name}: 任务启动异常:`, err);
           const localizedErrMsg = errMsg
             .replace(
               ' [[hint:spawn_file_not_found]]',

@@ -20,6 +20,10 @@ impl StopSignal {
         let _ = self.0.set(reason);
     }
 
+    pub(crate) fn same_run(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn reason(&self) -> Option<StopReason> {
         self.0.get().copied()
     }
@@ -42,6 +46,8 @@ mod stop_tests {
         let observer = first.clone();
         first.set(crate::StopReason::User);
         let second = StopSignal::default();
+        assert!(observer.same_run(&first));
+        assert!(!observer.same_run(&second));
         assert!(!second.requested());
         first.set(crate::StopReason::User);
         assert!(observer.requested());

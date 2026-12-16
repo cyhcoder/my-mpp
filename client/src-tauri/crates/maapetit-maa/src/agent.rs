@@ -25,29 +25,58 @@ impl Process {
         self.0.try_wait()
     }
 
-    /// Native connect blocks. Keep a cancellation path to the child before it can
-    /// be published in the instance, without calling SDK methods concurrently.
-    pub(crate) fn handshake<T>(
-        &mut self,
+    /// The SDK cannot cancel connect(). The caller retains the child; the worker
+    /// exclusively owns the client (including its bound resource) until FFI returns.
+    pub(crate) fn handshake<T: Send + 'static>(
+        self,
+        runs: &tokio_util::task::TaskTracker,
         stop: &crate::StopSignal,
-        connect: impl FnOnce() -> T,
-    ) -> T {
-        thread::scope(|scope| {
-            let (done, receiver) = std::sync::mpsc::channel::<()>();
-            scope.spawn(move || {
-                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                    receiver.recv_timeout(Duration::from_millis(100))
-                {
-                    if stop.requested() {
-                        let _ = self.0.kill();
-                        break;
-                    }
+        connect: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<(Self, T), String> {
+        use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+
+        if stop.requested() || runs.is_closed() {
+            return Err("MXU_PRE_ACTION_CANCELLED".into());
+        }
+
+        // Reservation admits one run and launches its agents sequentially.
+        // Allow three cancelled calls to drain alongside the next connection,
+        // without retaining unlimited native clients and loaded resources.
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let slot = SLOTS.try_acquire().map_err(|_| {
+            "Previous Agent connections are still shutting down; please retry shortly".to_owned()
+        })?;
+        let pending = runs.token();
+        let (send, receive) = sync_channel(0);
+        let signal = stop.clone();
+        thread::Builder::new()
+            .name("maa-agent-connect".into())
+            .spawn(move || {
+                let _pending = pending;
+                if signal.requested() {
+                    drop(connect);
+                    return;
                 }
-            });
-            let result = connect();
-            drop(done);
-            result
-        })
+                // No receiver after cancellation: drop any late result here,
+                // before releasing the shutdown token or the admission slot.
+                let _ = send.send((connect(), slot));
+            })
+            .map_err(|e| e.to_string())?;
+
+        loop {
+            let result = receive.recv_timeout(Duration::from_millis(40));
+            if stop.requested() || runs.is_closed() {
+                // Dropping self kills and reaps the child before the next run.
+                return Err("MXU_PRE_ACTION_CANCELLED".into());
+            }
+            match result {
+                Ok((value, _slot)) => return Ok((self, value)),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("Agent connection worker exited unexpectedly".into());
+                }
+            }
+        }
     }
 }
 

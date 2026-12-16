@@ -489,7 +489,10 @@ fn write_runtime_probe_log(agent_index: usize, exec_path: &Path, cwd: &str, deta
 ///
 /// 依赖 DLL 缺失时 `CreateProcess` 仍会成功返回，但子进程随即以加载器错误退出（常见 `0xC0000135`），
 /// stdout / stderr 都是空的；若继续 `AgentClient::connect`，只会无限等待且日志里一个字都没有。
-fn probe_agent_runtime(exec_path: &Path, cwd: &str) -> Result<(), String> {
+fn probe_agent_runtime(exec_path: &Path, cwd: &str, cancelled: impl Fn() -> bool) -> Result<(), String> {
+    if cancelled() {
+        return Err("MXU_PRE_ACTION_CANCELLED".into());
+    }
     #[cfg(windows)]
     let mut probe = {
         use std::os::windows::process::CommandExt;
@@ -511,54 +514,44 @@ fn probe_agent_runtime(exec_path: &Path, cwd: &str) -> Result<(), String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = probe
+    let child = probe
         .spawn()
         .map_err(|err| format!("无法执行 {}：{}", exec_path.display(), err))?;
+    wait_for_runtime_probe(child, cancelled)
+}
 
-    // 先并发排空两条管道：如果等子进程结束再读取，损坏环境在初始化 site 时向 stderr
-    // 刷出大量警告/堆栈会写满管道缓冲区，让子进程卡在写入上，最终被误判为「被安全软件拦截」。
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
+fn wait_for_runtime_probe(
+    child: std::process::Child,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), String> {
+    // Drain both pipes concurrently so verbose interpreter errors cannot block startup.
+    let (mut process, stdout_pipe, stderr_pipe) = Process::attach(child);
     let stdout_reader = thread::spawn(move || read_probe_pipe(stdout_pipe));
     let stderr_reader = thread::spawn(move || read_probe_pipe(stderr_pipe));
-
     let started = Instant::now();
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if started.elapsed() >= AGENT_RUNTIME_PROBE_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_reader.join();
-                    let _ = stderr_reader.join();
-                    let timeout_msg = if cfg!(windows) {
-                        format!(
-                            "内置 Python 自检超时（{} 秒无响应），可能被安全软件拦截",
-                            AGENT_RUNTIME_PROBE_TIMEOUT.as_secs()
-                        )
-                    } else {
-                        format!(
-                            "Python 解释器自检超时（{} 秒无响应）",
-                            AGENT_RUNTIME_PROBE_TIMEOUT.as_secs()
-                        )
-                    };
-                    return Err(timeout_msg);
-                }
-                thread::sleep(Duration::from_millis(10));
+        if cancelled() {
+            break Err("MXU_PRE_ACTION_CANCELLED".to_owned());
+        }
+        match process.status() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if started.elapsed() >= AGENT_RUNTIME_PROBE_TIMEOUT => {
+                let seconds = AGENT_RUNTIME_PROBE_TIMEOUT.as_secs();
+                break Err(if cfg!(windows) {
+                    format!("内置 Python 自检超时（{seconds} 秒无响应），可能被安全软件拦截")
+                } else {
+                    format!("Python 解释器自检超时（{seconds} 秒无响应）")
+                });
             }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
-                return Err(format!("Python 解释器自检失败：{}", err));
-            }
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(err) => break Err(format!("Python 解释器自检失败：{err}")),
         }
     };
-
+    // On cancellation, kill and reap the probe before waiting for pipe EOF.
+    drop(process);
     let stdout = stdout_reader.join().unwrap_or_default();
     let stderr = stderr_reader.join().unwrap_or_default();
+    let status = status?;
     classify_runtime_probe(status.code(), status.success(), &stdout, &stderr)
 }
 
@@ -665,6 +658,7 @@ struct AgentLaunch {
     agent: AgentConfig,
     agent_index: usize,
     stop: crate::StopSignal,
+    runs: tokio_util::task::TaskTracker,
     instance_id: String,
     cwd: String,
     tcp_compat_mode: bool,
@@ -683,6 +677,7 @@ async fn start_single_agent(
         agent,
         agent_index,
         stop,
+        runs,
         instance_id,
         cwd,
         tcp_compat_mode,
@@ -746,7 +741,12 @@ async fn start_single_agent(
         // 内置 Python 缺依赖 DLL 时，CreateProcess 会“成功”但子进程立刻退出且零输出，
         // 后续 socket 握手只能无限等待。这里先探活一次，把「不可用」变成可读错误。
         if is_python_executable(&exec_path) {
-            if let Err(detail) = probe_agent_runtime(&exec_path, &cwd) {
+            let cancelled = || stop.requested() || runs.is_closed();
+            let result = probe_agent_runtime(&exec_path, &cwd, cancelled);
+            if cancelled() {
+                return Err("MXU_PRE_ACTION_CANCELLED".into());
+            }
+            if let Err(detail) = result {
                 write_runtime_probe_log(agent_index, &exec_path, &cwd, &detail);
                 let guidance = if cfg!(windows) {
                     "请重新解压完整安装包（不要用增量包覆盖），并确认安全软件没有隔离 python 目录。"
@@ -839,7 +839,7 @@ async fn start_single_agent(
         #[cfg(windows)]
         agent_job::assign_child(&child);
         let pid = child.id();
-        let (mut process, stdout, stderr) = Process::attach(child);
+        let (process, stdout, stderr) = Process::attach(child);
 
         // agent 日志文件路径（延迟创建：仅在有实际输出时才打开文件）
         let log_filename = format!("mxu-agent-{}-{}.log", agent_index, pid);
@@ -959,11 +959,10 @@ async fn start_single_agent(
             agent_index, connect_timeout
         );
 
-        if stop.requested() {
-            return Err("MXU_PRE_ACTION_CANCELLED".into());
-        }
-        let connected = process.handshake(&stop, || client.connect());
-        if let Err(e) = connected {
+        let (mut process, connected) = process.handshake(&runs, &stop, move || {
+            client.connect().map(|()| client)
+        })?;
+        let client = connected.map_err(|e| {
             let exit_hint = match process.status() {
                 Ok(Some(status)) => match status.code() {
                     Some(code) => format!(
@@ -994,8 +993,8 @@ async fn start_single_agent(
                     e, connect_timeout, exit_hint, tail
                 ),
             );
-            return Err(format!("{}{}", e, exit_hint));
-        }
+            format!("{}{}", e, exit_hint)
+        })?;
 
         info!("[agent#{}] Connected successfully!", agent_index);
         append_agent_log(
@@ -1180,6 +1179,7 @@ pub(super) async fn start_tasks(
             agent,
             agent_index,
             stop: stop.clone(),
+            runs: maa_state.runs.clone(),
             instance_id: instance_id.clone(),
             cwd: cwd.clone(),
             tcp_compat_mode,
@@ -1187,8 +1187,25 @@ pub(super) async fn start_tasks(
             controller: controller.clone(),
             tasker: tasker.clone(),
             pi_envs: Arc::clone(&pi_envs),
-        }).await.map_err(|error| format!("Agent start failed: {error}"))?;
-        agents.push(started);
+        }).await;
+        if stop.requested() || maa_state.runs.is_closed() {
+            // A late connect/destroy may still register/unregister custom actions.
+            // Retire this resource and its tasker while we own the reservation;
+            // a new run must load a distinct resource, not just clone the handle.
+            let retired = {
+                let mut instances = maa_state.instances.lock().map_err(|e| e.to_string())?;
+                instances
+                    .get_mut(&instance_id)
+                    .filter(|instance| instance.stop.same_run(&stop))
+                    .map(|instance| {
+                        instance.bundles.clear();
+                        (instance.tasker.take(), instance.resource.take())
+                    })
+            };
+            drop(retired);
+            return Err("MXU_PRE_ACTION_CANCELLED".into());
+        }
+        agents.push(started.map_err(|error| format!("Agent start failed: {error}"))?);
     }
 
     let names = reset_state.then(|| tasks.iter()
@@ -1355,8 +1372,7 @@ mod agent_job_tests {
 mod agent_runtime_tests {
     use super::*;
 
-    #[test]
-    fn cancellation_reaches_the_child_during_native_connect() {
+    fn waiting_command() -> Command {
         #[cfg(windows)]
         let mut command = {
             use std::os::windows::process::CommandExt;
@@ -1366,18 +1382,95 @@ mod agent_runtime_tests {
         };
         #[cfg(not(windows))]
         let mut command = Command::new("cat");
-        let child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        let (mut process, stdout, _) = Process::attach(child);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        command
+    }
+
+    fn waiting_child() -> (Process, std::process::ChildStdout) {
+        let child = waiting_command().spawn().unwrap();
+        let (process, stdout, _) = Process::attach(child);
+        (process, stdout.unwrap())
+    }
+
+    #[test]
+    fn cancellation_interrupts_the_runtime_probe() {
+        let child = waiting_command().stderr(Stdio::piped()).spawn().unwrap();
+        let stop = crate::StopSignal::default();
+        let start = Instant::now();
+        let result = wait_for_runtime_probe(child, || {
+            let requested = stop.requested();
+            stop.set(crate::StopReason::User);
+            requested
+        });
+        assert_eq!(result.unwrap_err(), "MXU_PRE_ACTION_CANCELLED");
+        assert!(start.elapsed() < Duration::from_secs(1), "waited for the probe timeout");
+    }
+
+    #[tokio::test]
+    async fn cancellation_reaches_the_child_during_native_connect() {
+        let runs = tokio_util::task::TaskTracker::new();
+        let (process, mut stdout) = waiting_child();
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
-            let eof = std::io::copy(&mut stdout.unwrap(), &mut std::io::sink());
+            let eof = std::io::copy(&mut stdout, &mut std::io::sink());
             let _ = tx.send(eof);
         });
         let stop = crate::StopSignal::default();
-        process.handshake(&stop, || {
-            stop.set(crate::StopReason::User);
-            rx.recv_timeout(Duration::from_secs(3)).expect("child did not close stdout").unwrap();
+        let signal = stop.clone();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let native_owner = Arc::new(());
+        let client = native_owner.clone();
+        let start = Instant::now();
+        let outcome = process.handshake(&runs, &stop, move || {
+            signal.set(crate::StopReason::User);
+            let _ = blocked.recv_timeout(Duration::from_secs(5));
+            client
         });
+        assert_eq!(outcome.err().as_deref(), Some("MXU_PRE_ACTION_CANCELLED"));
+        assert!(start.elapsed() < Duration::from_secs(1), "waited for the SDK");
+        rx.recv_timeout(Duration::from_secs(2)).expect("child did not close stdout").unwrap();
+        assert_eq!(Arc::strong_count(&native_owner), 2);
+        assert!(!runs.is_empty());
+
+        // A new run can connect before the old worker returns a late success.
+        let (next, _output) = waiting_child();
+        let (mut active, value) = next.handshake(&runs, &Default::default(), || 42).unwrap();
+        assert_eq!(value, 42);
+        runs.close();
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), runs.wait()).await.unwrap();
+        assert_eq!(Arc::strong_count(&native_owner), 1);
+        assert!(active.status().unwrap().is_none());
+    }
+
+    #[test]
+    fn shutdown_before_handshake_does_not_enter_the_sdk() {
+        let runs = tokio_util::task::TaskTracker::new();
+        let (process, _output) = waiting_child();
+        let (tx, rx) = std::sync::mpsc::channel();
+        runs.close();
+        let outcome = process.handshake(&runs, &Default::default(), move || tx.send(()));
+        assert_eq!(outcome.err().as_deref(), Some("MXU_PRE_ACTION_CANCELLED"));
+        assert!(rx.recv_timeout(Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn cancellation_wins_a_racing_sdk_error_but_not_a_real_failure() {
+        let runs = tokio_util::task::TaskTracker::new();
+        let (process, _output) = waiting_child();
+        let stop = crate::StopSignal::default();
+        let signal = stop.clone();
+        let outcome = process.handshake(&runs, &stop, move || {
+            signal.set(crate::StopReason::User);
+            Err::<(), _>("connect failed")
+        });
+        assert_eq!(outcome.err().as_deref(), Some("MXU_PRE_ACTION_CANCELLED"));
+
+        let (next, _output) = waiting_child();
+        let (_child, outcome) = next
+            .handshake(&runs, &Default::default(), || Err::<(), _>("connect failed"))
+            .unwrap();
+        assert_eq!(outcome.unwrap_err(), "connect failed");
     }
 
     #[test]
