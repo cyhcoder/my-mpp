@@ -157,7 +157,7 @@ from maapetit.agent.inland_fishing_vision import (
 from maapetit.agent.inland_inference import PondInference
 from maapetit.agent.inland_memory import RouteMemory
 from maapetit.agent.inland_motion import shoreline
-from maapetit.agent.inland_patrol import Decision, PatrolGuide, Phase
+from maapetit.agent.inland_patrol import Decision, PatrolGuide, Phase, is_parallel_lane
 from maapetit.agent.inland_recovery import (
     MAX_CONSECUTIVE_SCHOOL_FAILURES, RECOVERY_SECONDS, Action, Checkpoint, PatrolProgress,
     PondFault, PondFrameChanged, PullDeferred, RodRecovery,
@@ -1119,19 +1119,28 @@ def _plan_pond_line(
         # Apply the pond gap guard to the actual v4 ribbon, not just its neural half.
         visible = detect_route_line(frame)
         fused = cv2.bitwise_or(visible, seg.white_line_mask)
-        return contour(cv2.subtract(fused, seg.water_mask), seg.water_mask, visible=visible)
-
-    # A partial neural ribbon can report a long reach just from the hidden
-    # span under the player. Check that a tile is actually visible ahead.
-    if seg is None:
+        plan = contour(cv2.subtract(fused, seg.water_mask), seg.water_mask, visible=visible)
+        if not plan.found or plan.at_dead_end or plan.reach_px >= 130:
+            return plan
+    elif seg is None:
         plan = contour(detect_route_line(frame), water)
     else:
         plan = contour(ai_mask, water, verify_gap=False) if ai_mask is not None else None
+    # A partial neural ribbon can report a long reach just from the hidden
+    # span under the player. Check that a tile is actually visible ahead.
     near = (plan is not None and plan.found and not plan.at_dead_end and plan.dist_to_line_px <= 90.0
             and (ai_mask is None or abs(plan.bearing_deg) > 30.0
                  or math.dist(plan.seed_xy, plan.preview_xy) >= GRID_STEP_Y))
-    if near and plan is not None and abs(plan.bearing_deg) <= 55:
-        return plan
+
+    def dry_approach(candidate: LineContour2DPlan, water: Frame | None) -> bool:
+        px, py = PLAYER_TILE_CENTER_XY
+        sx, sy = candidate.seed_xy
+        if water is None or water.shape != frame.shape[:2] or py >= water.shape[0] or px >= water.shape[1]:
+            return False
+        samples = math.ceil(math.hypot(sx - px, sy - py)) + 1
+        xs = np.rint(np.linspace(px, sx, samples)).astype(np.intp)
+        ys = np.rint(np.linspace(py, sy, samples)).astype(np.intp)
+        return not np.any(water[ys, xs])
 
     def nearby_route(
         mask: Frame, water: Frame | None, *, soil_verified: bool = False, side: int = preferred_side_sign,
@@ -1146,14 +1155,7 @@ def _plan_pond_line(
             lateral = candidate.preview_xy[0] - sx
             if (gap > 90.0 or candidate.reach_px < DEFAULT_LOOKAHEAD_PX
                     or abs(lateral) < GRID_STEP_X / 2 or (sx - px) * lateral <= 0
-                    or candidate.bearing_deg * lateral <= 0
-                    or water is None or water.shape != mask.shape
-                    or py >= mask.shape[0] or px >= mask.shape[1]):
-                return None
-            samples = math.ceil(gap) + 1
-            xs = np.rint(np.linspace(px, sx, samples)).astype(np.intp)
-            ys = np.rint(np.linspace(py, sy, samples)).astype(np.intp)
-            if np.any(water[ys, xs]):
+                    or candidate.bearing_deg * lateral <= 0 or not dry_approach(candidate, water)):
                 return None
             candidate = replace(candidate, dist_to_line_px=gap)
         if (candidate.found and not candidate.at_dead_end and candidate.rear_px >= 900
@@ -1175,6 +1177,25 @@ def _plan_pond_line(
                 or math.dist(candidate.seed_xy, candidate.preview_xy) < GRID_STEP_Y):
             return None
         return candidate
+
+    if seg is not None and plan is not None and plan.found and not plan.at_dead_end and plan.reach_px < 130:
+        # Check even sub-tile fragments before the general fallback can substitute another road.
+        stripe = extract_soil_sandwich_white_line(frame, water_mask=water)
+        extended = nearby_route(stripe, water, soil_verified=True)
+        if (extended is None or extended.reach_px < DEFAULT_LOOKAHEAD_PX
+                or extended.bearing_deg * preferred_side_sign < 0 or not dry_approach(extended, water)):
+            return plan
+        if (math.dist(plan.seed_xy, extended.seed_xy) <= GRID_STEP_X / 3
+                and abs(extended.bearing_deg - plan.bearing_deg) <= 22):
+            return extended
+        # A rear-only stub beside the boots may conceal a continuing straight under the sprite.
+        if (not preferred_side_sign and plan.preview_xy[1] >= PLAYER_TILE_CENTER_XY[1]
+                and abs(extended.bearing_deg) <= 15 and extended.dist_to_line_px <= 40
+                and extended.preview_xy[1] < PLAYER_TILE_CENTER_XY[1] - GRID_STEP_Y):
+            return extended
+        return plan
+    if near and plan is not None and abs(plan.bearing_deg) <= 55:
+        return plan
 
     # A partial side arm can point backwards even when its seed is close.
     # Resolve conflicting road evidence before committing to a pivot.
@@ -1540,12 +1561,19 @@ class _ContinuousLinePatrol:
                 if frame is None:
                     return (False, "empty_frame", None, light)
                 plan = self._plan_fn(frame)
-        # If starting sideways or at a dead end, rotate within a single bounded sweep.
-        if (not plan.found or plan.at_dead_end or abs(plan.bearing_deg) > 40.0) and align_camera:
+        # Correct a consistent diagonal before walking. A parallel offset instead
+        # needs the stationary bank and road checks in PatrolGuide.observe.
+        diagonal = (self.guide is not None and plan.found and not plan.at_dead_end
+                    and plan.dist_to_line_px <= 65 and plan.reach_px >= DEFAULT_LOOKAHEAD_PX
+                    and 28 <= abs(plan.bearing_deg) <= 40 and plan.mask_px >= 600
+                    and abs(plan.preview_bearing_deg - plan.bearing_deg) <= 6)
+        offset_lane = self.guide is not None and not plan.at_dead_end and is_parallel_lane(plan)
+        needs_sweep = not plan.found or plan.at_dead_end or abs(plan.bearing_deg) > 40
+        if align_camera and not offset_lane and (needs_sweep or diagonal):
             scanned = 0
             self.pivot_lock_sign = (
                 (1 if plan.bearing_deg >= 0.0 else -1)
-                if (plan.found and not plan.at_dead_end and abs(plan.bearing_deg) > 40.0)
+                if plan.found and not plan.at_dead_end
                 else 1
             )
             self._pivot_lock_ticks = 0
@@ -1560,6 +1588,10 @@ class _ContinuousLinePatrol:
                         return (False, "empty_frame", None, light)
                     plan = self._plan_fn(frame)
                     continue
+                if self.guide and not plan.at_dead_end and is_parallel_lane(plan):
+                    break
+                if diagonal and scanned:
+                    break  # One correction only; let the live patrol take over.
                 if plan.found and not plan.at_dead_end and abs(plan.bearing_deg) <= 22.0 and plan.reach_px >= 90.0:
                     break
                 if plan.found and not plan.at_dead_end:
@@ -1684,10 +1716,7 @@ class _ContinuousLinePatrol:
         self.dead_end_ticks = 0
         # A distant ribbon running straight ahead but far to the side is not a bend.
         # Recheck without steering towards it while the original line is obscured.
-        parallel_jump = (
-            (was_straight or self.wait_for_line) and plan.found and plan.dist_to_line_px > 110.0
-            and plan.seed_xy[1] - plan.preview_xy[1] > 3 * abs(plan.preview_xy[0] - plan.seed_xy[0])
-        )
+        parallel_jump = (was_straight or self.wait_for_line) and is_parallel_lane(plan)
         if not plan.found or parallel_jump:
             self.pivot_lock_sign = 0
             self._pivot_lock_ticks = 0
@@ -4461,7 +4490,7 @@ def run_inland_lake_fishing(
         water_rechecked = False
         recheck_since: float | None = None
         fast_recheck_until = 0.0
-        recovery_trace: deque[str] = deque(maxlen=31)
+        recovery_trace: deque[str] = deque(maxlen=33)
         while not runtime.stopped:
             if max_grid_steps > 0 and patrol.grid_steps >= max_grid_steps:
                 completed = True

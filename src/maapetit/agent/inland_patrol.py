@@ -47,6 +47,12 @@ class Decision:
     pulse: str = ""
 
 
+def is_parallel_lane(plan: LineContour2DPlan) -> bool:
+    # Steering to the nearest point on a parallel lane turns a lateral gap into a false bend.
+    return (plan.found and plan.dist_to_line_px > 110
+            and plan.seed_xy[1] - plan.preview_xy[1] > 3 * abs(plan.preview_xy[0] - plan.seed_xy[0]))
+
+
 class PatrolGuide:
     """One decision per guarded frame. Never start another task or nested retry."""
 
@@ -217,11 +223,14 @@ class PatrolGuide:
             self.strategy = strategy
             self._strategy_since = now
 
-    def expired(self, now: float) -> bool:
+    def expired(self, now: float, *, finishing_trial: bool = False) -> bool:
+        limit = 18 if self.reason in ("parallel", "spin") else 30
+        if finishing_trial and self.reason == "return":
+            limit += 2  # Only finish an existing two-step trial, never restart a scan.
         return self.started is not None and (
             now - self.started >= 30 or self.streak > 3
             or (len(self.events) == 8 and now - self.events[0] < 60)
-            or self.ticks >= (18 if self.reason in ("parallel", "spin") else 30)
+            or self.ticks >= limit
             or self.yaw_cost > _SEARCH_YAW_LIMIT + _CORNER_YAW_STEP
         )
 
@@ -232,10 +241,7 @@ class PatrolGuide:
         last = self.recent(now)
         obs = Observation(now, plan.bearing_deg, plan.preview_bearing_deg, plan.dist_to_line_px,
                           plan.reach_px, bank, plan.rear_px)
-        parallel = (
-            plan.found and plan.dist_to_line_px > 110
-            and plan.seed_xy[1] - plan.preview_xy[1] > 3 * abs(plan.preview_xy[0] - plan.seed_xy[0])
-        )
+        parallel = is_parallel_lane(plan)
         if not self.searching:
             if self.approach:
                 origin = self.checkpoint
@@ -328,15 +334,22 @@ class PatrolGuide:
         return (0 < obs.time - then <= 2.0 and old_dx * obs.bank.side > 0 and 0 < dx * obs.bank.side <= 90
                 and progress >= 12 and bank_progress >= 12 and abs(progress - bank_progress) <= 12)
 
+    def _continues_bend(self, prev: Observation, obs: Observation, walking: bool) -> bool:
+        # On the last walking check a short approach can open onto the long arm of a bend.
+        return (
+            self.reason == "return" and self.trial == 2 and walking and 0 < obs.time - prev.time <= 0.6
+            and 130 <= prev.reach < 200 and obs.reach >= 2 * prev.reach
+            and max(prev.offset, obs.offset) <= 65 and abs(obs.offset - prev.offset) <= 20
+            and 0 < abs(prev.bearing) < 25 and abs(obs.bearing) > abs(prev.bearing)
+            and abs(obs.bearing - prev.bearing) <= 30 and prev.bearing * obs.bearing > 0
+            and obs.preview * obs.bearing > 0 and prev.preview * prev.bearing > 0
+            and not (obs.bank and prev.bank and obs.bank.side != prev.bank.side)
+        )
+
     def _recover(
         self, plan: LineContour2DPlan, obs: Observation, parallel: bool, *, walking: bool, road_connected: bool,
     ) -> Decision:
         assert self.started is not None
-        if self.expired(obs.time):
-            self._record(obs.time, False)
-            self.phase = Phase.FAILED
-            return Decision(hold=True)
-        self.ticks += 1
         bank, reference = obs.bank, self.reference
         same_side = not (bank and reference and bank.side != reference.side)
         # Only a repeated lateral arm authorizes a real pivot.  A single stub
@@ -345,6 +358,48 @@ class PatrolGuide:
         if self.reason == "return" and self.turn_sign and obs.time >= self._return_turn_until:
             self.turn_sign = 0
             self.arm_bearing = 0.0
+        usable = (
+            plan.found and not plan.at_dead_end and not parallel
+            and (obs.offset <= 95 or self._probe_progress(plan, obs))
+            and obs.reach >= 130 and plan.mask_px >= 600 and abs(obs.bearing) <= 55
+            and same_side and (not self.turn_sign or obs.bearing * self.turn_sign > -22)
+        )
+        prev = self.candidate
+        fresh = prev is not None and obs.time - prev.time <= 0.6
+        continuous = prev is not None and fresh and abs(obs.offset - prev.offset) <= 45 and (
+            abs(obs.bearing - prev.bearing) <= 22 or self._continues_bend(prev, obs, walking)
+        )
+        # The first verified walking step can shorten the last open leg below 130px.
+        # Only grant the existing second trial, never accept a short fragment from rest.
+        shortening = (
+            self.reason == "return" and self.near_end and self.trial == 1 and walking
+            and prev is not None and 0 < obs.time - prev.time <= 0.6 and 130 <= prev.reach < 200
+            and plan.found and not plan.at_dead_end and not parallel and same_side and not self.turn_sign
+            and plan.mask_px >= 600 and plan.rear_px >= 900 and 90 <= obs.reach < 130
+            and 12 <= prev.reach - obs.reach <= 65 and max(prev.offset, obs.offset) <= 65
+            and abs(obs.bearing) < 25 and abs(obs.bearing - prev.bearing) <= 12
+            and not (self.route and self.route.matched)
+        )
+        # On a short open leg the second trial step can reach the actual end.
+        # Hand a shrinking, centered ribbon back to the normal multi-frame end guard.
+        reached_end = (not self._recovering_loop and self.trial >= 2
+                       and prev is not None and prev.reach < 200
+                       and prev.offset <= 65 and plan.at_dead_end and plan.rear_px >= 900
+                       and same_side and not self.turn_sign)
+        # Extra frames can finish the same open-leg checks as regular frames.
+        # A held movement key alone is not progress on a frozen capture.
+        finishing = (
+            self.trial > 0 and walking and prev is not None and 0 < obs.time - prev.time <= 0.6
+            and ((reached_end and self.near_end) or (
+                (usable or shortening) and continuous
+                and (obs.offset < prev.offset - 2 or abs(obs.reach - prev.reach) >= 8)
+            ))
+        )
+        if self.expired(obs.time, finishing_trial=finishing):
+            self._record(obs.time, False)
+            self.phase = Phase.FAILED
+            return Decision(hold=True)
+        self.ticks += 1
         # After a cast the corner may narrow below the pivot angle while the
         # stripe is still outside walking tolerance. Finish on live evidence.
         trim = (
@@ -367,18 +422,6 @@ class PatrolGuide:
             and obs.offset <= 75 and obs.reach >= 200 and obs.preview * obs.bearing > 0
         )
         self.arm_bearing = obs.bearing if arm else 0.0
-        usable = (
-            plan.found and not plan.at_dead_end and not parallel
-            and (obs.offset <= 95 or self._probe_progress(plan, obs))
-            and obs.reach >= 130 and plan.mask_px >= 600 and abs(obs.bearing) <= 55
-            and same_side and (not self.turn_sign or obs.bearing * self.turn_sign > -22)
-        )
-        # On a short open leg the second trial step can reach the actual end.
-        # Hand a shrinking, centered ribbon back to the normal multi-frame end guard.
-        reached_end = (not self._recovering_loop and self.trial >= 2
-                       and self.candidate is not None and self.candidate.reach < 200
-                       and self.candidate.offset <= 65 and plan.at_dead_end and plan.rear_px >= 900
-                       and same_side and not self.turn_sign)
         # A quick return may walk off a short straight in one step. Only that
         # walking frame can start a rear-only vote; recheck from rest without steering.
         step = self.return_trial
@@ -403,21 +446,8 @@ class PatrolGuide:
                 return self._verified(obs.time)
         else:
             self.end_votes = 0
-        # The first verified walking step can shorten the last open leg below 130px.
-        # Only grant the existing second trial, never accept a short fragment from rest.
-        prev = self.candidate
-        shortening = (
-            self.reason == "return" and self.near_end and self.trial == 1 and walking
-            and prev is not None and 0 < obs.time - prev.time <= 0.6 and 130 <= prev.reach < 200
-            and plan.found and not plan.at_dead_end and not parallel and same_side and not self.turn_sign
-            and plan.mask_px >= 600 and plan.rear_px >= 900 and 90 <= obs.reach < 130
-            and 12 <= prev.reach - obs.reach <= 65 and max(prev.offset, obs.offset) <= 65
-            and abs(obs.bearing) < 25 and abs(obs.bearing - prev.bearing) <= 12
-            and not (self.route and self.route.matched)
-        )
         if usable or shortening or reached_end:
-            if (not prev or obs.time - prev.time > 0.6 or (not reached_end and (
-                    abs(obs.bearing - prev.bearing) > 22 or abs(obs.offset - prev.offset) > 45))):
+            if not (continuous or (reached_end and fresh)):
                 self.consistent = self.trial = 0
             self.candidate = obs
             self.consistent += 1

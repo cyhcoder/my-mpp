@@ -1216,6 +1216,8 @@ HDR_HEARTBEAT_RELEASE_S = 0.045
 # Minimum continuous hold before an entry-red flush fires (avoids double-flushing on 1-frame flicker).
 _RED_ENTRY_MIN_HOLD_S = 0.08
 _RED_EVENT_DEBOUNCE_S = 0.35
+# Pond gain banners can arrive ~1.6s after lift; allow a second confirming sample.
+_POND_LIFT_REVIEW_S = 2.0
 
 
 @dataclass(frozen=True)
@@ -2579,6 +2581,7 @@ def run_reel_loop(
     toast_buf = _ReelToastBuffer(reel_start)
     _observe_toast = toast_buf.observe
     landed_at: float | None = None
+    recast_at: float | None = None
     next_aim_check_at = reel_start + initial_lift_s
 
     def _detect_red(
@@ -2665,6 +2668,22 @@ def run_reel_loop(
             return True
         return detect_reticle is not None and detect_reticle(img) is not None
 
+    def _idle_outcome() -> str:
+        # Cancelling an aim also returns the HUD. Only count a pond catch with a receipt.
+        return "caught" if not guard_recast or landed_at is not None or toast_buf.confirmed else "recast"
+
+    def _watch_lift_result() -> bool:
+        # The first post-lift check can coincide with the landing animation.
+        # Stop input immediately; only a catch receipt may overturn the guard.
+        nonlocal outcome, recast_at, next_aim_check_at
+        outcome = "recast"
+        now = now_fn()
+        if red_events or initial_lift_s <= 0 or now >= reel_start + initial_lift_s + eff_hb_hold:
+            return False
+        recast_at = now
+        next_aim_check_at = now + eff_hb_hold
+        return True
+
     def _flush_and_rehold(release_s: float, held_frame: Frame) -> bool:
         """Check the last held frame and then the live HUD before pressing again."""
         nonlocal outcome, dialogue_frame, landed_at
@@ -2674,8 +2693,7 @@ def run_reel_loop(
             # before capture reuses its buffer, while the button is safely up.
             released_at = now_fn()
             if _cast_restarted(held_frame):
-                outcome = "recast"
-                return False
+                return _watch_lift_result()
             release_s = max(0.0, release_s - (now_fn() - released_at))
         if sleep_fn(release_s) is False:
             outcome = "stopped"
@@ -2711,15 +2729,14 @@ def run_reel_loop(
                 dialogue_frame = chk
                 return False
             if hud_checkable and (now_fn() - reel_start) >= 0.80 and _is_idle_hud(vision, chk):
-                outcome = "caught"
+                outcome = _idle_outcome()
                 return False
             if guard_recast:
                 if toast_buf.confirmed:
                     landed_at = now_fn()
                     return True  # Stay released through the landing animation.
                 if _cast_restarted(chk):
-                    outcome = "recast"
-                    return False
+                    return _watch_lift_result()
                 if is_stopped():
                     outcome = "stopped"
                     return False
@@ -2741,6 +2758,8 @@ def run_reel_loop(
                 break
 
             loop_start = now_fn()
+            if recast_at is not None and loop_start - recast_at >= _POND_LIFT_REVIEW_S:
+                break
             frame = capture_frame()
             if frame is None:
                 if sleep_fn(0.05) is False:
@@ -2749,8 +2768,22 @@ def run_reel_loop(
                 continue
 
             now = now_fn()
+            if recast_at is not None:
+                # A capture can block across the review deadline or a focus change.
+                if is_stopped():
+                    outcome = "stopped"
+                    break
+                if not _can_drive():
+                    outcome = "focus_lost"
+                    break
+                if now >= min(reel_deadline, recast_at + _POND_LIFT_REVIEW_S):
+                    break
             elapsed = now - reel_start
             _observe_toast(frame, now)
+            if recast_at is not None and toast_buf.confirmed:
+                recast_at = None
+                landed_at = now  # Keep input latched off through the normal landing wait.
+                outcome = "timeout"
 
             # Priority 1: New-catch cream dialogue bubble popped up -> release immediately.
             if detect_dialogue is not None and detect_dialogue(frame) is not None:
@@ -2806,7 +2839,7 @@ def run_reel_loop(
                     tab_visible_streak += 1
                     if tab_visible_streak >= 2:
                         _hold(False)
-                        outcome = "caught"
+                        outcome = _idle_outcome()
                         break
                 else:
                     tab_visible_streak = 0
@@ -2820,6 +2853,18 @@ def run_reel_loop(
                 if now - landed_at >= 3.0:
                     outcome = "caught"
                     break
+                if sleep_fn(0.05) is False:
+                    outcome = "stopped"
+                    break
+                continue
+
+            if recast_at is not None:
+                # The shifted rod can linger until the fish lands. A live aiming
+                # ring after release is stronger evidence of an actual recast.
+                if detect_reticle is not None and now >= next_aim_check_at:
+                    if detect_reticle(frame) is not None:
+                        break
+                    next_aim_check_at = now + eff_hb_hold
                 if sleep_fn(0.05) is False:
                     outcome = "stopped"
                     break
@@ -2967,8 +3012,10 @@ def run_reel_loop(
                 if guard_recast and not use_hdr_heartbeat and now >= next_aim_check_at:
                     next_aim_check_at = now + eff_hb_hold
                     if _cast_restarted(frame):
-                        outcome = "recast"
-                        break
+                        _hold(False)
+                        if not _watch_lift_result():
+                            break
+                        continue
                 if use_hdr_heartbeat:
                     held_s = (now - hold_started_at) if hold_started_at is not None else 0.0
                     if held_s >= eff_hb_hold:
